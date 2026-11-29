@@ -17,6 +17,27 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.11.1] - 2026-11-29
+
+### Changed
+
+- **Provider credentials are soft-deleted.** Deleting a stored provider
+  credential now marks it deleted instead of removing the row (migration
+  0160, applied on upgrade). A deleted credential is hidden from the admin API
+  and the console and is never used for inference; the sealed secret is kept,
+  so revoke the key with the provider as well. Setting the credential again
+  brings it back with the new secret.
+
+### Fixed
+
+- `gwctl mcp` caps each message read from standard input at 8 MiB; before,
+  a client that never sent a newline could grow the line without bound. An
+  over-long line is answered with JSON-RPC error -32600 and a line that isn't
+  UTF-8 with -32700; the next message is still read. (The HTTP `/api/mcp`
+  route already refused bodies over 256 KiB.)
+- Release workflow: the publish jobs use their environments without creating
+  deployment records.
+
 ## [2026.11.0] - 2026-11-25
 
 The first public release.
@@ -77,5 +98,6 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.11.0...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.11.1...main
+[2026.11.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.1
 [2026.11.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.0

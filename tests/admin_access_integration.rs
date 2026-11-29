@@ -1611,7 +1611,7 @@ async fn mutations_emit_secret_free_audit_and_denials_are_audited() {
     let metadata = &audit[0];
     assert_eq!(metadata["target_id"].as_str().unwrap(), team_id);
     let rendered = metadata.to_string();
-    for secret in [
+    for forbidden in [
         "secret",
         "bearer",
         "digest",
@@ -1620,8 +1620,8 @@ async fn mutations_emit_secret_free_audit_and_denials_are_audited() {
         "idempotency_key",
     ] {
         assert!(
-            !rendered.contains(secret),
-            "audit metadata must not contain {secret}: {rendered}"
+            !rendered.contains(forbidden),
+            "audit metadata must not contain {forbidden}: {rendered}"
         );
     }
     let immutable: i64 = sqlx::query_scalar(

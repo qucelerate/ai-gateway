@@ -2,6 +2,13 @@
 //! metadata; sealing happens in the domain cipher before a write reaches it,
 //! and no read here returns ciphertext to an admin caller. Only the inference
 //! path reads ciphertext, through [`ProviderCredentialStore::sealed`].
+//!
+//! Deletes are soft: a deleted row keeps its sealed secret (re-sealing still
+//! covers it) but every read here except [`record_principals`] skips it, so
+//! no list, mutation or inference request sees or uses it. Setting the
+//! credential again brings the row back with the new secret.
+//!
+//! [`record_principals`]: ProviderCredentialStore::record_principals
 
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -111,7 +118,7 @@ impl ProviderCredentialStore {
     ) -> Result<(Vec<ProviderCredentialMetadata>, bool), sqlx::Error> {
         let rows = sqlx::query_as::<_, MetadataRow>(&format!(
             "{}
-             WHERE c.organization_id = $1
+             WHERE c.organization_id = $1 AND c.deleted_at IS NULL
                AND ($2::text IS NULL OR c.adapter_instance_key > $2)
              ORDER BY c.adapter_instance_key
              LIMIT $3",
@@ -132,15 +139,15 @@ impl ProviderCredentialStore {
         ))
     }
 
-    /// Metadata of one credential on the caller's connection, so a mutation
-    /// can read the row and version its own transaction wrote.
+    /// Metadata of one live credential on the caller's connection, so a
+    /// mutation can read the row and version its own transaction wrote.
     pub async fn metadata(
         conn: &mut PgConnection,
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<ProviderCredentialMetadata>, sqlx::Error> {
         let row = sqlx::query_as::<_, MetadataRow>(&format!(
-            "{} WHERE c.organization_id = $1 AND c.id = $2",
+            "{} WHERE c.organization_id = $1 AND c.id = $2 AND c.deleted_at IS NULL",
             metadata_select()
         ))
         .bind(organization_id.0)
@@ -166,6 +173,8 @@ impl ProviderCredentialStore {
         .await
     }
 
+    /// The live credential for `adapter_instance_key`; a deleted one is
+    /// never returned, so the inference path cannot use it.
     pub async fn sealed(
         &self,
         organization_id: OrganizationId,
@@ -175,7 +184,8 @@ impl ProviderCredentialStore {
             "SELECT c.family, c.key_id, c.ciphertext, c.principal_digest,
                     coalesce({PRINCIPAL_APPROVED}, false) AS principal_approved
              FROM gateway.provider_credential c
-             WHERE c.organization_id = $1 AND c.adapter_instance_key = $2"
+             WHERE c.organization_id = $1 AND c.adapter_instance_key = $2
+               AND c.deleted_at IS NULL"
         ))
         .bind(organization_id.0)
         .bind(adapter_instance_key)
@@ -209,8 +219,9 @@ impl ProviderCredentialStore {
         .await
     }
 
-    /// Insert or replace the sealed secret. Returns true when a row was
-    /// created rather than rotated.
+    /// Insert or replace the sealed secret, bringing back a deleted row.
+    /// Returns true when no credential was in use before (created or
+    /// brought back) rather than rotated.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert(
         conn: &mut PgConnection,
@@ -222,7 +233,16 @@ impl ProviderCredentialStore {
         principal_digest: Option<&[u8]>,
         actor: UserAccountId,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar::<_, bool>(
+        let was_live: Option<bool> = sqlx::query_scalar(
+            "SELECT deleted_at IS NULL FROM gateway.provider_credential
+             WHERE organization_id = $1 AND adapter_instance_key = $2 FOR UPDATE",
+        )
+        .bind(organization_id.0)
+        .bind(adapter_instance_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        // A row brought back starts over as created by this write.
+        let inserted: bool = sqlx::query_scalar(
             "INSERT INTO gateway.provider_credential
                  (id, organization_id, adapter_instance_key, family, key_id, ciphertext,
                   created_by, rotated_by, principal_digest, principal_recorded)
@@ -231,7 +251,14 @@ impl ProviderCredentialStore {
              SET family = EXCLUDED.family, key_id = EXCLUDED.key_id,
                  ciphertext = EXCLUDED.ciphertext, rotated_by = EXCLUDED.rotated_by,
                  principal_digest = EXCLUDED.principal_digest, principal_recorded = true,
-                 rotated_at = CURRENT_TIMESTAMP
+                 rotated_at = CURRENT_TIMESTAMP,
+                 created_by = CASE WHEN provider_credential.deleted_at IS NULL
+                                   THEN provider_credential.created_by
+                                   ELSE EXCLUDED.created_by END,
+                 created_at = CASE WHEN provider_credential.deleted_at IS NULL
+                                   THEN provider_credential.created_at
+                                   ELSE CURRENT_TIMESTAMP END,
+                 deleted_at = NULL, deleted_by = NULL
              RETURNING (xmax = 0)",
         )
         .bind(id)
@@ -243,12 +270,16 @@ impl ProviderCredentialStore {
         .bind(actor.0)
         .bind(principal_digest)
         .fetch_one(&mut *conn)
-        .await
+        .await?;
+        // `inserted` decides when no row existed: a concurrent first set that
+        // won the insert makes this write a rotation, as before.
+        Ok(inserted || was_live == Some(false))
     }
 
     /// Records the cloud principal of every credential whose principal has
     /// not been worked out yet (rows stored before principals were
-    /// recorded), by opening it with `cipher`. A row rotated meanwhile is
+    /// recorded), by opening it with `cipher`. Deleted rows are included: they
+    /// keep their secret like any other. A row rotated meanwhile is
     /// left to its writer, which records its own. Rows that do not open are
     /// skipped; they stay refused. Returns how many were recorded.
     pub async fn record_principals(&self, cipher: &CredentialCipher) -> Result<u64, sqlx::Error> {
@@ -301,16 +332,22 @@ impl ProviderCredentialStore {
         }
     }
 
+    /// Deletes the credential (soft): the row and its sealed secret are kept
+    /// but hidden and never used. Returns false when none is in use.
     pub async fn delete(
         conn: &mut PgConnection,
         organization_id: OrganizationId,
         id: Uuid,
+        actor: UserAccountId,
     ) -> Result<bool, sqlx::Error> {
         Ok(sqlx::query(
-            "DELETE FROM gateway.provider_credential WHERE organization_id = $1 AND id = $2",
+            "UPDATE gateway.provider_credential
+             SET deleted_at = CURRENT_TIMESTAMP, deleted_by = $3
+             WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
         )
         .bind(organization_id.0)
         .bind(id)
+        .bind(actor.0)
         .execute(&mut *conn)
         .await?
         .rows_affected()

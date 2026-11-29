@@ -498,7 +498,8 @@ impl ModelCardStore {
             "SELECT adapter_instance_key, principal_digest IS NOT NULL AS has_principal,
                     principal_recorded AS recorded
              FROM gateway.provider_credential
-             WHERE organization_id = $1 AND family = $2 AND adapter_instance_key = ANY($3)",
+             WHERE organization_id = $1 AND family = $2 AND adapter_instance_key = ANY($3)
+               AND deleted_at IS NULL",
         )
         .bind(organization_id.0)
         .bind(family)

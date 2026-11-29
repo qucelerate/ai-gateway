@@ -720,7 +720,10 @@ function RemoveCredential({ organizationId, credential, onClose, onRemoved, ...s
   };
   return (
     <Dialog open alert onClose={() => { if (!submitting) onClose(); }} title="Remove credential">
-      <div className="dialog-body"><p>Requests to <code>{credential.adapter_instance_key}</code> will use the gateway’s own credential, or fail if it has none.</p></div>
+      <div className="dialog-body">
+        <p>Requests to <code>{credential.adapter_instance_key}</code> will use the gateway’s own credential, or fail if it has none.</p>
+        <p>The gateway keeps its encrypted copy, unused, but removing it here does not revoke the key. Revoke it with the provider too.</p>
+      </div>
       <ActionError problem={problem} action="remove provider credentials" {...signIn} />
       <div className="dialog-actions">
         <Button variant="ghost" onClick={onClose} disabled={submitting}>Cancel</Button>

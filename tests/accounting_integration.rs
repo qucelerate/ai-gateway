@@ -5831,6 +5831,19 @@ async fn rate_lease_use(pool: &PgPool, organization: gateway::OrganizationId) ->
     .unwrap()
 }
 
+/// How many processes (lease holders) admitted requests under a lease.
+async fn leased_holders(pool: &PgPool, organization: gateway::OrganizationId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(DISTINCT l.holder) FROM gateway.accounting_reservation r
+         JOIN gateway.rate_limit_lease l ON l.id = r.rate_lease_id
+         WHERE r.organization_id = $1",
+    )
+    .bind(organization.0)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 /// `count` requests from `service`, one every 2 ms (500 a second, as
 /// steady traffic arrives: a lease is sized by the last second's rate),
 /// keyed `prefix-<n>`, each saying `content`.
@@ -5909,7 +5922,30 @@ async fn rate_limit_leases_of_two_processes_never_pass_the_limit() {
     let other_pool = self::pool().await.unwrap();
     let (first, first_leases) = rate_leased_service(&pool, Arc::new(SuccessfulProvider));
     let (second, second_leases) = rate_leased_service(&other_pool, Arc::new(SuccessfulProvider));
+    // A gentle start until each process admits under a lease of its own. A
+    // burst from nothing queues every request for one of the pool's
+    // connections, and the lease's take (which needs one of its own) behind
+    // them: it lands once the round is drained, wherever the clock is then,
+    // and is refused in the last 200 ms of a second or once the limit is
+    // near, so a race of bursts alone may never lease at all.
     let mut admitted = 0;
+    let mut warm = 0;
+    while leased_holders(&pool, org).await < 2 {
+        assert!(warm < 200, "the processes were not both leased");
+        for (name, service) in [("a", &first), ("b", &second)] {
+            service
+                .chat(
+                    &identity,
+                    context(),
+                    request(),
+                    AccountedChatRequest::new(format!("warm-{name}{warm}")),
+                )
+                .await
+                .unwrap();
+            admitted += 1;
+        }
+        warm += 1;
+    }
     for round in 0..3 {
         let tasks = paced_from_both([&first, &second], &identity, 200, &format!("r{round}")).await;
         for task in tasks {
@@ -6227,30 +6263,52 @@ async fn leased_requests_leave_flight_on_every_path() {
         }
     }
     let warm = reservations(&pool, org).await;
-    // Interleaved, so that each kind is admitted under leases.
-    let (ok, refuse, fail, hold) = tokio::join!(
-        paced_from(&service, &identity, 40, "ok", "ok"),
-        paced_from(&service, &identity, 40, "refuse", "refuse"),
-        paced_from(&service, &identity, 40, "fail", "fail"),
-        paced_from(&service, &identity, 40, "hold", "hold"),
-    );
-    let mut tasks = Vec::new();
-    for (kind, kind_tasks) in [
-        ("ok", ok),
-        ("refuse", refuse),
-        ("fail", fail),
-        ("hold", hold),
-    ] {
-        tasks.extend(kind_tasks.into_iter().map(|task| (kind, task)));
-    }
-    let (held, finished): (Vec<_>, Vec<_>) =
-        tasks.into_iter().partition(|(kind, _)| *kind == "hold");
-    for (kind, task) in finished {
-        let result = task.await.unwrap();
-        assert_eq!(result.is_ok(), kind == "ok", "{kind}: {:?}", result.err());
+    // Then one request of each kind at once, round after round, until each
+    // kind was admitted under a lease. A burst of them all would queue for
+    // the pool's connections, and the lease renewed in it behind them: which
+    // kinds a lease reached would depend on where the clock was in its
+    // second (none is taken in the last 200 ms of one).
+    let kinds = ["ok", "refuse", "fail", "hold"];
+    let mut held = Vec::new();
+    let mut rounds = 0;
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
+    loop {
+        let mut round = Vec::new();
+        for kind in kinds {
+            round.extend(
+                paced_from(&service, &identity, 1, &format!("{kind}-{rounds}"), kind).await,
+            );
+        }
+        rounds += 1;
+        for (kind, task) in kinds.into_iter().zip(round) {
+            if kind == "hold" {
+                held.push(task);
+                continue;
+            }
+            let result = task.await.unwrap();
+            assert_eq!(result.is_ok(), kind == "ok", "{kind}: {:?}", result.err());
+        }
+        let leased: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT split_part(idempotency_key, '-', 1) FROM gateway.accounting_reservation
+             WHERE organization_id = $1 AND rate_lease_id IS NOT NULL",
+        )
+        .bind(org.0)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if kinds
+            .iter()
+            .all(|kind| leased.iter().any(|path| path == kind))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not every kind was leased: {leased:?}"
+        );
     }
     let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
-    while in_flight_reservations(&pool, org).await < 40 {
+    while in_flight_reservations(&pool, org).await < rounds {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the held requests never claimed"
@@ -6258,7 +6316,7 @@ async fn leased_requests_leave_flight_on_every_path() {
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
     // The held requests are cancelled: their reservations stay claimed.
-    for (_, task) in held {
+    for task in held {
         task.abort();
     }
     // Every path ran under a lease.
@@ -6283,7 +6341,7 @@ async fn leased_requests_leave_flight_on_every_path() {
         assert!(states.contains(&path), "no leased {path:?} in {leased:?}");
     }
     leases.return_all().await;
-    assert_eq!(counted(&pool, org).await, (40, warm + 160));
+    assert_eq!(counted(&pool, org).await, (rounds, warm + 4 * rounds));
     // The worker expires what the cancelled requests left (with other
     // tests' leftovers, oldest first).
     for _ in 0..100 {
@@ -6297,7 +6355,7 @@ async fn leased_requests_leave_flight_on_every_path() {
         }
     }
     assert_eq!(in_flight_reservations(&pool, org).await, 0);
-    assert_eq!(counted(&pool, org).await, (0, warm + 160));
+    assert_eq!(counted(&pool, org).await, (0, warm + 4 * rounds));
 }
 
 /// A policy changed while a lease is out: the recount keeps what the lease
@@ -7309,6 +7367,25 @@ async fn rate_limit_leases_leave_out_keyed_requests_and_token_limits() {
             .unwrap()
         }
     };
+    // A gentle start until the second key's requests are admitted under a
+    // lease: a burst from nothing queues every request for one of the
+    // pool's connections and the lease's take behind them, which lands
+    // once the burst is drained and is refused in the last 200 ms of a
+    // second, so a burst alone may never lease at all.
+    let mut warm = 0;
+    while leased_of(&second).await == 0 {
+        assert!(warm < 1_000, "the other key was not leased");
+        service
+            .chat(
+                &second,
+                context(),
+                request(),
+                AccountedChatRequest::new(format!("warm-{warm}")),
+            )
+            .await
+            .unwrap();
+        warm += 1;
+    }
     // The second key's traffic is leased; the first key's, mixed in, is not.
     let (keyless, keyed) = tokio::join!(
         paced_from(&service, &second, 300, "plain", "hello"),
@@ -7331,7 +7408,7 @@ async fn rate_limit_leases_leave_out_keyed_requests_and_token_limits() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    let mut expected = vec![(policy, 0, 400), (key_policy, 0, 100)];
+    let mut expected = vec![(policy, 0, 400 + warm), (key_policy, 0, 100)];
     expected.sort();
     assert_eq!(counts, expected);
 

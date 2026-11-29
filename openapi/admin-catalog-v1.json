@@ -819,7 +819,7 @@
         },
         "responses": {
           "201": {
-            "description": "Created.",
+            "description": "Created, or a deleted credential brought back with this secret.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -925,7 +925,7 @@
       "delete": {
         "operationId": "deleteProviderCredential",
         "summary": "Remove a provider credential",
-        "description": "Permission `credential_write` (owner, admin; org-wide only). Audited as `provider_credential.deleted`. Authorization is checked before the credential is looked up.",
+        "description": "Permission `credential_write` (owner, admin; org-wide only). Audited as `provider_credential.deleted`. Authorization is checked before the credential is looked up. The delete is soft: the row and its sealed secret are kept, encrypted, but hidden from the list and never used again, so requests to the key fall back to the gateway's own credential for it, or fail if it has none. Deleting does not revoke the key with the provider: revoke it there too. Setting the credential again (`PUT` with `If-Match: *`) brings it back with the new secret and answers `201`; a deleted credential cannot be deleted again (`404`).",
         "parameters": [
           {
             "name": "org",

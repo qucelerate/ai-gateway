@@ -269,7 +269,8 @@ async fn database(config: &AppConfig, checks: &mut Vec<Check>) -> Option<BTreeMa
         tokio::time::timeout(
             CHECK_TIMEOUT,
             sqlx::query_as::<_, (String, i64)>(
-                "SELECT family, count(*) FROM gateway.provider_credential GROUP BY family",
+                "SELECT family, count(*) FROM gateway.provider_credential
+                 WHERE deleted_at IS NULL GROUP BY family",
             )
             .fetch_all(&mut *conn),
         )

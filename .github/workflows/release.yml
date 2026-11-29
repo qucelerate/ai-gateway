@@ -497,7 +497,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Holds COSIGN_PRIVATE_KEY and COSIGN_PASSWORD; deploys only from v* tags.
-    environment: client-release
+    # The environment holds secrets and limits them to v* tags; no deployment
+    # record (the release page and the registries say what was published).
+    environment:
+      name: client-release
+      deployment: false
     permissions:
       contents: write
     env:
@@ -650,9 +654,11 @@ jobs:
     if: github.repository == 'qucelerate/ai-gateway'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The environment holds secrets and limits them to v* tags; no deployment
+    # record (the release page and the registries say what was published).
     environment:
       name: crates-io
-      url: https://crates.io/crates/qucelerate-ai-gateway/${{ needs.version.outputs.version }}
+      deployment: false
     permissions:
       contents: read
       id-token: write
@@ -702,9 +708,11 @@ jobs:
     if: github.repository == 'qucelerate/ai-gateway'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # The environment holds secrets and limits them to v* tags; no deployment
+    # record (the release page and the registries say what was published).
     environment:
       name: pypi
-      url: https://pypi.org/project/qucelerate-ai-gateway/${{ needs.version.outputs.python_version }}/
+      deployment: false
     permissions:
       contents: read
       id-token: write
@@ -762,7 +770,11 @@ jobs:
     runs-on: ubuntu-24.04
     # Central validates and publishes the bundle before the plugin returns.
     timeout-minutes: 60
-    environment: maven-central
+    # The environment holds secrets and limits them to v* tags; no deployment
+    # record (the release page and the registries say what was published).
+    environment:
+      name: maven-central
+      deployment: false
     permissions:
       contents: read
     env:

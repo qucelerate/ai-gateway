@@ -1130,7 +1130,7 @@ mod tests {
              VALUES ($1, $2, $3, $4, $5, $6, true)
              ON CONFLICT (organization_id, adapter_instance_key) DO UPDATE
              SET family = EXCLUDED.family, key_id = EXCLUDED.key_id,
-                 ciphertext = EXCLUDED.ciphertext",
+                 ciphertext = EXCLUDED.ciphertext, deleted_at = NULL",
         )
         .bind(Uuid::new_v4())
         .bind(organization_id.0)
@@ -2138,12 +2138,16 @@ mod tests {
                 .await,
         );
 
-        // Deleting the credential returns the key to the process adapter.
-        sqlx::query("DELETE FROM gateway.provider_credential WHERE organization_id = $1")
-            .bind(org.0)
-            .execute(&pool)
-            .await
-            .unwrap();
+        // Deleting the credential (soft: the row and its secret are kept)
+        // returns the key to the process adapter.
+        sqlx::query(
+            "UPDATE gateway.provider_credential SET deleted_at = CURRENT_TIMESTAMP
+             WHERE organization_id = $1",
+        )
+        .bind(org.0)
+        .execute(&pool)
+        .await
+        .unwrap();
         assert!(
             resolver
                 .resolve(org, &openai_context)
@@ -2151,6 +2155,15 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM gateway.provider_credential
+             WHERE organization_id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(org.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(kept > 0);
         pool.close().await;
     }
 
@@ -2405,11 +2418,14 @@ mod tests {
         assert!(chat("resolver-3").await.is_err());
         assert!(requests.recv_timeout(Duration::from_millis(200)).is_err());
 
-        sqlx::query("DELETE FROM gateway.provider_credential WHERE organization_id = $1")
-            .bind(org.0)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE gateway.provider_credential SET deleted_at = CURRENT_TIMESTAMP
+             WHERE organization_id = $1",
+        )
+        .bind(org.0)
+        .execute(&pool)
+        .await
+        .unwrap();
         chat("resolver-4").await.unwrap();
         assert_eq!(sent(), "process-key");
         pool.close().await;

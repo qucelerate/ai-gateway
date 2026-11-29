@@ -515,6 +515,7 @@ impl CatalogWriteService {
                     mutation.transaction(),
                     organization_id,
                     target_id,
+                    actor,
                 )
                 .await?
                 {

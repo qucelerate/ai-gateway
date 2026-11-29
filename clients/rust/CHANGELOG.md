@@ -7,6 +7,10 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## 2026.11.1
+
+- No changes to this client; it is released with the gateway under the same version.
+
 ## 2026.11.0
 
 - Released with the gateway under its calendar version: one tag, `v2026.11.0`,

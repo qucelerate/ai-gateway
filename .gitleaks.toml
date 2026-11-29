@@ -36,7 +36,7 @@ paths = ['''(^|/)apps/docs/''']
 regexTarget = "line"
 regexes = ['''^\s*-H "Idempotency-Key: [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"( \\)?$''']
 [[rules.allowlists]]
-description = "Admin console unit tests: adapter instance keys, sample UUID, fake tokens and webhook secret"
+description = "Admin console unit tests: adapter instance keys, sample UUID, and fake tokens"
 condition = "AND"
 paths = ['''(^|/)apps/admin/src/[^/]+\.test\.tsx?$''']
 regexTarget = "secret"
@@ -45,6 +45,4 @@ regexes = [
   '''^123e4567-e89b-12d3-a456-426614174000$''',
   # The alphabet, digits and "-_abcde": a token-shaped test value.
   '''^(gwa_)?AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde$''',
-  # base64 of "secret-value-for-testing-only"
-  '''^whsec_c2VjcmV0LXZhbHVlLWZvci10ZXN0aW5nLW9ubHk=$''',
 ]

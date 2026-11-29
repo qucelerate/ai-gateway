@@ -246,6 +246,7 @@ describe('providers screen', () => {
   it('removes a stored credential against its version', async () => {
     await openTab('Credentials');
     act(() => button('Remove').click());
+    expect(document.querySelector('.dialog')?.textContent).toContain('does not revoke the key. Revoke it with the provider too.');
     act(() => (Array.from(document.querySelectorAll('.dialog button')).find(node => node.textContent === 'Remove') as HTMLButtonElement).click());
     await settle();
     const [[url, init]] = calls('DELETE');

@@ -24,6 +24,11 @@ use super::{
 /// request body must not start enough calls to crowd out other requests.
 const MAX_BATCH: usize = 32;
 const BATCH_CONCURRENCY: usize = 8;
+/// The longest message `gwctl mcp` reads from standard input: well above a
+/// catalog manifest (1 MiB) or a default-sized chat body (4 MiB) as JSON
+/// text, so no real call is refused, while a client that never sends a
+/// newline cannot grow the line without bound.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -1046,16 +1051,26 @@ pub async fn serve(client: Client) {
     loop {
         while running.try_join_next().is_some() {}
         let line = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            std::io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .map(|read| (read, line))
+            read_message(&mut std::io::stdin().lock(), MAX_LINE_BYTES)
         })
         .await;
         let line = match line {
-            Ok(Ok((0, _)) | Err(_)) | Err(_) => break,
-            Ok(Ok((_, line))) => line,
+            Ok(Ok(Line::End)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(Line::Message(line))) => line,
+            Ok(Ok(refused)) => {
+                let response = match refused {
+                    Line::TooLong => error(
+                        Value::Null,
+                        -32600,
+                        &format!("a message holds at most {MAX_LINE_BYTES} bytes"),
+                    ),
+                    _ => error(Value::Null, -32700, "parse error"),
+                };
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "{response}");
+                let _ = stdout.flush();
+                continue;
+            }
         };
         if line.trim().is_empty() {
             continue;
@@ -1072,6 +1087,61 @@ pub async fn serve(client: Client) {
     }
     // Answer what is still running before exiting.
     while running.join_next().await.is_some() {}
+}
+
+/// One line of standard input, as [`read_message`] reads it.
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// Input closed.
+    End,
+    Message(String),
+    /// Longer than the limit; the rest of it was read and dropped.
+    TooLong,
+    NotUtf8,
+}
+
+/// Reads one newline-terminated message, never holding more than `max`
+/// bytes of it: a longer line is read to its end and dropped, so the next
+/// message starts in the right place.
+fn read_message(input: &mut impl BufRead, max: usize) -> std::io::Result<Line> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            if line.is_empty() && !too_long {
+                return Ok(Line::End);
+            }
+            break;
+        }
+        let (chunk, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (&available[..=at], true),
+            None => (available, false),
+        };
+        let used = chunk.len();
+        if !too_long {
+            // The newline does not count toward the limit.
+            let text = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            if line.len() + text.len() > max {
+                too_long = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        input.consume(used);
+        if done {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(Line::TooLong);
+    }
+    Ok(String::from_utf8(line).map_or(Line::NotUtf8, Line::Message))
 }
 
 /// The response to one message (a request, a notification or a batch), or
@@ -1519,6 +1589,22 @@ mod tests {
             .unwrap_err(),
             "scopes has the wrong type"
         );
+    }
+
+    #[test]
+    fn reads_messages_up_to_the_line_limit() {
+        let mut input =
+            std::io::BufReader::with_capacity(4, &b"12345678\n123456789\n\xff\n1234567\nlast"[..]);
+        let mut read = || read_message(&mut input, 8).unwrap();
+        assert_eq!(read(), Line::Message("12345678\n".into()), "at the limit");
+        assert_eq!(read(), Line::TooLong, "one byte over");
+        assert_eq!(read(), Line::NotUtf8);
+        assert_eq!(read(), Line::Message("1234567\n".into()), "back in step");
+        assert_eq!(read(), Line::Message("last".into()), "no final newline");
+        assert_eq!(read(), Line::End);
+        let mut long = &b"123456789"[..];
+        assert_eq!(read_message(&mut long, 8).unwrap(), Line::TooLong);
+        assert_eq!(read_message(&mut long, 8).unwrap(), Line::End);
     }
 
     #[tokio::test]

@@ -1111,7 +1111,7 @@ async fn validate_target_scope(
         (AuditTargetResource::ProviderCredential, None) => (
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT id FROM gateway.provider_credential
-                 WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+                 WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE",
             )
             .bind(request.organization_id.0)
             .bind(request.target_id)

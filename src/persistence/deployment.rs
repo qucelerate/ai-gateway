@@ -60,7 +60,8 @@ pub struct StoredSecrets {
     pub identity_provider_client_secret: bool,
 }
 
-/// `StoredSecrets` columns for organization `o`.
+/// `StoredSecrets` columns for organization `o`. Deleted provider credentials
+/// count: their sealed secrets are kept too.
 const STORED: &str = "(SELECT count(*) FROM gateway.provider_credential c
           WHERE c.organization_id = o.id AND c.principal_digest IS NULL) AS provider_credentials,
         (SELECT count(*) FROM gateway.provider_credential c

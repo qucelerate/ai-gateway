@@ -1265,6 +1265,7 @@ async fn provider_credentials_are_sealed_and_never_returned() {
         .key_id()
         .to_owned();
     assert_eq!(body["key_id"], json!(key_id));
+    let created_at = body["created_at"].clone();
 
     // Replay returns metadata without re-sealing; a new key with the same
     // secret still needs the current version.
@@ -1659,6 +1660,56 @@ async fn provider_credentials_are_sealed_and_never_returned() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers["etag"], "\"v2\"");
     assert_eq!(body["rotated_at"], rotated_at);
+
+    // The delete is soft: the row and its sealed secret are kept, marked,
+    // but no read, list or inference lookup sees it.
+    let (deleted, deleted_by, ciphertext): (bool, bool, Vec<u8>) = sqlx::query_as(
+        "SELECT deleted_at IS NOT NULL, deleted_by IS NOT NULL, ciphertext
+         FROM gateway.provider_credential
+         WHERE organization_id = $1 AND adapter_instance_key = 'openai-main'",
+    )
+    .bind(org.0)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert!(deleted && deleted_by);
+    assert!(ciphertexts.contains(&ciphertext));
+    let store = ProviderCredentialStore::new(harness.pool.clone());
+    assert!(store.sealed(org, "openai-main").await.unwrap().is_none());
+    assert!(store.sealed(org, "bedrock-main").await.unwrap().is_some());
+    let (status, body, _) = harness
+        .get(&catalog_uri(org, "credentials", ""), Some(&owner))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        field(body["items"].as_array().unwrap(), "adapter_instance_key"),
+        ["azure-openai-main", "bedrock-main", "gemini-main"]
+    );
+    // Setting it again brings the row back as created, with the new secret.
+    let (status, body, headers) = harness
+        .send(
+            Method::PUT,
+            &openai,
+            Some(&owner),
+            &write_headers("set-again", Some("*")),
+            Some(&json!({"api_key": FIRST})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(headers["etag"], "\"v4\"");
+    assert_ne!(body["created_at"], created_at);
+    let (deleted, deleted_by, revived): (bool, bool, Vec<u8>) = sqlx::query_as(
+        "SELECT deleted_at IS NOT NULL, deleted_by IS NOT NULL, ciphertext
+         FROM gateway.provider_credential
+         WHERE organization_id = $1 AND adapter_instance_key = 'openai-main'",
+    )
+    .bind(org.0)
+    .fetch_one(&harness.pool)
+    .await
+    .unwrap();
+    assert!(!deleted && !deleted_by);
+    assert_ne!(revived, ciphertext);
+    assert!(store.sealed(org, "openai-main").await.unwrap().is_some());
 
     // Without an encryption key, credential writes are unavailable.
     let unkeyed = catalog_router(&harness.pool, &harness.crypto, None);

@@ -211,6 +211,7 @@ impl BatchSettingsStore {
             "SELECT family FROM (
                  SELECT family, 0 AS rank FROM gateway.provider_credential
                  WHERE organization_id = $1 AND adapter_instance_key = $2
+                   AND deleted_at IS NULL
                  UNION ALL
                  SELECT p.family, 1 FROM gateway.catalog_provider_account p
                  JOIN gateway.catalog_active_release a

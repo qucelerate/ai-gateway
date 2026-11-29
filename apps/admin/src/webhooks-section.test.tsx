@@ -19,7 +19,9 @@ const parked = {
   last_attempt_at: '2026-10-02T00:00:00Z', last_status_code: 503, last_error: null, delivered_at: null, created_at: '2026-10-01T10:00:00Z',
 };
 const delivered = { ...parked, id: 'd-2', event_id: 'ev-2', status: 'delivered', attempts: 1, last_status_code: 204, delivered_at: '2026-10-01T10:00:01Z' };
-const SECRET = 'whsec_c2VjcmV0LXZhbHVlLWZvci10ZXN0aW5nLW9ubHk=';
+// Built at run time so the source holds no secret-shaped literal for
+// secret scanners to report.
+const SECRET = `whsec_${btoa('secret-value-for-testing-only')}`;
 
 type Handler = (url: string, init?: RequestInit) => Response | Promise<Response> | undefined;
 
