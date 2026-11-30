@@ -7,6 +7,12 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## 2026.11.2
+
+### Security
+
+- Update `url` 2.5.8 to 2.5.9 in the locked dependencies (RUSTSEC-2026-0592).
+
 ## 2026.11.1
 
 - No changes to this client; it is released with the gateway under the same version.

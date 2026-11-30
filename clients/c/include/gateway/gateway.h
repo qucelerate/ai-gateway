@@ -62,9 +62,9 @@ extern "C" {
 
 #define GW_VERSION_MAJOR 2026
 #define GW_VERSION_MINOR 11
-#define GW_VERSION_PATCH 1
+#define GW_VERSION_PATCH 2
 /* The same version as a string; CMakeLists.txt reads the version from here. */
-#define GW_VERSION_STRING "2026.11.1"
+#define GW_VERSION_STRING "2026.11.2"
 /* Defined when this header declares the files and batches calls. */
 #define GW_HAS_BATCHES 1
 

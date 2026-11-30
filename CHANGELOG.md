@@ -17,6 +17,12 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.11.2] - 2026-11-30
+
+### Security
+
+- Updated `url` 2.5.8 to 2.5.9 in the Rust client's lockfile (RUSTSEC-2026-0592).
+
 ## [2026.11.1] - 2026-11-29
 
 ### Changed
@@ -98,6 +104,7 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.11.1...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.11.2...main
+[2026.11.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.2
 [2026.11.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.1
 [2026.11.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.0

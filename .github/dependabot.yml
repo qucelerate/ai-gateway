@@ -7,16 +7,19 @@ updates:
     schedule: { interval: weekly }
     groups:
       cargo: { patterns: ["*"] }
+      cargo-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: cargo
     directory: /clients/rust
     schedule: { interval: weekly }
     groups:
       cargo-client: { patterns: ["*"] }
+      cargo-client-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: npm
     directory: /apps/admin
     schedule: { interval: weekly }
     groups:
       admin: { patterns: ["*"] }
+      admin-security: { applies-to: security-updates, patterns: ["*"] }
     ignore:
       # The admin builds and runs on Node 22 (admin-frontend-ci.yml,
       # docker/admin/Dockerfile); newer @types/node majors describe APIs it
@@ -28,23 +31,28 @@ updates:
     schedule: { interval: weekly }
     groups:
       docs: { patterns: ["*"] }
+      docs-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: pip
     directory: /clients/python
     schedule: { interval: weekly }
     groups:
       python-client: { patterns: ["*"] }
+      python-client-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: gomod
     directory: /clients/go
     schedule: { interval: weekly }
     groups:
       go-client: { patterns: ["*"] }
+      go-client-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: maven
     directory: /clients/java
     schedule: { interval: weekly }
     groups:
       java-client: { patterns: ["*"] }
+      java-client-security: { applies-to: security-updates, patterns: ["*"] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
     groups:
       actions: { patterns: ["*"] }
+      actions-security: { applies-to: security-updates, patterns: ["*"] }
