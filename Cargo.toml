@@ -70,7 +70,7 @@ tower = { version = "0.5.2", features = ["util"] }
 url = "2.5.7"
 # The upstream side of realtime sessions (D-039): WebSockets over rustls
 # (ring), no OpenSSL; trust roots from webpki-roots, as `doctor` uses.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 zeroize = { version = "1.9.0", features = ["serde"] }
 argon2 = { version = "0.5.3", features = ["std"] }
 hickory-resolver = "0.26.3"
