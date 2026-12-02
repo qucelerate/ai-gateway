@@ -179,3 +179,117 @@ func TestToolsAndCallsGoOnTheWire(t *testing.T) {
 		t.Fatalf("named choice: %s", named)
 	}
 }
+
+func TestContentPartsGoOnTheWire(t *testing.T) {
+	request := ChatRequest{
+		Model: "chat-vision",
+		Messages: []Message{
+			{Role: RoleSystem, Content: "Be brief."},
+			UserParts(TextPart("What is this?"), ImagePart("image/png", []byte("\x89PNG"), "low"), TextPart("")),
+		},
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"model":"chat-vision","messages":[{"role":"system","content":"Be brief."},` +
+		`{"content":[{"type":"text","text":"What is this?"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw==","detail":"low"}},` +
+		`{"type":"text","text":""}],"role":"user"}]}`
+	if string(body) != want {
+		t.Fatalf("body:\n%s\nwant:\n%s", body, want)
+	}
+	var back ChatRequest
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Messages[0].Content != "Be brief." || len(back.Messages[0].ContentParts) != 0 {
+		t.Fatalf("string content read back: %+v", back.Messages[0])
+	}
+	parts := back.Messages[1].ContentParts
+	if back.Messages[1].Content != "" || len(parts) != 3 || parts[0].Text != "What is this?" ||
+		parts[1].ImageURL == nil || parts[1].ImageURL.URL != "data:image/png;base64,iVBORw==" || parts[1].ImageURL.Detail != "low" {
+		t.Fatalf("parts read back: %+v", back.Messages[1])
+	}
+	plain, _ := json.Marshal(ImageURLPart("data:image/gif;base64,R0lG", ""))
+	if string(plain) != `{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lG"}}` {
+		t.Fatalf("image without detail: %s", plain)
+	}
+	var null Message
+	if err := json.Unmarshal([]byte(`{"role":"assistant","content":null}`), &null); err != nil || null.Content != "" {
+		t.Fatalf("null content: %+v %v", null, err)
+	}
+}
+
+func TestImageGenerationsSendsTheRequestAndDecodesImages(t *testing.T) {
+	var path, key string
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, key = r.URL.Path, r.Header.Get("Idempotency-Key")
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "req-img")
+		w.Write([]byte(`{"created":1764547200,"model":"image-default","data":[` +
+			`{"b64_json":"iVBORw0KGgo=","revised_prompt":"a lighthouse"},{"b64_json":"/9j/"}],` +
+			`"usage":{"input_tokens":null,"images":2,"quality":"exact","completeness":"complete"}}`))
+	}))
+	defer server.Close()
+	client, _ := NewClient(server.URL, "gw_key")
+	response, err := client.ImageGenerations(context.Background(), ImageGenerationRequest{
+		Model: "image-default", Prompt: "A lighthouse", N: Int(2), OutputFormat: ImageFormatJPEG,
+	}, WithIdempotencyKey("img-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != imagesPath || key != "img-key" {
+		t.Fatalf("path %q key %q", path, key)
+	}
+	want := map[string]any{"model": "image-default", "prompt": "A lighthouse", "n": 2.0, "output_format": "jpeg"}
+	if len(body) != len(want) {
+		t.Fatalf("body %v", body)
+	}
+	for name, value := range want {
+		if body[name] != value {
+			t.Fatalf("body %v", body)
+		}
+	}
+	if response.RequestID != "req-img" || response.Created != 1764547200 || len(response.Data) != 2 ||
+		response.Data[0].RevisedPrompt != "a lighthouse" || response.Data[1].RevisedPrompt != "" {
+		t.Fatalf("response %+v", response)
+	}
+	if response.Usage == nil || response.Usage.Images == nil || *response.Usage.Images != 2 || response.Usage.InputTokens != nil {
+		t.Fatalf("usage %+v", response.Usage)
+	}
+	image, err := response.Data[0].Bytes()
+	if err != nil || string(image) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("bytes %q %v", image, err)
+	}
+	if _, err := (ImageData{B64JSON: "not base64!"}).Bytes(); err == nil {
+		t.Fatal("expected a decode error")
+	}
+}
+
+func TestImageGenerationsSurfacesImageProblems(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(422)
+		w.Write([]byte(`{"type":"about:blank","title":"Unprocessable","status":422,` +
+			`"code":"image_options_unsupported","request_id":"req-422"}`))
+	}))
+	defer server.Close()
+	client, _ := NewClient(server.URL, "gw_key")
+	_, err := client.ImageGenerations(context.Background(), ImageGenerationRequest{Model: "image-default", Prompt: "x", Size: "9x9"})
+	var problem *ProblemError
+	if !errors.As(err, &problem) || problem.Code != "image_options_unsupported" || problem.Status != 422 || attempts != 1 {
+		t.Fatalf("expected an unretried problem, got %v after %d attempts", err, attempts)
+	}
+}
+
+func TestUsageImagesIsOmittedOutsideImageGeneration(t *testing.T) {
+	body, err := json.Marshal(Usage{Quality: "exact", Completeness: "complete"})
+	if err != nil || strings.Contains(string(body), "images") {
+		t.Fatalf("%s %v", body, err)
+	}
+}

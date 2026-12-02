@@ -24,7 +24,9 @@ const MAX_REASON_LENGTH: usize = 1024;
 pub enum PriceOverrideError {
     #[error("deployment must be between 1 and 255 characters")]
     Deployment,
-    #[error("operation must be one of chat, chat_stream, embeddings")]
+    #[error(
+        "operation must be one of chat, chat_stream, embeddings, chat_batch, embeddings_batch, image_generation, transcription, speech"
+    )]
     Operation,
     #[error("prices must be non-negative")]
     Price,

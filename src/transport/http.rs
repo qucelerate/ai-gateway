@@ -82,6 +82,8 @@ const ME_PHOTO_PATH: &str = "/api/admin/v1/me/photo";
 
 pub fn router(state: AppState) -> Router {
     let inference_body = state.inference_max_body_bytes();
+    // A transcription's form carries a clip of up to 25 MB (D-038).
+    let audio_body = inference_body.max(crate::transport::inference::TRANSCRIPTION_MAX_BODY_BYTES);
     // Each subtree is closed with its own state first, then the closed
     // `Router<()>`s are merged. Organization/access and service-identity lanes
     // are human-session-only; API-key bearer tokens are never accepted here.
@@ -158,6 +160,31 @@ pub fn router(state: AppState) -> Router {
             crate::transport::inference::EMBEDDINGS_PATH,
             post(crate::transport::inference::embeddings)
                 .layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::inference::IMAGE_GENERATIONS_PATH,
+            post(crate::transport::inference::image_generations)
+                .layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::inference::TRANSCRIPTIONS_PATH,
+            post(crate::transport::inference::transcriptions)
+                .layer(DefaultBodyLimit::max(audio_body)),
+        )
+        .route(
+            crate::transport::inference::SPEECH_PATH,
+            post(crate::transport::inference::speech).layer(DefaultBodyLimit::max(inference_body)),
+        )
+        // Realtime voice (D-039): a WebSocket upgrade over HTTP/1.1, or an
+        // extended CONNECT over HTTP/2 (RFC 8441).
+        .route(
+            crate::transport::realtime::REALTIME_PATH,
+            get(crate::transport::realtime::realtime).connect(crate::transport::realtime::realtime),
+        )
+        .route(
+            crate::transport::realtime::CLIENT_SECRETS_PATH,
+            post(crate::transport::realtime::client_secrets)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .merge(crate::transport::batches::routes())
         .with_state(state.clone());
@@ -416,6 +443,8 @@ pub fn router(state: AppState) -> Router {
 /// database role no access to admin tables.
 pub fn data_plane_router(state: AppState) -> Router {
     let inference_body = state.inference_max_body_bytes();
+    // A transcription's form carries a clip of up to 25 MB (D-038).
+    let audio_body = inference_body.max(crate::transport::inference::TRANSCRIPTION_MAX_BODY_BYTES);
     let routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -432,6 +461,31 @@ pub fn data_plane_router(state: AppState) -> Router {
             crate::transport::inference::EMBEDDINGS_PATH,
             post(crate::transport::inference::embeddings)
                 .layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::inference::IMAGE_GENERATIONS_PATH,
+            post(crate::transport::inference::image_generations)
+                .layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::inference::TRANSCRIPTIONS_PATH,
+            post(crate::transport::inference::transcriptions)
+                .layer(DefaultBodyLimit::max(audio_body)),
+        )
+        .route(
+            crate::transport::inference::SPEECH_PATH,
+            post(crate::transport::inference::speech).layer(DefaultBodyLimit::max(inference_body)),
+        )
+        // Realtime voice (D-039): a WebSocket upgrade over HTTP/1.1, or an
+        // extended CONNECT over HTTP/2 (RFC 8441).
+        .route(
+            crate::transport::realtime::REALTIME_PATH,
+            get(crate::transport::realtime::realtime).connect(crate::transport::realtime::realtime),
+        )
+        .route(
+            crate::transport::realtime::CLIENT_SECRETS_PATH,
+            post(crate::transport::realtime::client_secrets)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .merge(crate::transport::batches::routes())
         .with_state(state);
@@ -703,7 +757,10 @@ async fn track(request: Request, next: Next) -> Response {
         HTTP_DURATION, HTTP_REQUESTS, HTTP_VERSIONS, INFERENCE_REQUESTS, ProblemCode,
         global as metrics,
     };
-    use crate::transport::inference::{CHAT_PATH, EMBEDDINGS_PATH, STREAM_PATH};
+    use crate::transport::inference::{
+        CHAT_PATH, EMBEDDINGS_PATH, IMAGE_GENERATIONS_PATH, SPEECH_PATH, STREAM_PATH,
+        TRANSCRIPTIONS_PATH,
+    };
 
     let started = Instant::now();
     let route = request
@@ -742,6 +799,10 @@ async fn track(request: Request, next: Next) -> Response {
         CHAT_PATH => Some("chat"),
         STREAM_PATH => Some("chat_stream"),
         EMBEDDINGS_PATH => Some("embeddings"),
+        IMAGE_GENERATIONS_PATH => Some("image_generation"),
+        TRANSCRIPTIONS_PATH => Some("transcription"),
+        SPEECH_PATH => Some("speech"),
+        crate::transport::realtime::REALTIME_PATH => Some("realtime"),
         _ => None,
     };
     if let Some(operation) = operation {
@@ -750,6 +811,8 @@ async fn track(request: Request, next: Next) -> Response {
             // A started stream counts its own outcome when it ends.
             None if response.status().is_success() && operation == "chat_stream" => None,
             None if response.status().is_success() => Some("ok"),
+            // A realtime session that opened (D-039).
+            None if response.status() == StatusCode::SWITCHING_PROTOCOLS => Some("ok"),
             // A rejection the handler never saw, such as an oversized body.
             None => Some("rejected"),
         };

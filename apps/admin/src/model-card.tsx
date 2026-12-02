@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, listFilter, newIdempotencyKey, type ApiProblem, type CardDeployment, type CardNote, type CardEvaluation, type CardFact, type GovernanceEntry, type ModelCard, type PublicCard, type RequestStats, type UsageAggregate } from './api';
+import { imageOptionsText } from './image-options';
+import { audioPricesText } from './audio-prices';
 import { formatMoney } from './money';
 import { ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { AppLink, Badge, Button, DataCell, FormField, TextArea, TextInput, DataGrid, Message, TableBody, TableHead, TableHeader, TableRow, formatDate } from './ui';
@@ -29,7 +31,7 @@ export function useCardModel(): string | null {
   return model;
 }
 
-const operationLabels: Record<string, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Batch chat', embeddings_batch: 'Batch embeddings' };
+const operationLabels: Record<string, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Batch chat', embeddings_batch: 'Batch embeddings', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 /** Embeddings bill input only. */
 const embeds = (operation: string) => operation === 'embeddings' || operation === 'embeddings_batch';
 const availabilityLabels: Record<string, [string, 'success' | 'danger' | 'warning' | 'neutral']> = {
@@ -347,7 +349,7 @@ function Deployments({ deployments, family }: { deployments: CardDeployment[]; f
               <DataCell label="Location">{deployment.location ?? '—'}</DataCell>
               <DataCell label="Aliases">{deployment.routes.length ? deployment.routes.map(route => route.alias).filter((alias, i, all) => all.indexOf(alias) === i).join(', ') : '—'}</DataCell>
               <DataCell label="Price per 1M tokens">
-                {deployment.operations.map(({ operation, price }) => (
+                {deployment.operations.map(({ operation, price, image_options, audio_input, max_output_tokens, tools, realtime }) => (
                   <div key={operation}>
                     {operationLabels[operation] ?? operation}:{' '}
                     {price ? (
@@ -359,6 +361,24 @@ function Deployments({ deployments, family }: { deployments: CardDeployment[]; f
                       </>
                     ) : (
                       <span className="muted">not priced, so not routed</span>
+                    )}
+                    {image_options?.length ? (
+                      <ul className="plain-list" aria-label={`${deployment.deployment} image sizes and qualities`}>
+                        {imageOptionsText(image_options, price?.image_prices, price?.currency ?? null).map(text => <li key={text}>{text}</li>)}
+                      </ul>
+                    ) : null}
+                    {audio_input || audioPricesText(price, price?.currency ?? 'USD').length ? (
+                      <ul className="plain-list" aria-label={`${deployment.deployment} ${operationLabels[operation] ?? operation} audio`}>
+                        {audio_input && <li>Hears audio in chat</li>}
+                        {audioPricesText(price, price?.currency ?? 'USD').map(text => <li key={text}>{text}</li>)}
+                      </ul>
+                    ) : null}
+                    {operation === 'realtime' && (
+                      <ul className="plain-list" aria-label={`${deployment.deployment} realtime sessions`}>
+                        <li>{`Voice sessions; responses up to ${max_output_tokens.toLocaleString('en')} tokens`}</li>
+                        {realtime && <li>{`Sessions up to ${Math.round(realtime.max_session_seconds / 60).toLocaleString('en')} min; each response reads up to ${realtime.max_input_tokens.toLocaleString('en')} tokens`}</li>}
+                        {tools && <li>Takes function tools</li>}
+                      </ul>
                     )}
                   </div>
                 ))}

@@ -1,0 +1,86 @@
+{
+  "name": "image_generation_basic",
+  "description": "An image generation call sends every option and returns each image's base64 bytes, a revised prompt where the provider rewrote one, and usage.images.",
+  "operation": "images",
+  "call": {
+    "body": {
+      "model": "image-default",
+      "prompt": "A lighthouse at dusk, watercolour",
+      "n": 2,
+      "size": "1024x1024",
+      "quality": "high",
+      "output_format": "png",
+      "user": "user-42"
+    }
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/images/generations",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key"
+    },
+    "body": {
+      "model": "image-default",
+      "prompt": "A lighthouse at dusk, watercolour",
+      "n": 2,
+      "size": "1024x1024",
+      "quality": "high",
+      "output_format": "png",
+      "user": "user-42"
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "x-request-id": "req-img-1"
+      },
+      "json": {
+        "created": 1764547200,
+        "model": "image-default",
+        "data": [
+          {
+            "b64_json": "iVBORw0KGgo=",
+            "revised_prompt": "A watercolour lighthouse at dusk over a calm sea"
+          },
+          {
+            "b64_json": "iVBORw0KGgoAAAANSUhEUg=="
+          }
+        ],
+        "usage": {
+          "input_tokens": 9,
+          "output_tokens": null,
+          "cached_input_tokens": null,
+          "reasoning_tokens": null,
+          "other_tokens": null,
+          "images": 2,
+          "quality": "exact",
+          "completeness": "complete"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "result": {
+      "request_id": "req-img-1",
+      "created": 1764547200,
+      "model": "image-default",
+      "data": [
+        {
+          "b64_json": "iVBORw0KGgo=",
+          "revised_prompt": "A watercolour lighthouse at dusk over a calm sea"
+        },
+        {
+          "b64_json": "iVBORw0KGgoAAAANSUhEUg=="
+        }
+      ],
+      "usage": {
+        "input_tokens": 9,
+        "images": 2
+      }
+    }
+  }
+}

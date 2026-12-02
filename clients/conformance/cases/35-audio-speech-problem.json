@@ -1,0 +1,54 @@
+{
+  "name": "audio_speech_problem",
+  "description": "A refused speech call surfaces its Problem (audio_options_unsupported), not audio, and is not retried (D-038).",
+  "operation": "audio_speech",
+  "call": {
+    "body": {
+      "model": "speech-gemini",
+      "input": "Hello.",
+      "voice": "Kore",
+      "response_format": "mp3"
+    }
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/audio/speech",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key"
+    },
+    "body": {
+      "model": "speech-gemini",
+      "input": "Hello.",
+      "voice": "Kore",
+      "response_format": "mp3"
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 422,
+      "headers": {
+        "x-request-id": "req-speech-3"
+      },
+      "json": {
+        "type": "https://gateway.invalid/problems/audio_options_unsupported",
+        "title": "error",
+        "status": 422,
+        "instance": "/api/inference/v1/audio/speech",
+        "detail": "A Gemini deployment returns wav or pcm only.",
+        "code": "audio_options_unsupported",
+        "request_id": "req-speech-3"
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "error": {
+      "kind": "problem",
+      "status": 422,
+      "code": "audio_options_unsupported",
+      "request_id": "req-speech-3"
+    }
+  }
+}

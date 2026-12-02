@@ -1,0 +1,52 @@
+{
+  "name": "audio_speech_basic",
+  "description": "A speech call sends JSON and returns the body's audio bytes as given, its Content-Type, and usage read from the X-Gateway-Usage-* headers (characters here; absent headers are absent counts) (D-038).",
+  "operation": "audio_speech",
+  "call": {
+    "body": {
+      "model": "speech-default",
+      "input": "Hello, world.",
+      "voice": "alloy"
+    }
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/audio/speech",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key"
+    },
+    "body": {
+      "model": "speech-default",
+      "input": "Hello, world.",
+      "voice": "alloy"
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "audio/mpeg",
+        "x-request-id": "req-speech-1",
+        "x-gateway-usage-characters": "13",
+        "x-gateway-usage-quality": "exact",
+        "x-gateway-usage-completeness": "complete"
+      },
+      "base64": "SUQzBAAAAAAAAP/7kAANCg=="
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "result": {
+      "request_id": "req-speech-1",
+      "content_type": "audio/mpeg",
+      "audio": "SUQzBAAAAAAAAP/7kAANCg==",
+      "usage": {
+        "characters": 13,
+        "quality": "exact",
+        "completeness": "complete"
+      }
+    }
+  }
+}

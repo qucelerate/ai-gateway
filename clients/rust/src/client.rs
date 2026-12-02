@@ -17,12 +17,16 @@ use crate::error::{Error, Problem};
 use crate::sse::{MAX_EVENT_BYTES, Parser, RawEvent};
 use crate::types::{
     Batch, BatchList, BatchRequest, ChatRequest, ChatResponse, EmbeddingRequest, EmbeddingResponse,
-    FileObject, StreamEvent,
+    FileObject, ImageGenerationRequest, ImageGenerationResponse, SpeechRequest, SpeechResponse,
+    StreamEvent, TranscriptionRequest, TranscriptionResponse, Usage, random_boundary,
 };
 
 const CHAT_PATH: &str = "/api/inference/v1/chat/completions";
 const STREAM_PATH: &str = "/api/inference/v1/chat/completions/stream";
 const EMBEDDINGS_PATH: &str = "/api/inference/v1/embeddings";
+const IMAGES_PATH: &str = "/api/inference/v1/images/generations";
+const TRANSCRIPTIONS_PATH: &str = "/api/inference/v1/audio/transcriptions";
+const SPEECH_PATH: &str = "/api/inference/v1/audio/speech";
 const FILES_PATH: &str = "/api/inference/v1/files";
 const BATCHES_PATH: &str = "/api/inference/v1/batches";
 const REQUEST_ID: &str = "x-request-id";
@@ -237,6 +241,84 @@ impl Client {
         Ok(response)
     }
 
+    /// Generate images from a prompt (D-037). Each image comes back as
+    /// base64; [`GeneratedImage::bytes`](crate::GeneratedImage::bytes)
+    /// decodes it.
+    pub async fn image_generations(
+        &self,
+        request: &ImageGenerationRequest,
+    ) -> Result<ImageGenerationResponse, Error> {
+        self.image_generations_with(request, RequestOptions::default())
+            .await
+    }
+
+    pub async fn image_generations_with(
+        &self,
+        request: &ImageGenerationRequest,
+        options: RequestOptions,
+    ) -> Result<ImageGenerationResponse, Error> {
+        let (headers, body) = self.send(IMAGES_PATH, request, &options, false).await?;
+        let mut response: ImageGenerationResponse = decode(&body)?;
+        response.request_id = request_id(&headers);
+        Ok(response)
+    }
+
+    /// Transcribe an audio clip (D-038). The clip goes as a multipart form,
+    /// built once and resent unchanged on a retry.
+    pub async fn audio_transcriptions(
+        &self,
+        request: &TranscriptionRequest,
+    ) -> Result<TranscriptionResponse, Error> {
+        self.audio_transcriptions_with(request, RequestOptions::default())
+            .await
+    }
+
+    pub async fn audio_transcriptions_with(
+        &self,
+        request: &TranscriptionRequest,
+        options: RequestOptions,
+    ) -> Result<TranscriptionResponse, Error> {
+        let key = match &options.idempotency_key {
+            Some(key) => key.clone(),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        let form = request.form(random_boundary);
+        let (headers, body) = self
+            .plain(
+                reqwest::Method::POST,
+                TRANSCRIPTIONS_PATH.into(),
+                Some(form),
+                Some(key),
+                &options,
+            )
+            .await?;
+        let mut response: TranscriptionResponse = decode(&body)?;
+        response.request_id = request_id(&headers);
+        Ok(response)
+    }
+
+    /// Generate speech from text (D-038). The audio comes back as the
+    /// response's bytes, its usage from the `X-Gateway-Usage-*` headers.
+    pub async fn audio_speech(&self, request: &SpeechRequest) -> Result<SpeechResponse, Error> {
+        self.audio_speech_with(request, RequestOptions::default())
+            .await
+    }
+
+    pub async fn audio_speech_with(
+        &self,
+        request: &SpeechRequest,
+        options: RequestOptions,
+    ) -> Result<SpeechResponse, Error> {
+        let (headers, audio) = self.send(SPEECH_PATH, request, &options, false).await?;
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        Ok(SpeechResponse {
+            content_type: header(CONTENT_TYPE.as_str()).map(str::to_owned),
+            usage: Usage::from_headers(header),
+            request_id: request_id(&headers),
+            audio,
+        })
+    }
+
     /// Stream a chat completion. The returned stream yields events until
     /// `response.completed`; a terminal error or an early close is an `Err`.
     /// Dropping the stream closes the connection.
@@ -395,8 +477,16 @@ impl Client {
         Ok(body)
     }
 
-    /// A files or batches call, retried only as `attempts` retries.
-    async fn plain(
+    pub(crate) fn base_url(&self) -> &str {
+        &self.inner.base_url
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.inner.api_key
+    }
+
+    /// A files, batches or realtime call, retried only as `attempts` retries.
+    pub(crate) async fn plain(
         &self,
         method: reqwest::Method,
         path: String,
@@ -579,7 +669,7 @@ async fn checked(request: reqwest::RequestBuilder) -> Result<reqwest::Response, 
     }
 }
 
-fn request_id(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get(REQUEST_ID)
         .and_then(|value| value.to_str().ok())
@@ -605,7 +695,7 @@ fn segment(id: &str) -> Result<&str, Error> {
     }
 }
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(body).map_err(|error| Error::Decode(error.to_string()))
 }
 

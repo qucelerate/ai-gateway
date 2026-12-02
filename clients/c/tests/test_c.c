@@ -297,6 +297,12 @@ static void test_null(void) {
     gw_embedding_request_free(NULL);
     gw_chat_response_free(NULL);
     gw_embedding_response_free(NULL);
+    gw_image_request_free(NULL);
+    gw_image_response_free(NULL);
+    gw_transcription_request_free(NULL);
+    gw_transcription_response_free(NULL);
+    gw_speech_request_free(NULL);
+    gw_speech_response_free(NULL);
     gw_stream_free(NULL);
     CHECK(gw_error_message(NULL) == NULL || gw_error_message(NULL)[0] == '\0');
     CHECK(gw_error_code(NULL) == NULL);
@@ -681,6 +687,43 @@ static void test_tools(void) {
                       "\"content\":null,\"tool_calls\":[{\"id\":1}]}}]}") == GW_E_DECODE);
 }
 
+/* --------------------------------------------------------- content parts */
+
+static void test_content_parts(void) {
+    gw_chat_request *request = gw_chat_request_new("m");
+    CHECK(gw_chat_request_add_text_part(request, "x") == GW_E_CONFIG); /* no message */
+    CHECK(gw_chat_request_add_message(request, "system", "Be brief.") == GW_OK);
+    CHECK(gw_chat_request_add_text_part(request, "x") == GW_E_CONFIG); /* not user */
+    CHECK(gw_chat_request_add_message(request, "user", "What is this?") == GW_OK);
+    CHECK(gw_chat_request_add_text_part(NULL, "x") == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_text_part(request, NULL) == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_image_url_part(request, NULL, NULL) == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_image_url_part(request, "data:image/gif;base64,R0lG", "medium") == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_image_part(request, NULL, 1, "image/png", NULL) == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_image_part(request, "\x89PNG", 4, NULL, NULL) == GW_E_CONFIG);
+    /* The string content becomes the first text part. */
+    CHECK(gw_chat_request_add_image_part(request, "\x89PNG", 4, "image/png", "low") == GW_OK);
+    CHECK(gw_chat_request_add_text_part_n(request, "a\0b", 3) == GW_OK);
+    CHECK(gw_chat_request_add_message(request, "user", "") == GW_OK);
+    CHECK(gw_chat_request_add_image_url_part(request, "data:image/gif;base64,R0lG", NULL) == GW_OK);
+    CHECK(gw_chat_request_add_image_part(request, "f", 1, "image/webp", NULL) == GW_OK);
+    CHECK(gw_chat_request_add_image_part(request, "fo", 2, "image/webp", NULL) == GW_OK);
+    CHECK(gw_chat_request_add_image_part(request, "", 0, "image/webp", "high") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "{\"role\":\"system\",\"content\":\"Be brief.\"},"
+                               "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is this?\"},"
+                               "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw==\","
+                               "\"detail\":\"low\"}},{\"type\":\"text\",\"text\":\"a\\u0000b\"}]},"
+                               "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":"
+                               "{\"url\":\"data:image/gif;base64,R0lG\"}},"
+                               "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,Zg==\"}},"
+                               "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,Zm8=\"}},"
+                               "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,\","
+                               "\"detail\":\"high\"}}]}"));
+    free(json);
+    gw_chat_request_free(request);
+}
+
 /* ---------------------------------------------------- files and batches */
 
 typedef struct captured {
@@ -799,6 +842,425 @@ static char *reply_with(const char *body) {
              "Connection: close\r\n\r\n%s",
              strlen(body), body);
     return reply;
+}
+
+/* ------------------------------------------------------ image generation */
+
+static gw_status image_status(const char *body) {
+    gw_status status = GW_OK;
+    char message[256];
+    gw_image_response *response = gw_image_response_parse(body, strlen(body), NULL, &status, message, sizeof message);
+    CHECK((response != NULL) == (status == GW_OK));
+    gw_image_response_free(response);
+    return status;
+}
+
+static void test_images(void) {
+    /* Options are checked and replace earlier values. */
+    CHECK(gw_image_request_new(NULL, "p") == NULL);
+    CHECK(gw_image_request_new("m", NULL) == NULL);
+    gw_image_request *request = gw_image_request_new("image-default", "A lighthouse");
+    CHECK(gw_image_request_set_n(request, 0) == GW_E_CONFIG);
+    CHECK(gw_image_request_set_n(request, 5) == GW_E_CONFIG);
+    CHECK(gw_image_request_set_n(NULL, 1) == GW_E_CONFIG);
+    CHECK(gw_image_request_set_n(request, 1) == GW_OK);
+    CHECK(gw_image_request_set_n(request, 2) == GW_OK);
+    CHECK(gw_image_request_set_size(request, NULL) == GW_E_CONFIG);
+    CHECK(gw_image_request_set_size(request, "") == GW_E_CONFIG);
+    CHECK(gw_image_request_set_size(request, "1024x1024") == GW_OK);
+    CHECK(gw_image_request_set_quality(request, "high") == GW_OK);
+    CHECK(gw_image_request_set_output_format(request, "jpeg") == GW_OK);
+    CHECK(gw_image_request_set_output_format(request, "webp") == GW_OK);
+    CHECK(gw_image_request_set_user(request, "user-42") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strcmp(json, "{\"model\":\"image-default\",\"prompt\":\"A lighthouse\",\"n\":2,"
+                               "\"size\":\"1024x1024\",\"quality\":\"high\",\"output_format\":\"webp\","
+                               "\"user\":\"user-42\"}") == 0);
+    free(json);
+
+    /* Every shape the accessors rely on is checked; images decode from base64. */
+    CHECK(image_status("{\"created\":1,\"model\":\"m\",\"data\":[]}") == GW_OK);
+    CHECK(image_status("{\"model\":\"m\",\"data\":[]}") == GW_E_DECODE);
+    CHECK(image_status("{\"created\":1,\"data\":[]}") == GW_E_DECODE);
+    CHECK(image_status("{\"created\":1,\"model\":\"m\"}") == GW_E_DECODE);
+    CHECK(image_status("{\"created\":1,\"model\":\"m\",\"data\":[{}]}") == GW_E_DECODE);
+    CHECK(image_status("{\"created\":1,\"model\":\"m\",\"data\":[{\"b64_json\":1}]}") == GW_E_DECODE);
+    CHECK(image_status("{\"created\":1,\"model\":\"m\",\"data\":[{\"b64_json\":\"Zm8\"}]}") == GW_OK);
+    const char *bad[] = {"Z", "Zm9v!", "Zm8==", "Zg=", "Z===", "=Zm8", "Zm 9v"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char body[128];
+        snprintf(body, sizeof body, "{\"created\":1,\"model\":\"m\",\"data\":[{\"b64_json\":\"%s\"}]}", bad[i]);
+        if (image_status(body) != GW_E_DECODE) {
+            failures++;
+            fprintf(stderr, "base64 %s was accepted\n", bad[i]);
+        }
+    }
+    CHECK(image_status("{\"created\":1,\"model\":\"m\",\"data\":[],\"usage\":{\"images\":\"2\"}}") ==
+          GW_E_DECODE);
+
+    /* A call sends the request with an Idempotency-Key and decodes every image. */
+    char *reply = reply_with("{\"created\":1764547200,\"model\":\"image-default\",\"data\":["
+                             "{\"b64_json\":\"iVBORw0KGgo=\",\"revised_prompt\":\"A watercolour lighthouse\"},"
+                             "{\"b64_json\":\"AGFi\"},{\"b64_json\":\"\"}],\"usage\":{\"input_tokens\":9,"
+                             "\"output_tokens\":null,\"images\":3,\"quality\":\"exact\","
+                             "\"completeness\":\"complete\"},\"future\":1}");
+    captured call = serve_capture(reply);
+    char url[64];
+    gw_client *client = client_for(url_of(&call.s, url, sizeof url), 20000);
+    gw_image_response *response = NULL;
+    gw_error *error = NULL;
+    CHECK(gw_image_generations(client, request, NULL, &response, &error) == GW_OK);
+    CHECK(error == NULL && response != NULL);
+    CHECK(gw_image_response_created(response) == 1764547200);
+    CHECK(strcmp(gw_image_response_model(response), "image-default") == 0);
+    CHECK(strcmp(gw_image_response_request_id(response), "req-1") == 0);
+    CHECK(gw_image_response_count(response) == 3);
+    size_t length = 0;
+    const unsigned char *bytes = gw_image_response_bytes(response, 0, &length);
+    CHECK(bytes && length == 8 && memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0);
+    CHECK(strcmp(gw_image_response_b64_json(response, 0, &length), "iVBORw0KGgo=") == 0 && length == 12);
+    CHECK(strcmp(gw_image_response_revised_prompt(response, 0), "A watercolour lighthouse") == 0);
+    bytes = gw_image_response_bytes(response, 1, &length);
+    CHECK(bytes && length == 3 && memcmp(bytes, "\0ab", 3) == 0);
+    CHECK(gw_image_response_revised_prompt(response, 1) == NULL);
+    bytes = gw_image_response_bytes(response, 2, &length);
+    CHECK(bytes && length == 0);
+    CHECK(gw_image_response_bytes(response, 3, &length) == NULL && length == 0);
+    CHECK(gw_image_response_b64_json(response, 3, NULL) == NULL);
+    const gw_usage *usage = gw_image_response_usage(response);
+    int64_t value = 0;
+    CHECK(gw_usage_get(usage, GW_USAGE_IMAGES, &value) && value == 3);
+    CHECK(gw_usage_get(usage, GW_USAGE_INPUT_TOKENS, &value) && value == 9);
+    CHECK(!gw_usage_get(usage, GW_USAGE_OUTPUT_TOKENS, &value));
+    gw_image_response_free(response);
+    char *sent = captured_request(&call, &length);
+    CHECK(strncmp(sent, "POST /api/inference/v1/images/generations HTTP/1.1\r\n", 52) == 0);
+    CHECK(has_header(sent, "Idempotency-Key"));
+    CHECK(strstr(sent, "\"output_format\":\"webp\"") != NULL);
+    free(sent);
+    free(reply);
+
+    /* A problem fails the call with its code; nothing is returned. */
+    const char problem[] = "{\"type\":\"about:blank\",\"title\":\"Unsupported\",\"status\":422,"
+                           "\"code\":\"image_options_unsupported\",\"detail\":\"size\",\"request_id\":\"req-2\"}";
+    char refused[512];
+    snprintf(refused, sizeof refused,
+             "HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/problem+json\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(problem), problem);
+    captured failed = serve_capture(refused);
+    gw_client_free(client);
+    client = client_for(url_of(&failed.s, url, sizeof url), 20000);
+    CHECK(gw_image_generations(client, request, NULL, &response, &error) == GW_E_PROBLEM);
+    CHECK(response == NULL && error && gw_error_http_status(error) == 422);
+    CHECK(error && strcmp(gw_error_code(error), "image_options_unsupported") == 0);
+    gw_error_free(error);
+    free(captured_request(&failed, &length));
+    CHECK(gw_image_generations(client, NULL, NULL, &response, NULL) == GW_E_CONFIG);
+    CHECK(gw_image_response_count(NULL) == 0 && gw_image_response_usage(NULL) == NULL);
+    gw_client_free(client);
+    gw_image_request_free(request);
+}
+
+/* ----------------------------------------------------------------- audio */
+
+static void test_audio_part(void) {
+    gw_chat_request *request = gw_chat_request_new("m");
+    CHECK(gw_chat_request_add_audio_part(request, "RIFF", 4, "wav") == GW_E_CONFIG); /* no message */
+    CHECK(gw_chat_request_add_message(request, "assistant", "Hi.") == GW_OK);
+    CHECK(gw_chat_request_add_audio_part(request, "RIFF", 4, "wav") == GW_E_CONFIG); /* not user */
+    CHECK(gw_chat_request_add_message(request, "user", "What is said?") == GW_OK);
+    CHECK(gw_chat_request_add_audio_part(NULL, "RIFF", 4, "wav") == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_audio_part(request, NULL, 1, "wav") == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_audio_part(request, "RIFF", 4, NULL) == GW_E_CONFIG);
+    CHECK(gw_chat_request_add_audio_part(request, "RIFF", 4, "") == GW_E_CONFIG);
+    /* The clip is base64 without a data: prefix; its NUL and CR LF bytes survive. */
+    CHECK(gw_chat_request_add_audio_part(request, "\0\r\n\xff", 4, "wav") == GW_OK);
+    CHECK(gw_chat_request_add_audio_part(request, "ID3", 3, "mp3") == GW_OK);
+    CHECK(gw_chat_request_add_audio_part(request, "", 0, "wav") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is said?\"},"
+                               "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"AA0K/w==\",\"format\":\"wav\"}},"
+                               "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"SUQz\",\"format\":\"mp3\"}},"
+                               "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"\",\"format\":\"wav\"}}]}"));
+    free(json);
+    gw_chat_request_free(request);
+}
+
+static gw_status transcription_status(const char *body) {
+    gw_status status = GW_OK;
+    char message[256];
+    gw_transcription_response *response =
+        gw_transcription_response_parse(body, strlen(body), NULL, &status, message, sizeof message);
+    CHECK((response != NULL) == (status == GW_OK));
+    gw_transcription_response_free(response);
+    return status;
+}
+
+/** The value of the header `name` in a captured request, copied into `out`; false when absent. */
+static bool header_value(const char *request, const char *name, char *out, size_t size) {
+    const char *end = strstr(request, "\r\n\r\n");
+    size_t n = strlen(name);
+    for (const char *line = strstr(request, "\r\n"); line && line < end; line = strstr(line + 2, "\r\n")) {
+        if (strncasecmp(line + 2, name, n) == 0 && line[2 + n] == ':') {
+            const char *value = line + 2 + n + 1;
+            while (*value == ' ') {
+                value++;
+            }
+            const char *stop = strstr(value, "\r\n");
+            snprintf(out, size, "%.*s", (int)(stop - value), value);
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Whether `needle` (with its length) occurs in the `length` bytes at `data`. */
+static bool has_bytes(const char *data, size_t length, const char *needle, size_t needle_length) {
+    for (size_t i = 0; needle_length <= length && i <= length - needle_length; i++) {
+        if (memcmp(data + i, needle, needle_length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_transcriptions(void) {
+    /* Options are checked and replace earlier values; the clip is copied. */
+    CHECK(gw_transcription_request_new(NULL, "a", 1) == NULL);
+    CHECK(gw_transcription_request_new("m", NULL, 1) == NULL);
+    gw_transcription_request *empty = gw_transcription_request_new("m", NULL, 0);
+    CHECK(empty != NULL);
+    gw_transcription_request_free(empty);
+    char clip[] = "RIFF\0\r\n--x\r\n\xff\x80tail";
+    size_t clip_length = sizeof clip - 1;
+    gw_transcription_request *request = gw_transcription_request_new("transcribe-default", clip, clip_length);
+    clip[0] = 'X';
+    CHECK(gw_transcription_request_set_temperature(request, -0.1) == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_temperature(request, 1.5) == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_temperature(request, 0.0 / 0.0) == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_temperature(NULL, 0.5) == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_temperature(request, 0.5) == GW_OK);
+    CHECK(gw_transcription_request_set_temperature(request, 0.1) == GW_OK);
+    CHECK(gw_transcription_request_set_language(request, "") == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_language(NULL, "en") == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_language(request, "de") == GW_OK);
+    CHECK(gw_transcription_request_set_language(request, "en") == GW_OK);
+    CHECK(gw_transcription_request_set_prompt(request, "Gateway, \"Qucelerate\"") == GW_OK);
+    CHECK(gw_transcription_request_set_user(request, "user-42") == GW_OK);
+    CHECK(gw_transcription_request_set_filename(request, NULL) == GW_E_CONFIG);
+    CHECK(gw_transcription_request_set_filename(request, "m\"e\r\nmo\xc3\xa9.wav") == GW_OK);
+
+    /* Every shape the accessors rely on is checked. */
+    CHECK(transcription_status("{\"text\":\"hi\",\"usage\":null}") == GW_OK);
+    CHECK(transcription_status("{\"text\":\"hi\"}") == GW_OK);
+    CHECK(transcription_status("{\"usage\":null}") == GW_E_DECODE);
+    CHECK(transcription_status("{\"text\":1}") == GW_E_DECODE);
+    CHECK(transcription_status("[]") == GW_E_DECODE);
+    CHECK(transcription_status("{\"text\":\"hi\",\"usage\":{\"audio_seconds\":\"3\"}}") == GW_E_DECODE);
+
+    /* A call sends the form with an Idempotency-Key, the clip's bytes intact. */
+    char *reply = reply_with("{\"text\":\"What time\\u0000is it?\",\"usage\":{\"input_tokens\":null,"
+                             "\"audio_seconds\":3,\"audio_input_tokens\":40,\"quality\":\"exact\","
+                             "\"completeness\":\"complete\"}}");
+    captured call = serve_capture(reply);
+    char url[64];
+    gw_client *client = client_for(url_of(&call.s, url, sizeof url), 20000);
+    gw_transcription_response *response = NULL;
+    gw_error *error = NULL;
+    CHECK(gw_audio_transcriptions(client, request, NULL, &response, &error) == GW_OK);
+    CHECK(error == NULL && response != NULL);
+    size_t length = 0;
+    const char *text = gw_transcription_response_text(response, &length);
+    CHECK(text && length == 16 && memcmp(text, "What time\0is it?", 16) == 0);
+    CHECK(strcmp(gw_transcription_response_request_id(response), "req-1") == 0);
+    const gw_usage *usage = gw_transcription_response_usage(response);
+    int64_t value = 0;
+    CHECK(gw_usage_get(usage, GW_USAGE_AUDIO_SECONDS, &value) && value == 3);
+    CHECK(gw_usage_get(usage, GW_USAGE_AUDIO_INPUT_TOKENS, &value) && value == 40);
+    CHECK(!gw_usage_get(usage, GW_USAGE_INPUT_TOKENS, &value));
+    CHECK(!gw_usage_get(usage, GW_USAGE_CHARACTERS, &value));
+    CHECK(!gw_usage_get(usage, (gw_usage_counter)10, &value));
+    gw_transcription_response_free(response);
+    char *sent = captured_request(&call, &length);
+    CHECK(strncmp(sent, "POST /api/inference/v1/audio/transcriptions HTTP/1.1\r\n", 54) == 0);
+    CHECK(has_header(sent, "Idempotency-Key"));
+    char type[128] = "";
+    CHECK(header_value(sent, "Content-Type", type, sizeof type));
+    const char prefix[] = "multipart/form-data; boundary=----gateway-";
+    CHECK(strncmp(type, prefix, sizeof prefix - 1) == 0 && strlen(type) == sizeof prefix - 1 + 32 &&
+          strspn(type + sizeof prefix - 1, "0123456789abcdef") == 32);
+    const char *boundary = strstr(type, "boundary=") + 9;
+    char expected[1024];
+    int expected_length =
+        snprintf(expected, sizeof expected,
+                 "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntranscribe-default\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nGateway, \"Qucelerate\"\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.1\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nuser-42\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+                 "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"m%%22e%%0D%%0Amo\xc3\xa9.wav\"\r\n"
+                 "Content-Type: application/octet-stream\r\n\r\n",
+                 boundary, boundary, boundary, boundary, boundary, boundary, boundary);
+    const char *body = strstr(sent, "\r\n\r\n") + 4;
+    size_t body_length = length - (size_t)(body - sent);
+    char tail[96];
+    int tail_length = snprintf(tail, sizeof tail, "\r\n--%s--\r\n", boundary);
+    CHECK(expected_length > 0 && body_length == (size_t)expected_length + clip_length + (size_t)tail_length);
+    CHECK(memcmp(body, expected, (size_t)expected_length) == 0);
+    CHECK(memcmp(body + expected_length, "RIFF\0\r\n--x\r\n\xff\x80tail", clip_length) == 0);
+    CHECK(memcmp(body + expected_length + clip_length, tail, (size_t)tail_length) == 0);
+    char first_boundary[64];
+    snprintf(first_boundary, sizeof first_boundary, "%s", boundary);
+    free(sent);
+    free(reply);
+
+    /* Another call picks another boundary; a request without options sends model and response_format. */
+    gw_transcription_request *bare = gw_transcription_request_new("transcribe-tokens", "ID3", 3);
+    reply = reply_with("{\"text\":\"Hello.\",\"usage\":null}");
+    captured second = serve_capture(reply);
+    gw_client_free(client);
+    client = client_for(url_of(&second.s, url, sizeof url), 20000);
+    CHECK(gw_audio_transcriptions(client, bare, NULL, &response, NULL) == GW_OK);
+    CHECK(response && gw_transcription_response_usage(response) == NULL);
+    gw_transcription_response_free(response);
+    sent = captured_request(&second, &length);
+    CHECK(header_value(sent, "Content-Type", type, sizeof type) && strstr(type, first_boundary) == NULL);
+    CHECK(strstr(sent, "name=\"language\"") == NULL && strstr(sent, "name=\"temperature\"") == NULL);
+    CHECK(strstr(sent, "name=\"model\"\r\n\r\ntranscribe-tokens\r\n") != NULL);
+    CHECK(strstr(sent, "name=\"response_format\"\r\n\r\njson\r\n") != NULL);
+    CHECK(strstr(sent, "name=\"file\"; filename=\"audio\"\r\n") != NULL);
+    CHECK(has_bytes(sent, length, "\r\n\r\nID3\r\n--", 11));
+    free(sent);
+    free(reply);
+    gw_transcription_request_free(bare);
+
+    /* A problem fails the call with its code; nothing is returned. */
+    const char problem[] = "{\"type\":\"about:blank\",\"title\":\"Invalid\",\"status\":422,"
+                           "\"code\":\"audio_request_invalid\",\"detail\":\"not audio\",\"request_id\":\"req-2\"}";
+    char refused[512];
+    snprintf(refused, sizeof refused,
+             "HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/problem+json\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(problem), problem);
+    captured failed = serve_capture(refused);
+    gw_client_free(client);
+    client = client_for(url_of(&failed.s, url, sizeof url), 20000);
+    CHECK(gw_audio_transcriptions(client, request, NULL, &response, &error) == GW_E_PROBLEM);
+    CHECK(response == NULL && error && gw_error_http_status(error) == 422);
+    CHECK(error && strcmp(gw_error_code(error), "audio_request_invalid") == 0);
+    gw_error_free(error);
+    free(captured_request(&failed, &length));
+    CHECK(gw_audio_transcriptions(client, NULL, NULL, &response, NULL) == GW_E_CONFIG);
+    CHECK(gw_audio_transcriptions(NULL, request, NULL, &response, &error) == GW_E_CONFIG);
+    gw_error_free(error);
+    CHECK(gw_transcription_response_text(NULL, &length) == NULL && length == 0);
+    CHECK(gw_transcription_response_usage(NULL) == NULL);
+    gw_client_free(client);
+    gw_transcription_request_free(request);
+}
+
+static void test_speech(void) {
+    /* Options are checked and replace earlier values. */
+    CHECK(gw_speech_request_new(NULL, "Hi.", "alloy") == NULL);
+    CHECK(gw_speech_request_new("m", NULL, "alloy") == NULL);
+    CHECK(gw_speech_request_new("m", "Hi.", NULL) == NULL);
+    gw_speech_request *request = gw_speech_request_new("speech-tokens", "Read this.", "nova");
+    CHECK(gw_speech_request_set_speed(request, 0.2) == GW_E_CONFIG);
+    CHECK(gw_speech_request_set_speed(request, 4.5) == GW_E_CONFIG);
+    CHECK(gw_speech_request_set_speed(NULL, 1.0) == GW_E_CONFIG);
+    CHECK(gw_speech_request_set_speed(request, 2.0) == GW_OK);
+    CHECK(gw_speech_request_set_speed(request, 0.75) == GW_OK);
+    CHECK(gw_speech_request_set_instructions(request, "") == GW_E_CONFIG);
+    CHECK(gw_speech_request_set_instructions(request, "Calm.") == GW_OK);
+    CHECK(gw_speech_request_set_response_format(request, "mp3") == GW_OK);
+    CHECK(gw_speech_request_set_response_format(request, "wav") == GW_OK);
+    CHECK(gw_speech_request_set_user(request, "user-42") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strcmp(json, "{\"model\":\"speech-tokens\",\"input\":\"Read this.\",\"voice\":\"nova\","
+                               "\"speed\":0.75,\"instructions\":\"Calm.\",\"response_format\":\"wav\","
+                               "\"user\":\"user-42\"}") == 0);
+    free(json);
+
+    /* A call returns the body's bytes as audio, with usage read from the headers. */
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nX-Request-Id: req-1\r\n"
+                        "x-gateway-usage-input-tokens: 9\r\nX-Gateway-Usage-Output-Tokens: 420\r\n"
+                        "X-Gateway-Usage-Audio-Output-Tokens: 400\r\nX-Gateway-Usage-Characters: many\r\n"
+                        "X-Gateway-Usage-Quality: exact\r\nX-Gateway-Usage-Completeness: complete\r\n"
+                        "X-Gateway-Usage-Images: 2\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+    char reply[sizeof head + 8];
+    memcpy(reply, head, sizeof head - 1);
+    memcpy(reply + sizeof head - 1, "RIFF\0\xff\r\n", 8);
+    server audio = serve(reply, sizeof head - 1 + 8, 0, 0);
+    char url[64];
+    gw_client *client = client_for(url_of(&audio, url, sizeof url), 20000);
+    gw_speech_response *response = NULL;
+    gw_error *error = NULL;
+    CHECK(gw_audio_speech(client, request, NULL, &response, &error) == GW_OK);
+    CHECK(error == NULL && response != NULL);
+    size_t length = 0;
+    const unsigned char *bytes = gw_speech_response_audio(response, &length);
+    CHECK(bytes && length == 8 && memcmp(bytes, "RIFF\0\xff\r\n", 8) == 0);
+    CHECK(strcmp(gw_speech_response_content_type(response), "audio/wav") == 0);
+    CHECK(strcmp(gw_speech_response_request_id(response), "req-1") == 0);
+    const gw_usage *usage = gw_speech_response_usage(response);
+    int64_t value = 0;
+    CHECK(gw_usage_get(usage, GW_USAGE_INPUT_TOKENS, &value) && value == 9);
+    CHECK(gw_usage_get(usage, GW_USAGE_OUTPUT_TOKENS, &value) && value == 420);
+    CHECK(gw_usage_get(usage, GW_USAGE_AUDIO_OUTPUT_TOKENS, &value) && value == 400);
+    CHECK(!gw_usage_get(usage, GW_USAGE_CHARACTERS, &value)); /* not a number: absent */
+    CHECK(!gw_usage_get(usage, GW_USAGE_IMAGES, &value));     /* not a speech header */
+    CHECK(strcmp(gw_usage_quality(usage), "exact") == 0 && strcmp(gw_usage_completeness(usage), "complete") == 0);
+    gw_speech_response_free(response);
+    server_close(&audio);
+
+    /* Without usage headers there is no usage; the request is the JSON body with an Idempotency-Key. */
+    const char plain[] = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nX-Gateway-Usage-Characters: 1x\r\n"
+                         "X-Gateway-Usage-Output-Tokens: 99999999999999999999\r\nContent-Length: 3\r\n"
+                         "Connection: close\r\n\r\nID3";
+    captured call = serve_capture(plain);
+    gw_client_free(client);
+    client = client_for(url_of(&call.s, url, sizeof url), 20000);
+    gw_call_options *options = gw_call_options_new();
+    CHECK(gw_call_options_set_idempotency_key(options, "speech-key-1") == GW_OK);
+    CHECK(gw_audio_speech(client, request, options, &response, NULL) == GW_OK);
+    CHECK(response && gw_speech_response_usage(response) == NULL);
+    CHECK(gw_speech_response_request_id(response) == NULL);
+    bytes = gw_speech_response_audio(response, &length);
+    CHECK(bytes && length == 3 && memcmp(bytes, "ID3", 3) == 0);
+    gw_speech_response_free(response);
+    gw_call_options_free(options);
+    char *sent = captured_request(&call, &length);
+    CHECK(strncmp(sent, "POST /api/inference/v1/audio/speech HTTP/1.1\r\n", 46) == 0);
+    char header[128] = "";
+    CHECK(header_value(sent, "Idempotency-Key", header, sizeof header) && strcmp(header, "speech-key-1") == 0);
+    CHECK(header_value(sent, "Content-Type", header, sizeof header) && strcmp(header, "application/json") == 0);
+    CHECK(strstr(sent, "\r\n\r\n{\"model\":\"speech-tokens\",\"input\":\"Read this.\"") != NULL);
+    free(sent);
+
+    /* An error response is a problem, never audio; nothing is returned. */
+    const char problem[] = "{\"type\":\"about:blank\",\"title\":\"Unsupported\",\"status\":422,"
+                           "\"code\":\"audio_options_unsupported\",\"detail\":\"wav or pcm\",\"request_id\":\"req-3\"}";
+    char refused[512];
+    snprintf(refused, sizeof refused,
+             "HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/problem+json\r\n"
+             "X-Gateway-Usage-Characters: 6\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(problem), problem);
+    captured failed = serve_capture(refused);
+    gw_client_free(client);
+    client = client_for(url_of(&failed.s, url, sizeof url), 20000);
+    CHECK(gw_audio_speech(client, request, NULL, &response, &error) == GW_E_PROBLEM);
+    CHECK(response == NULL && error && gw_error_http_status(error) == 422);
+    CHECK(error && strcmp(gw_error_code(error), "audio_options_unsupported") == 0);
+    CHECK(error && strcmp(gw_error_request_id(error), "req-3") == 0);
+    gw_error_free(error);
+    free(captured_request(&failed, &length));
+    CHECK(gw_audio_speech(client, NULL, NULL, &response, NULL) == GW_E_CONFIG);
+    CHECK(gw_speech_response_audio(NULL, &length) == NULL && length == 0);
+    CHECK(gw_speech_response_usage(NULL) == NULL && gw_speech_response_content_type(NULL) == NULL);
+    gw_client_free(client);
+    gw_speech_request_free(request);
 }
 
 static void test_files(void) {
@@ -1018,6 +1480,96 @@ static void test_batches(void) {
     CHECK(gw_file_content_data(NULL, &length) == NULL && length == 0);
 }
 
+/* ------------------------------------------------------------- realtime */
+
+static void test_realtime(void) {
+    char url[64];
+    char *reply = reply_with("{\"value\":\"gwrt_abc\",\"expires_at\":1796155260,\"model\":\"voice\",\"extra\":1}");
+    captured mint = serve_capture(reply);
+    gw_client *client = client_for(url_of(&mint.s, url, sizeof url), 20000);
+    gw_call_options *options = gw_call_options_new();
+    CHECK(gw_call_options_set_idempotency_key(options, "ignored") == GW_OK);
+    gw_realtime_secret *secret = NULL;
+    gw_error *error = NULL;
+    CHECK(gw_realtime_client_secret(client, "voice", 120, "user-42", options, &secret, &error) == GW_OK);
+    CHECK(error == NULL && secret != NULL);
+    CHECK(strcmp(gw_realtime_secret_value(secret), "gwrt_abc") == 0);
+    CHECK(gw_realtime_secret_expires_at(secret) == 1796155260);
+    CHECK(strcmp(gw_realtime_secret_model(secret), "voice") == 0);
+    CHECK(strcmp(gw_realtime_secret_request_id(secret), "req-1") == 0);
+    gw_realtime_secret_free(secret);
+    size_t length = 0;
+    char *request = captured_request(&mint, &length);
+    CHECK(strncmp(request, "POST /api/inference/v1/realtime/client_secrets HTTP/1.1\r\n", 57) == 0);
+    CHECK(!has_header(request, "Idempotency-Key"));
+    CHECK(strstr(request, "\r\nAuthorization: Bearer gw_test\r\n") != NULL);
+    CHECK(strstr(request, "\r\n\r\n{\"model\":\"voice\",\"expires_in\":120,\"user\":\"user-42\"}") != NULL);
+    free(request);
+    free(reply);
+    gw_client_free(client);
+
+    /* Only the fields given are sent. */
+    reply = reply_with("{\"value\":\"gwrt_x\",\"expires_at\":1,\"model\":\"voice\"}");
+    captured bare = serve_capture(reply);
+    client = client_for(url_of(&bare.s, url, sizeof url), 20000);
+    CHECK(gw_realtime_client_secret(client, "voice", 0, NULL, NULL, &secret, NULL) == GW_OK);
+    gw_realtime_secret_free(secret);
+    request = captured_request(&bare, &length);
+    CHECK(strstr(request, "\r\n\r\n{\"model\":\"voice\"}") != NULL);
+    free(request);
+    free(reply);
+    gw_client_free(client);
+
+    /* A body off the contract is a decode error. */
+    reply = reply_with("{\"value\":\"gwrt_x\",\"expires_at\":\"soon\",\"model\":\"voice\"}");
+    server odd = serve(reply, strlen(reply), 0, 0);
+    client = client_for(url_of(&odd, url, sizeof url), 20000);
+    CHECK(gw_realtime_client_secret(client, "voice", 0, NULL, NULL, &secret, &error) == GW_E_DECODE && !secret);
+    CHECK(error && strstr(gw_error_message(error), "expires_at"));
+    gw_error_free(error);
+    gw_client_free(client);
+    server_close(&odd);
+    free(reply);
+
+    /* Arguments. */
+    client = client_for("https://gateway.example.com", 1000);
+    CHECK(gw_realtime_client_secret(client, NULL, 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG && !secret);
+    CHECK(gw_realtime_client_secret(client, "", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+    CHECK(gw_realtime_client_secret(client, "voice", -1, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+    CHECK(gw_realtime_client_secret(NULL, "voice", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+
+    /* URLs and subprotocols. */
+    char *ws = gw_realtime_url(client, "voice");
+    CHECK(ws && strcmp(ws, "wss://gateway.example.com/api/inference/v1/realtime?model=voice") == 0);
+    gw_string_free(ws);
+    ws = gw_realtime_url(client, "voice en/gb&x=1~");
+    CHECK(ws && strcmp(ws, "wss://gateway.example.com/api/inference/v1/realtime?model=voice%20en%2Fgb%26x%3D1~") == 0);
+    gw_string_free(ws);
+    CHECK(gw_realtime_url(client, "") == NULL && gw_realtime_url(client, NULL) == NULL);
+    CHECK(gw_realtime_url(NULL, "voice") == NULL);
+    gw_client_free(client);
+    client = client_for("http://127.0.0.1:8080/gw/", 1000);
+    ws = gw_realtime_url(client, "voice");
+    CHECK(ws && strcmp(ws, "ws://127.0.0.1:8080/gw/api/inference/v1/realtime?model=voice") == 0);
+    gw_string_free(ws);
+    gw_client_free(client);
+
+    char *protocols = gw_realtime_subprotocols("gwrt_example-secret_");
+    CHECK(protocols && strcmp(protocols, "realtime, gateway-client-secret.gwrt_example-secret_") == 0);
+    gw_string_free(protocols);
+    CHECK(gw_realtime_subprotocols(NULL) == NULL);
+    CHECK(gw_realtime_subprotocols("") == NULL);
+    CHECK(gw_realtime_subprotocols("a b") == NULL);
+    CHECK(gw_realtime_subprotocols("a,b") == NULL);
+    CHECK(gw_realtime_subprotocols("a\r\nb") == NULL);
+
+    gw_call_options_free(options);
+    gw_string_free(NULL);
+    gw_realtime_secret_free(NULL);
+    CHECK(gw_realtime_secret_value(NULL) == NULL && gw_realtime_secret_expires_at(NULL) == 0);
+    CHECK(gw_realtime_secret_model(NULL) == NULL && gw_realtime_secret_request_id(NULL) == NULL);
+}
+
 int main(void) {
     gw_allocator counting = {count_malloc, count_realloc, count_free, NULL};
     if (gw_global_init(&counting) != GW_OK) {
@@ -1036,8 +1588,14 @@ int main(void) {
         {"timeout_and_cancel", test_timeout_and_cancel},
         {"body_limits", test_body_limits},
         {"tools", test_tools},
+        {"content_parts", test_content_parts},
+        {"images", test_images},
+        {"audio_part", test_audio_part},
+        {"transcriptions", test_transcriptions},
+        {"speech", test_speech},
         {"files", test_files},
         {"batches", test_batches},
+        {"realtime", test_realtime},
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = failures;

@@ -7,6 +7,66 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## Unreleased
+
+## 2026.12.0
+
+### Added
+
+- Image input (D-036): a user message may carry content parts, text and images, instead of a
+  string. `Message.userParts`, `ContentPart` (`text`, `imageUrl`, and `image`, which
+  base64-encodes bytes into a `data:` URL; `dataUrl`) and `ContentPart.ImageUrl`. `Message`
+  gains a `contentParts` component, sent as the content array when not empty; its four- and
+  two-argument constructors stay, and string content is sent as before. A model alias whose
+  deployments do not take images refuses the request with `images_unsupported`.
+- Image generation (D-037): `GatewayClient.imageGenerations` and `imageGenerationsAsync`, each
+  with and without `CallOptions`, post to `/api/inference/v1/images/generations` with an
+  `Idempotency-Key` and the same retry policy as every call. `ImageGenerationRequest`
+  (`model`, `prompt`; `withN`, `withSize`, `withQuality`, `withOutputFormat`, `withUser`) and
+  `ImageGenerationResponse` (`created`, `model`, `data`, `usage`, `requestId`) with
+  `ImageGenerationResponse.Image` (`b64Json`, `revisedPrompt`, and `bytes()`, the decoded
+  image). `Usage` gains an `images` component, the images returned (`null` on every other
+  operation); its seven-argument constructor stays. A body outside the contract's bounds
+  is refused with `image_request_invalid`, options the route cannot make with
+  `image_options_unsupported`.
+- Audio (D-038): `GatewayClient.audioTranscriptions` and `audioTranscriptionsAsync` post a
+  multipart form to `/api/inference/v1/audio/transcriptions`: `TranscriptionRequest` (`model`,
+  `file` bytes sent as given, `fileName`, `audio` when `null`; `withFileName`, `withLanguage`,
+  `withPrompt`, `withTemperature`, `withUser`), always asking for JSON, returning
+  `TranscriptionResponse` (`text`, `usage`, `requestId`). The form is built once under a
+  random boundary, so a retry resends the same bytes. `GatewayClient.audioSpeech` and
+  `audioSpeechAsync` post `SpeechRequest` (`model`, `input`, `voice`; `withInstructions`,
+  `withSpeed`, `withResponseFormat`, `withUser`) to `/api/inference/v1/audio/speech` and
+  return `SpeechResponse` (`audio` bytes, `contentType`, `usage` read from the
+  `X-Gateway-Usage-*` headers, `null` when none is sent, and `requestId`). Each call comes
+  with and without `CallOptions`, with an `Idempotency-Key` and the same retry policy as
+  every call. `TranscriptionRequest` and `SpeechResponse` compare their bytes in `equals`.
+  `ContentPart.audio` (bytes and `wav` or `mp3`, base64-encoded) and `ContentPart.inputAudio`
+  make an `input_audio` part, `ContentPart.InputAudio` its clip (a new `inputAudio`
+  component of `ContentPart`). `Usage` gains
+  `audioInputTokens`, `audioOutputTokens`, `audioSeconds` and `characters` (`null` where not
+  counted); its seven- and eight-argument constructors stay. New problem codes:
+  `audio_request_invalid`, `audio_options_unsupported`, `audio_input_unsupported`.
+- Realtime voice (D-039): `GatewayClient.realtimeClientSecret` and
+  `realtimeClientSecretAsync`, each taking `(model, expiresIn, user)` or a
+  `RealtimeClientSecretRequest` (`model`; `withExpiresIn`, `withUser`; null fields are not
+  sent), post to `/api/inference/v1/realtime/client_secrets` and return a
+  `RealtimeClientSecret` (`value`, `expiresAt` in Unix seconds, `model`, `requestId`;
+  `toString()` redacts the value). A mint sends no `Idempotency-Key` (a retried mint only
+  makes another secret) and is retried on the same codes as every call. `realtimeUri(model)`
+  gives the session's `wss://` (or `ws://`) URI, `realtimeHeaders()` the bearer header for a
+  server, and the static `realtimeSubprotocols(secret)` the subprotocols a browser offers
+  (`realtime`, `gateway-client-secret.<secret>`). The README shows a whole session with
+  `java.net.http.WebSocket`; the client holds no WebSocket session itself.
+
+### Breaking
+
+- Only for record patterns that list every component (`case Usage(var a, ...)`,
+  `case Message(...)`): `Usage` has new `images`, `audioInputTokens`, `audioOutputTokens`,
+  `audioSeconds` and `characters` components and `Message` a new `contentParts` component.
+  The released constructors (`Usage`'s seven-argument one, `Message`'s four- and
+  two-argument ones) and every accessor are unaffected.
+
 ## 2026.11.2
 
 - No changes to this client; it is released with the gateway under the same version.

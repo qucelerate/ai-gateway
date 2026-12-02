@@ -29,7 +29,8 @@ use uuid::Uuid;
 use super::{
     catalog::{
         CapabilityManifest, CatalogManifest, CatalogOperation, DeploymentManifest,
-        MAX_MANIFEST_ITEMS, PriceManifest, ProviderFamily, RouteManifest, takes_tools,
+        MAX_MANIFEST_ITEMS, PriceManifest, ProviderFamily, RouteManifest, takes_audio_input,
+        takes_images, takes_tools,
     },
     discovery::ModelAvailability,
     model_evidence::EvidenceReason,
@@ -565,6 +566,14 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, &'static str> {
                     reasoning_allowance_tokens: 0,
                     tools: takes_tool_operation(*operation)
                         && takes_tools(input.family, &listed.model),
+                    images: takes_tool_operation(*operation)
+                        && takes_images(input.family, &listed.model),
+                    image_options: Vec::new(),
+                    // Audio in chat only for models known to hear it
+                    // (D-038).
+                    audio_input: takes_tool_operation(*operation)
+                        && takes_audio_input(input.family, &listed.model),
+                    realtime: None,
                 })
                 .collect(),
         });
@@ -618,6 +627,22 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, &'static str> {
 /// on-demand one, and a batch-type deployment (Azure's `GlobalBatch`) is
 /// added by an admin.
 fn operations(family: ProviderFamily, model: &ListedModel) -> Vec<CatalogOperation> {
+    // An image model answers no chat, and its image generation needs sizes
+    // and per-image prices no listing gives (D-037): an admin adds it.
+    if crate::domain::catalog::is_image_model(&model.model) {
+        return Vec::new();
+    }
+    // Likewise a speech to text or text to speech model, whose prices (per
+    // second, per character) no listing gives (D-038).
+    if crate::domain::catalog::is_audio_model(&model.model) {
+        return Vec::new();
+    }
+    // A realtime model answers no chat completion, and its audio token
+    // prices are not in any listing (D-039): the admin adds its `realtime`
+    // route with them.
+    if crate::domain::catalog::is_realtime_model(&model.model) {
+        return Vec::new();
+    }
     let stated = match &model.operations {
         Some(operations) => operations.clone(),
         None if model.model.to_ascii_lowercase().contains("embed") => {
@@ -636,7 +661,16 @@ fn operations(family: ProviderFamily, model: &ListedModel) -> Vec<CatalogOperati
     CatalogOperation::DECLARED
         .into_iter()
         .filter(|operation| {
-            !operation.is_batch() && stated.contains(operation) && family.supports(*operation)
+            !operation.is_batch()
+                && !matches!(
+                    operation,
+                    CatalogOperation::ImageGeneration
+                        | CatalogOperation::Transcription
+                        | CatalogOperation::Speech
+                        | CatalogOperation::Realtime
+                )
+                && stated.contains(operation)
+                && family.supports(*operation)
         })
         .collect()
 }
@@ -860,6 +894,11 @@ fn price_manifest(
         source: price.source.clone(),
         source_version: truncate(&price.item, MAX_SOURCE_TEXT).to_owned(),
         confidence: if price.exact { "known" } else { "conservative" }.into(),
+        image_prices: Vec::new(),
+        audio_input_minor_per_token: 0,
+        audio_output_minor_per_token: 0,
+        minor_per_second: 0,
+        minor_per_character: 0,
     }
 }
 
@@ -892,15 +931,18 @@ fn takes_tool_operation(operation: CatalogOperation) -> bool {
 }
 
 /// Sets an offered deployment's chat capabilities (chat, streamed and
-/// batched) to take tools where the model certainly does (D-032), and says
-/// whether anything changed. Never turns tools off.
+/// batched) to take tools, images and audio where the model certainly does
+/// (D-032, D-036, D-038), and says whether anything changed. Never turns
+/// any off.
 fn enable_tools(
     manifest: &mut CatalogManifest,
     deployment: &str,
     family: ProviderFamily,
     model: &str,
 ) -> bool {
-    if !takes_tools(family, model) {
+    let (tools, images) = (takes_tools(family, model), takes_images(family, model));
+    let audio = takes_audio_input(family, model);
+    if !tools && !images && !audio {
         return false;
     }
     let mut changed = false;
@@ -911,8 +953,19 @@ fn enable_tools(
     {
         for capability in &mut found.capabilities {
             let operation = capability.operation().parse::<CatalogOperation>();
-            if operation.is_ok_and(takes_tool_operation) && !capability.tools {
+            if !operation.is_ok_and(takes_tool_operation) {
+                continue;
+            }
+            if tools && !capability.tools {
                 capability.tools = true;
+                changed = true;
+            }
+            if images && !capability.images {
+                capability.images = true;
+                changed = true;
+            }
+            if audio && !capability.audio_input {
+                capability.audio_input = true;
                 changed = true;
             }
         }
@@ -1033,6 +1086,29 @@ mod tests {
             display_name: Some(name.into()),
             ..listed(model)
         }
+    }
+
+    #[test]
+    fn image_models_are_never_offered() {
+        let mut stated = listed("amazon.titan-image-generator-v2:0");
+        stated.operations = Some(vec![CatalogOperation::ImageGeneration]);
+        let listed = [
+            listed("amazon.nova-canvas-v1:0"),
+            stated,
+            ListedModel {
+                operations: Some(vec![CatalogOperation::ImageGeneration]),
+                ..listed(SONNET)
+            },
+        ];
+        let sources = sources(vec![observed("NovaCanvas", None, None, "1", "1")]);
+        let planned = plan(&input(&base(), &listed, &[], &sources, &[])).unwrap();
+        assert!(planned.manifest.is_none());
+        assert!(
+            planned
+                .models
+                .iter()
+                .all(|model| model.status == OfferStatus::Unsupported)
+        );
     }
 
     #[test]
@@ -1412,6 +1488,8 @@ mod tests {
             SONNET
         ));
         assert!(kept.deployments[0].capabilities.iter().all(|c| c.tools));
+        // Claude reads images, so they are turned on with tools (D-036).
+        assert!(kept.deployments[0].capabilities.iter().all(|c| c.images));
         // A model not certain to take tools is left as it is.
         assert!(!enable_tools(
             &mut active,

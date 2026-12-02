@@ -295,11 +295,28 @@ impl BatchService {
                 }
                 continue;
             };
-            if let Err(InferenceFacadeError::ToolsUnsupported(detail)) =
-                tools_check(&route, &line.request)
-            {
-                planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
-                continue;
+            match tools_check(&route, &line.request) {
+                Err(InferenceFacadeError::ToolsUnsupported(detail)) => {
+                    planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
+                    continue;
+                }
+                Err(InferenceFacadeError::ImagesUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "images_unsupported",
+                        IMAGES_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                Err(InferenceFacadeError::AudioInputUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "audio_input_unsupported",
+                        AUDIO_INPUT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                _ => {}
             }
             let family = route
                 .provider_family
@@ -414,11 +431,28 @@ impl BatchService {
                     continue;
                 }
             };
-            if let Err(InferenceFacadeError::ToolsUnsupported(detail)) =
-                tools_check(&route, &line.request)
-            {
-                planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
-                continue;
+            match tools_check(&route, &line.request) {
+                Err(InferenceFacadeError::ToolsUnsupported(detail)) => {
+                    planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
+                    continue;
+                }
+                Err(InferenceFacadeError::ImagesUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "images_unsupported",
+                        IMAGES_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                Err(InferenceFacadeError::AudioInputUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "audio_input_unsupported",
+                        AUDIO_INPUT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                _ => {}
             }
             // Each line goes out as a single request: refused now what the
             // adapter would refuse then, before anything is held for it.
@@ -816,15 +850,21 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// A chat line's tools checked against its route as a single request's are
-/// (D-032).
+const AUDIO_INPUT_UNSUPPORTED: &str =
+    "this model alias does not take audio: not every deployment it routes to is set to take it";
+
+const IMAGES_UNSUPPORTED: &str =
+    "this model alias does not take images: not every deployment it routes to is set to take them";
+
+/// A chat line's tools and images checked against its route as a single
+/// request's are (D-032, D-036).
 fn tools_check(
     route: &PublicModelAlias,
     request: &crate::domain::batch::LineRequest,
 ) -> Result<(), InferenceFacadeError> {
     match request {
         crate::domain::batch::LineRequest::Chat(request) => {
-            crate::application::inference::check_tools(route, request)
+            crate::application::inference::check_capabilities(route, request)
         }
         crate::domain::batch::LineRequest::Embeddings(_) => Ok(()),
     }

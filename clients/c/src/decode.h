@@ -9,6 +9,17 @@ gw_chat_response *gw_chat_response_parse(const char *body, size_t length, const 
                                          gw_status *status, char *message, size_t message_size);
 gw_embedding_response *gw_embedding_response_parse(const char *body, size_t length, const char *request_id,
                                                    gw_status *status, char *message, size_t message_size);
+gw_image_response *gw_image_response_parse(const char *body, size_t length, const char *request_id,
+                                           gw_status *status, char *message, size_t message_size);
+gw_transcription_response *gw_transcription_response_parse(const char *body, size_t length, const char *request_id,
+                                                           gw_status *status, char *message, size_t message_size);
+/**
+ * A speech response that takes the audio body, the request id, the content
+ * type and the X-Gateway-Usage-* header values (each left NULL in the caller);
+ * NULL when out of memory, with nothing taken.
+ */
+gw_speech_response *gw_speech_response_take(gw_buffer *audio, char **request_id, char **content_type,
+                                            char *headers[GW_SPEECH_USAGE_HEADERS]);
 
 struct gw_event {
     gw_event_type type;

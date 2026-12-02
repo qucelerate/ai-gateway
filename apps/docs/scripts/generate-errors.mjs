@@ -31,7 +31,7 @@ const OUTPUT_PATH = join(DOCS, 'support/errors.md');
 const TRANSPORT = join(REPO, 'src/transport');
 const DOMAIN = join(REPO, 'src/domain');
 // Inference-side transport: its codes come from ProblemCode / errors.json.
-const INFERENCE_FILES = new Set(['inference.rs', 'batches.rs']);
+const INFERENCE_FILES = new Set(['inference.rs', 'batches.rs', 'realtime.rs']);
 
 const STATUS = {
   BAD_REQUEST: 400,

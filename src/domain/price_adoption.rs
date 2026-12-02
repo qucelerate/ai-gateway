@@ -529,6 +529,11 @@ mod tests {
             source: "operator".into(),
             source_version: "v".into(),
             confidence: "known".into(),
+            image_prices: Vec::new(),
+            audio_input_minor_per_token: 0,
+            audio_output_minor_per_token: 0,
+            minor_per_second: 0,
+            minor_per_character: 0,
         }
     }
 

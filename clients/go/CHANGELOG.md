@@ -7,6 +7,52 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## Unreleased
+
+## 2026.12.0
+
+### Added
+
+- Audio (D-038): `Client.AudioTranscriptions` calls `POST /api/inference/v1/audio/transcriptions`
+  with a `TranscriptionRequest` (`File`, `FileName`, `Model`, `Language`, `Prompt`,
+  `Temperature`, `User`), sent as a multipart form with a random boundary and always
+  `response_format=json`, and returns a `TranscriptionResponse` (`Text`, `Usage`, `RequestID`).
+  `Client.AudioSpeech` calls `POST /api/inference/v1/audio/speech` with a `SpeechRequest`
+  (`Model`, `Input`, `Voice`, `Instructions`, `Speed`, `ResponseFormat`, `User`;
+  `SpeechFormatMP3`, `SpeechFormatOpus`, `SpeechFormatAAC`, `SpeechFormatFLAC`,
+  `SpeechFormatWAV`, `SpeechFormatPCM`) and returns a `SpeechResponse` (`Audio`, `ContentType`,
+  `Usage` from the `X-Gateway-Usage-*` headers, `RequestID`). Both send an `Idempotency-Key`
+  and retry as embeddings do; a retried transcription resends the same form. A user message
+  may carry an audio clip: `InputAudioPart`, `InputAudio`, `ContentPartInputAudio`,
+  `AudioFormatWAV`, `AudioFormatMP3`. `Usage` gains `AudioInputTokens`, `AudioOutputTokens`,
+  `AudioSeconds` and `Characters` (nil where not counted). Refusals include the new
+  `audio_request_invalid`, `audio_options_unsupported` and `audio_input_unsupported` problem
+  codes.
+- Realtime voice (D-039): `Client.RealtimeClientSecret` calls
+  `POST /api/inference/v1/realtime/client_secrets` with a `RealtimeClientSecretRequest` (`Model`,
+  `ExpiresIn`, `User`) and returns a `RealtimeClientSecret` (`Value`, `ExpiresAt`, `Model`,
+  `RequestID`; `Value` formats redacted). It sends no `Idempotency-Key` (a retry only mints
+  another secret) and retries on the same codes as every call. `Client.RealtimeURL` gives a
+  session's WebSocket URL (`wss`/`ws`), `Client.RealtimeHeader` its bearer header, and
+  `RealtimeSubprotocols` the subprotocols a browser offers with a secret (`RealtimeSubprotocol`,
+  `RealtimeSecretSubprotocolPrefix`). The README shows a session with `github.com/coder/websocket`;
+  the module adds no dependency. Refusals include the new `realtime_unsupported` and
+  `realtime_request_invalid` problem codes.
+- Image generation (D-037): `Client.ImageGenerations` calls
+  `POST /api/inference/v1/images/generations` with an `ImageGenerationRequest` (`Model`, `Prompt`,
+  `N`, `Size`, `Quality`, `OutputFormat`, `User`; `ImageFormatPNG`, `ImageFormatJPEG`,
+  `ImageFormatWebP`) and returns an `ImageGenerationResponse` (`Created`, `Model`, `Data`, `Usage`,
+  `RequestID`) of `ImageData` (`B64JSON`, `RevisedPrompt`); `ImageData.Bytes` decodes an image.
+  It sends an `Idempotency-Key` and retries as embeddings do. `Usage.Images` counts the images
+  returned (nil on other operations). Refusals include the new `image_request_invalid` and
+  `image_options_unsupported` problem codes.
+- Image input (D-036): a user message may carry content parts, text and images, instead of a
+  string. `Message.ContentParts` (sent as the content array when not empty), `UserParts`,
+  `ContentPart`, `ImageURL`, `TextPart`, `ImageURLPart`, `ImagePart` (base64-encodes bytes into
+  a `data:` URL) and `ImageDataURL`. `Message` now reads content given as an array too. String
+  content is sent as before. A model alias whose deployments do not take images refuses the
+  request with `images_unsupported`.
+
 ## 2026.11.2
 
 - No changes to this client; it is released with the gateway under the same version.

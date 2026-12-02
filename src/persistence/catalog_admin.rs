@@ -48,6 +48,11 @@ struct ManifestCapabilityRow {
     chat_input_count_mode: String,
     reasoning_allowance_tokens: i32,
     tools: bool,
+    images: bool,
+    image_options: Option<String>,
+    audio_input: bool,
+    realtime_session_seconds: Option<i32>,
+    realtime_input_tokens: Option<i32>,
 }
 
 #[derive(FromRow)]
@@ -63,11 +68,26 @@ struct ManifestPriceRow {
     source: String,
     source_version: String,
     confidence: String,
+    image_prices: Option<String>,
+    audio_input_minor_per_token: i64,
+    audio_output_minor_per_token: i64,
+    minor_per_second: i64,
+    minor_per_character: i64,
+}
+
+/// A JSONB list column read as text (D-037): empty when NULL.
+fn json_list<T: serde::de::DeserializeOwned>(
+    value: Option<&str>,
+) -> Result<Vec<T>, CatalogAdminStoreError> {
+    value.map_or(Ok(Vec::new()), |text| {
+        serde_json::from_str(text).map_err(|_| CatalogAdminStoreError::InvalidState)
+    })
 }
 
 impl ManifestPriceRow {
-    fn manifest(self) -> PriceManifest {
-        PriceManifest {
+    fn manifest(self) -> Result<PriceManifest, CatalogAdminStoreError> {
+        Ok(PriceManifest {
+            image_prices: json_list(self.image_prices.as_deref())?,
             deployment: self.deployment,
             operation: self.operation,
             input_minor_per_token: self.input_minor_per_token,
@@ -79,7 +99,11 @@ impl ManifestPriceRow {
             source: self.source,
             source_version: self.source_version,
             confidence: self.confidence,
-        }
+            audio_input_minor_per_token: self.audio_input_minor_per_token,
+            audio_output_minor_per_token: self.audio_output_minor_per_token,
+            minor_per_second: self.minor_per_second,
+            minor_per_character: self.minor_per_character,
+        })
     }
 }
 
@@ -197,6 +221,11 @@ struct CapabilityRow {
     chat_input_count_mode: String,
     reasoning_allowance_tokens: i32,
     tools: bool,
+    images: bool,
+    image_options: Option<String>,
+    audio_input: bool,
+    realtime_session_seconds: Option<i32>,
+    realtime_input_tokens: Option<i32>,
 }
 
 #[derive(FromRow)]
@@ -213,6 +242,11 @@ struct PriceRow {
     source: String,
     source_version: String,
     confidence: String,
+    image_prices: Option<String>,
+    audio_input_minor_per_token: i64,
+    audio_output_minor_per_token: i64,
+    minor_per_second: i64,
+    minor_per_character: i64,
 }
 
 #[derive(FromRow)]
@@ -292,7 +326,9 @@ impl CatalogAdminStore {
         for row in sqlx::query_as::<_, ManifestCapabilityRow>(
             "SELECT deployment_id, operation, max_input_bytes, max_output_tokens,
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds,
-                    chat_input_count_mode, reasoning_allowance_tokens, tools
+                    chat_input_count_mode, reasoning_allowance_tokens, tools, images,
+                    image_options::TEXT AS image_options, audio_input,
+                    realtime_session_seconds, realtime_input_tokens
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2
              ORDER BY deployment_id, operation",
@@ -317,6 +353,10 @@ impl CatalogAdminStore {
                 reasoning_allowance_tokens: u32::try_from(row.reasoning_allowance_tokens)
                     .map_err(|_| CatalogAdminStoreError::InvalidState)?,
                 tools: row.tools,
+                images: row.images,
+                image_options: json_list(row.image_options.as_deref())?,
+                audio_input: row.audio_input,
+                realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,
             };
             capabilities
                 .entry(row.deployment_id)
@@ -348,7 +388,10 @@ impl CatalogAdminStore {
             "SELECT d.name AS deployment, p.operation, p.input_minor_per_token,
                     p.output_minor_per_token, p.cached_input_minor_per_token,
                     p.reasoning_minor_per_token, p.other_minor_per_token, p.currency,
-                    p.source, p.source_version, p.confidence
+                    p.source, p.source_version, p.confidence,
+                    p.image_prices::TEXT AS image_prices,
+                    p.audio_input_minor_per_token, p.audio_output_minor_per_token,
+                    p.minor_per_second, p.minor_per_character
              FROM gateway.catalog_price p
              JOIN gateway.catalog_deployment d
                ON d.organization_id = p.organization_id AND d.release_id = p.release_id
@@ -362,7 +405,7 @@ impl CatalogAdminStore {
         .await?
         .into_iter()
         .map(ManifestPriceRow::manifest)
-        .collect();
+        .collect::<Result<_, _>>()?;
         let routes = sqlx::query_as::<_, (String, String, String, i32, i32)>(
             "SELECT r.alias, r.operation, d.name, r.weight, r.priority
              FROM gateway.catalog_route r
@@ -581,7 +624,9 @@ impl CatalogAdminStore {
         let capabilities = sqlx::query_as::<_, CapabilityRow>(
             "SELECT deployment_id, operation, id, max_input_bytes, max_output_tokens,
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds, chat_input_count_mode,
-                    reasoning_allowance_tokens, tools
+                    reasoning_allowance_tokens, tools, images,
+                    image_options::TEXT AS image_options, audio_input,
+                    realtime_session_seconds, realtime_input_tokens
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2 AND deployment_id = ANY($3)",
         )
@@ -594,7 +639,9 @@ impl CatalogAdminStore {
             "SELECT deployment_id, operation, id, btrim(currency) AS currency,
                     input_minor_per_token, output_minor_per_token, cached_input_minor_per_token,
                     reasoning_minor_per_token, other_minor_per_token, source, source_version,
-                    confidence
+                    confidence, image_prices::TEXT AS image_prices,
+                    audio_input_minor_per_token, audio_output_minor_per_token,
+                    minor_per_second, minor_per_character
              FROM gateway.catalog_price
              WHERE organization_id = $1 AND release_id = $2 AND deployment_id = ANY($3)",
         )
@@ -619,6 +666,10 @@ impl CatalogAdminStore {
                 chat_input_count_mode: row.chat_input_count_mode,
                 reasoning_allowance_tokens: row.reasoning_allowance_tokens,
                 tools: row.tools,
+                images: row.images,
+                image_options: json_list(row.image_options.as_deref())?,
+                audio_input: row.audio_input,
+                realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,
             });
         }
         for row in prices {
@@ -636,6 +687,11 @@ impl CatalogAdminStore {
                 source: row.source,
                 source_version: row.source_version,
                 confidence: row.confidence,
+                image_prices: json_list(row.image_prices.as_deref())?,
+                audio_input_minor_per_token: row.audio_input_minor_per_token,
+                audio_output_minor_per_token: row.audio_output_minor_per_token,
+                minor_per_second: row.minor_per_second,
+                minor_per_character: row.minor_per_character,
             });
         }
         let items = rows
@@ -645,6 +701,10 @@ impl CatalogAdminStore {
                     CatalogOperation::Chat,
                     CatalogOperation::ChatStream,
                     CatalogOperation::Embeddings,
+                    CatalogOperation::ImageGeneration,
+                    CatalogOperation::Transcription,
+                    CatalogOperation::Speech,
+                    CatalogOperation::Realtime,
                 ]
                 .into_iter()
                 .filter_map(|operation| operations.remove(&(row.id, operation.as_str().to_owned())))
@@ -745,6 +805,24 @@ fn truncate<T>(mut items: Vec<T>, page_size: u32) -> (Vec<T>, bool) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A capability's realtime limits (D-039), from its two columns: both set
+/// or neither.
+fn realtime_limits(
+    session_seconds: Option<i32>,
+    input_tokens: Option<i32>,
+) -> Result<Option<crate::domain::catalog::RealtimeLimits>, CatalogAdminStoreError> {
+    match (session_seconds, input_tokens) {
+        (None, None) => Ok(None),
+        (Some(seconds), Some(tokens)) => Ok(Some(crate::domain::catalog::RealtimeLimits {
+            max_session_seconds: u32::try_from(seconds)
+                .map_err(|_| CatalogAdminStoreError::InvalidState)?,
+            max_input_tokens: u32::try_from(tokens)
+                .map_err(|_| CatalogAdminStoreError::InvalidState)?,
+        })),
+        _ => Err(CatalogAdminStoreError::InvalidState),
+    }
 }
 
 #[cfg(test)]

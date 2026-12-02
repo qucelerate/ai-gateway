@@ -1044,8 +1044,8 @@ pub struct AppConfig {
     /// a pool, so `all-in-one` can open twice this.
     pub(crate) database_max_connections: u32,
     /// `GATEWAY_INFERENCE_MAX_BODY_BYTES`: the largest inference request
-    /// body (chat, streams, embeddings) accepted; 4 MiB by default, enough
-    /// for a prompt near a million tokens. Other routes keep 256 KiB.
+    /// body (chat, streams, embeddings) accepted; 20 MiB by default, enough
+    /// for a few images (D-036). Other routes keep 256 KiB.
     pub(crate) inference_max_body_bytes: usize,
     /// `GATEWAY_BUDGET_LEASES`: reserve against budget leases this process
     /// takes instead of locking each budget's row per request (D-030);
@@ -2351,9 +2351,11 @@ fn database_max_connections_from_env(
     }
 }
 
-/// The largest inference request body unless configured: 4 MiB, room for a
-/// prompt near a million tokens (about 4 bytes a token) in its JSON.
-pub(crate) const DEFAULT_INFERENCE_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// The largest inference request body unless configured: 20 MiB, room for a
+/// prompt of several million tokens (about 4 bytes a token) in its JSON, or
+/// a few images, each up to 3.75 MB decoded and a third larger as base64
+/// (D-036).
+pub(crate) const DEFAULT_INFERENCE_MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 fn inference_max_body_bytes_from_env(
     config_env: &impl Fn(&str) -> Result<String, env::VarError>,
@@ -3272,7 +3274,7 @@ mod tests {
         };
         assert_eq!(
             inference_max_body_bytes_from_env(&with(None)).unwrap(),
-            4 * 1024 * 1024
+            20 * 1024 * 1024
         );
         assert_eq!(
             inference_max_body_bytes_from_env(&with(Some("16777216"))).unwrap(),

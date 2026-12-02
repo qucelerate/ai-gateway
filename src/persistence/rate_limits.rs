@@ -60,6 +60,9 @@ pub(crate) enum TokenDemand {
     /// A batch: one admission, refused while a token window is used up; its
     /// lines are not counted.
     Batch,
+    /// A realtime session's next response (D-039): the session was admitted
+    /// (one request) when it opened, so only tokens are asked.
+    Continuation { min_tokens: u64 },
 }
 
 /// The outcome of [`RateLimitStore::check_admission`].
@@ -300,9 +303,10 @@ impl RateLimitStore {
         .await?;
         let mut breach: Option<RateLimitBreach> = None;
         let mut token_room: Option<u64> = None;
+        let continuation = matches!(demand, TokenDemand::Continuation { .. });
         for counter in counters {
             let level = level(&counter.scope_kind);
-            if let Some(limit) = counter.requests_per_minute {
+            if let Some(limit) = counter.requests_per_minute.filter(|_| !continuation) {
                 // A batch is one admission, whatever its lines (D-021).
                 let window = Window::new(&counter.slots, counter.last_second, counter.now_epoch);
                 if let Some(wait) = window.wait_below(i64::from(limit)) {
@@ -315,7 +319,7 @@ impl RateLimitStore {
             // Concurrency counts single requests only, since a batch runs
             // for up to a day. In-flight requests usually finish within
             // seconds; there is no better estimate of when one will.
-            if let Some(limit) = counter.max_concurrent {
+            if let Some(limit) = counter.max_concurrent.filter(|_| !continuation) {
                 if counter.in_flight >= i64::from(limit) {
                     breach = worst(breach, refusal(RateLimitKind::Concurrency, level, 1));
                 }
@@ -324,7 +328,8 @@ impl RateLimitStore {
             {
                 let limit = u64::try_from(limit).unwrap_or(0);
                 let needed = match demand {
-                    TokenDemand::Request { min_tokens } => min_tokens,
+                    TokenDemand::Request { min_tokens }
+                    | TokenDemand::Continuation { min_tokens } => min_tokens,
                     TokenDemand::Batch => 1,
                 };
                 match token_admission(limit, needed, &token_entries(window, counter.now_epoch)) {

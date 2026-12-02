@@ -40,6 +40,14 @@ pub enum Modality {
     #[default]
     Chat,
     Embeddings,
+    /// Draws images from a prompt (D-037).
+    ImageGeneration,
+    /// Transcribes audio (D-038).
+    Transcription,
+    /// Speaks text (D-038).
+    Speech,
+    /// Converses by voice over a realtime session (D-039).
+    Realtime,
 }
 
 impl Modality {
@@ -47,6 +55,10 @@ impl Modality {
         match self {
             Self::Chat => "chat",
             Self::Embeddings => "embeddings",
+            Self::ImageGeneration => "image_generation",
+            Self::Transcription => "transcription",
+            Self::Speech => "speech",
+            Self::Realtime => "realtime",
         }
     }
 
@@ -54,6 +66,10 @@ impl Modality {
         match value {
             "chat" => Some(Self::Chat),
             "embeddings" => Some(Self::Embeddings),
+            "image_generation" => Some(Self::ImageGeneration),
+            "transcription" => Some(Self::Transcription),
+            "speech" => Some(Self::Speech),
+            "realtime" => Some(Self::Realtime),
             _ => None,
         }
     }
@@ -67,6 +83,10 @@ impl Modality {
             CatalogOperation::Embeddings | CatalogOperation::EmbeddingsBatch => {
                 Some(Self::Embeddings)
             }
+            CatalogOperation::ImageGeneration => Some(Self::ImageGeneration),
+            CatalogOperation::Transcription => Some(Self::Transcription),
+            CatalogOperation::Speech => Some(Self::Speech),
+            CatalogOperation::Realtime => Some(Self::Realtime),
         }
     }
 
@@ -639,6 +659,14 @@ mod tests {
         assert_eq!(
             Modality::of_operation("embeddings"),
             Some(Modality::Embeddings)
+        );
+        assert_eq!(
+            Modality::of_operation("image_generation"),
+            Some(Modality::ImageGeneration)
+        );
+        assert_eq!(
+            Modality::parse(Modality::ImageGeneration.as_str()),
+            Some(Modality::ImageGeneration)
         );
         assert_eq!(Modality::of_operation("nope"), None);
     }

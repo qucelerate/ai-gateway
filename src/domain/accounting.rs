@@ -149,6 +149,21 @@ pub struct UsageCounters {
     pub cached_input: Option<u64>,
     pub reasoning: Option<u64>,
     pub other: Option<u64>,
+    /// Images generated (D-037); absent for other operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u64>,
+    /// Audio input and output tokens (D-038), each part of `input` and
+    /// `output`; absent where none were reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output: Option<u64>,
+    /// Seconds of audio transcribed and characters spoken (D-038); absent
+    /// for other operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
 }
 impl UsageCounters {
     pub fn from_usage(usage: &Usage) -> Self {
@@ -159,6 +174,11 @@ impl UsageCounters {
             cached_input: value(usage.cached_input_tokens()),
             reasoning: value(usage.reasoning_tokens()),
             other: value(usage.other_tokens()),
+            images: value(usage.image_count()),
+            audio_input: value(usage.audio_input_tokens()),
+            audio_output: value(usage.audio_output_tokens()),
+            audio_seconds: value(usage.audio_seconds()),
+            characters: value(usage.characters()),
         }
     }
     pub fn confidence(usage: &Usage) -> UsageConfidence {
@@ -179,7 +199,39 @@ pub struct PriceSnapshot {
     pub other_minor_per_token: i64,
     pub version: String,
     pub confidence: PricingConfidence,
+    /// What one generated image costs (D-037): the deployment's per-image
+    /// price for the size and quality the request takes, or zero where it is
+    /// priced by tokens and for every other operation. Left out of the
+    /// serialized form when zero.
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub image_minor_per_image: i64,
+    /// The audio prices (D-038), each zero unless the deployment sets it and
+    /// left out of the serialized form when zero: audio input and output
+    /// tokens (zero charges them at the input and output prices), a second
+    /// of audio transcribed and a character spoken.
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub audio_input_minor_per_token: i64,
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub audio_output_minor_per_token: i64,
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub minor_per_second: i64,
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub minor_per_character: i64,
 }
+
+/// A price's audio dimensions (D-038), in the order the catalog lists them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AudioPrices {
+    pub audio_input_minor_per_token: i64,
+    pub audio_output_minor_per_token: i64,
+    pub minor_per_second: i64,
+    pub minor_per_character: i64,
+}
+
+fn is_zero_price(value: &i64) -> bool {
+    *value == 0
+}
+
 impl PriceSnapshot {
     pub fn new(input: i64, output: i64, cached_input: i64) -> Result<Self, AccountingError> {
         Self::configured(
@@ -226,7 +278,104 @@ impl PriceSnapshot {
             other_minor_per_token: other,
             version,
             confidence,
+            image_minor_per_image: 0,
+            audio_input_minor_per_token: 0,
+            audio_output_minor_per_token: 0,
+            minor_per_second: 0,
+            minor_per_character: 0,
         })
+    }
+
+    /// The same price, charging `minor_per_image` for each generated image
+    /// (D-037).
+    pub fn with_image_price(mut self, minor_per_image: i64) -> Result<Self, AccountingError> {
+        if minor_per_image < 0 {
+            return Err(AccountingError::NegativePrice);
+        }
+        self.image_minor_per_image = minor_per_image;
+        Ok(self)
+    }
+
+    /// The same price with `prices`' audio dimensions (D-038).
+    pub fn with_audio_prices(mut self, prices: AudioPrices) -> Result<Self, AccountingError> {
+        if [
+            prices.audio_input_minor_per_token,
+            prices.audio_output_minor_per_token,
+            prices.minor_per_second,
+            prices.minor_per_character,
+        ]
+        .iter()
+        .any(|value| *value < 0)
+        {
+            return Err(AccountingError::NegativePrice);
+        }
+        self.audio_input_minor_per_token = prices.audio_input_minor_per_token;
+        self.audio_output_minor_per_token = prices.audio_output_minor_per_token;
+        self.minor_per_second = prices.minor_per_second;
+        self.minor_per_character = prices.minor_per_character;
+        Ok(self)
+    }
+
+    /// The price's audio dimensions (D-038).
+    pub fn audio_prices(&self) -> AudioPrices {
+        AudioPrices {
+            audio_input_minor_per_token: self.audio_input_minor_per_token,
+            audio_output_minor_per_token: self.audio_output_minor_per_token,
+            minor_per_second: self.minor_per_second,
+            minor_per_character: self.minor_per_character,
+        }
+    }
+
+    /// What an audio input token costs (D-038): its own price, or the input
+    /// price where there is none.
+    pub fn audio_input_rate(&self) -> i64 {
+        if self.audio_input_minor_per_token == 0 {
+            self.input_minor_per_token
+        } else {
+            self.audio_input_minor_per_token
+        }
+    }
+
+    /// What an audio output token costs (D-038): its own price, or the
+    /// output price where there is none.
+    pub fn audio_output_rate(&self) -> i64 {
+        if self.audio_output_minor_per_token == 0 {
+            self.output_minor_per_token
+        } else {
+            self.audio_output_minor_per_token
+        }
+    }
+
+    /// Whether the price charges a unit other than tokens (D-037, D-038):
+    /// images, seconds or characters. Such a call may report no tokens.
+    pub fn priced_by_unit(&self) -> bool {
+        self.image_minor_per_image > 0 || self.minor_per_second > 0 || self.minor_per_character > 0
+    }
+
+    /// What `seconds` of audio and `characters` of text cost at the
+    /// per-second and per-character prices (D-038).
+    pub fn reserve_units(
+        &self,
+        seconds: u64,
+        characters: u64,
+    ) -> Result<BudgetAmount, AccountingError> {
+        let total = (seconds as i128)
+            .checked_mul(self.minor_per_second as i128)
+            .and_then(|value| {
+                value.checked_add(
+                    (characters as i128).checked_mul(self.minor_per_character as i128)?,
+                )
+            })
+            .ok_or(AccountingError::Overflow)?;
+        BudgetAmount::new(i64::try_from(total).map_err(|_| AccountingError::Overflow)?)
+    }
+
+    /// What `images` images cost at the per-image price.
+    pub fn reserve_images(&self, images: u64) -> Result<BudgetAmount, AccountingError> {
+        let total = (images as i128)
+            .checked_mul(self.image_minor_per_image as i128)
+            .ok_or(AccountingError::Overflow)?;
+        BudgetAmount::new(i64::try_from(total).map_err(|_| AccountingError::Overflow)?)
     }
     /// The highest of `prices` in every dimension, to reserve a request
     /// that may be served at any of them (a route over several deployments,
@@ -240,6 +389,8 @@ impl PriceSnapshot {
                 Some(match ceiling {
                     None => Self {
                         reasoning_minor_per_token: price.reasoning_rate(),
+                        audio_input_minor_per_token: price.audio_input_rate(),
+                        audio_output_minor_per_token: price.audio_output_rate(),
                         version: "route-ceiling".into(),
                         ..price.clone()
                     },
@@ -259,6 +410,21 @@ impl PriceSnapshot {
                         other_minor_per_token: ceiling
                             .other_minor_per_token
                             .max(price.other_minor_per_token),
+                        image_minor_per_image: ceiling
+                            .image_minor_per_image
+                            .max(price.image_minor_per_image),
+                        // Audio tokens are held at the dearest rate they may
+                        // be charged at, their own or the plain one.
+                        audio_input_minor_per_token: ceiling
+                            .audio_input_rate()
+                            .max(price.audio_input_rate()),
+                        audio_output_minor_per_token: ceiling
+                            .audio_output_rate()
+                            .max(price.audio_output_rate()),
+                        minor_per_second: ceiling.minor_per_second.max(price.minor_per_second),
+                        minor_per_character: ceiling
+                            .minor_per_character
+                            .max(price.minor_per_character),
                         version: ceiling.version,
                         confidence: ceiling.confidence,
                     },
@@ -326,14 +492,16 @@ impl PriceSnapshot {
         // on top of the uncached input), so the input bound is reserved at
         // the dearest of the three: a prompt written to the cache whole
         // stays within what was reserved.
+        // Any of them may be audio (D-038), charged at its own rate.
         let input_rate = self
             .input_minor_per_token
             .max(self.cached_input_minor_per_token)
-            .max(self.other_minor_per_token);
+            .max(self.other_minor_per_token)
+            .max(self.audio_input_rate());
         let input = (input_bound as i128)
             .checked_mul(input_rate as i128)
             .ok_or(AccountingError::Overflow)?;
-        let output_rate = (self.output_minor_per_token as i128)
+        let output_rate = (self.output_minor_per_token.max(self.audio_output_rate()) as i128)
             .checked_add(self.reasoning_rate() as i128)
             .and_then(|v| v.checked_add(self.other_minor_per_token as i128))
             .ok_or(AccountingError::Overflow)?;
@@ -356,13 +524,58 @@ impl PriceSnapshot {
             return Err(AccountingError::UnknownUsage);
         }
         let c = UsageCounters::from_usage(usage);
-        let amount = self.charge_tokens_with_breakdown(
-            c.input.ok_or(AccountingError::UnknownUsage)?,
-            c.output.ok_or(AccountingError::UnknownUsage)?,
-            optional_billable_counter(c.cached_input, self.cached_input_minor_per_token)?,
+        // Priced per image (D-037), second or character (D-038), a call
+        // charges its units and whatever tokens it reports: Imagen,
+        // Bedrock's image models, DALL·E, Whisper and `tts-1` report none.
+        // Otherwise input and output must be known, as ever.
+        let per_unit = self.priced_by_unit();
+        let token = |value: Option<u64>| {
+            if per_unit {
+                Ok(value.unwrap_or(0))
+            } else {
+                value.ok_or(AccountingError::UnknownUsage)
+            }
+        };
+        let input = token(c.input)?;
+        let output = token(c.output)?;
+        let cached = optional_billable_counter(c.cached_input, self.cached_input_minor_per_token)?;
+        // Audio tokens are part of input and output (D-038), charged at
+        // their own rate: of the uncached input, as many as were audio; of
+        // the output, as many as were audio.
+        let uncached = input
+            .checked_sub(cached)
+            .ok_or(AccountingError::InvalidUsage)?;
+        let audio_input = c.audio_input.unwrap_or(0).min(uncached);
+        let audio_output = c.audio_output.unwrap_or(0).min(output);
+        let tokens = self.charge_tokens_with_breakdown(
+            input - audio_input,
+            output - audio_output,
+            cached,
             optional_billable_counter(c.reasoning, self.reasoning_minor_per_token)?,
             optional_billable_counter(c.other, self.other_minor_per_token)?,
         )?;
+        let audio = (audio_input as i128)
+            .checked_mul(self.audio_input_rate() as i128)
+            .and_then(|value| {
+                value.checked_add(
+                    (audio_output as i128).checked_mul(self.audio_output_rate() as i128)?,
+                )
+            })
+            .and_then(|value| i64::try_from(value).ok())
+            .ok_or(AccountingError::Overflow)?;
+        let images = self.reserve_images(optional_billable_counter(
+            c.images,
+            self.image_minor_per_image,
+        )?)?;
+        let units = self.reserve_units(
+            optional_billable_counter(c.audio_seconds, self.minor_per_second)?,
+            optional_billable_counter(c.characters, self.minor_per_character)?,
+        )?;
+        let amount = [audio, images.value(), units.value()]
+            .into_iter()
+            .try_fold(tokens.value(), i64::checked_add)
+            .ok_or(AccountingError::Overflow)
+            .and_then(BudgetAmount::new)?;
         Ok(UsageCalculation {
             amount,
             counters: c,
@@ -805,6 +1018,187 @@ mod tests {
         assert_eq!(
             QuotaScope::from_identity(&i).unwrap().service_account_id,
             Some(i.service_account_id)
+        );
+    }
+
+    #[test]
+    fn images_are_charged_per_image_with_whatever_tokens_are_reported() {
+        let price =
+            PriceSnapshot::configured_with_breakdown(2, 0, 0, 0, 0, "v1", PricingConfidence::Known)
+                .unwrap()
+                .with_image_price(4_000)
+                .unwrap();
+        // No tokens reported: the images alone.
+        let usage = Usage::images(2, None, None);
+        assert_eq!(price.charge(&usage).unwrap().amount.value(), 8_000);
+        assert_eq!(price.charge(&usage).unwrap().counters.images, Some(2));
+        // Reported prompt tokens are charged too.
+        let usage = Usage::images(1, Some(TokenCounter::exact(10)), None);
+        assert_eq!(price.charge(&usage).unwrap().amount.value(), 4_020);
+        assert_eq!(price.reserve_images(3).unwrap().value(), 12_000);
+        // Priced by tokens, an image call needs its tokens.
+        let tokens =
+            PriceSnapshot::configured_with_breakdown(2, 5, 0, 0, 0, "v1", PricingConfidence::Known)
+                .unwrap();
+        assert_eq!(
+            tokens.charge(&Usage::images(1, None, None)),
+            Err(AccountingError::UnknownUsage)
+        );
+        let usage = Usage::images(
+            1,
+            Some(TokenCounter::exact(10)),
+            Some(TokenCounter::exact(100)),
+        );
+        assert_eq!(tokens.charge(&usage).unwrap().amount.value(), 20 + 500);
+        // A route holds its dearest image.
+        let ceiling = PriceSnapshot::ceiling([&price, &tokens]).unwrap();
+        assert_eq!(ceiling.image_minor_per_image, 4_000);
+        assert_eq!(ceiling.output_minor_per_token, 5);
+        assert!(price.clone().with_image_price(-1).is_err());
+    }
+
+    #[test]
+    fn usage_without_images_keeps_its_serialized_form() {
+        let usage = Usage::complete(
+            TokenCounter::exact(1),
+            TokenCounter::exact(2),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let value = serde_json::to_value(usage).unwrap();
+        assert!(value.get("images").is_none(), "{value}");
+        let price = PriceSnapshot::new(1, 1, 1).unwrap();
+        assert!(
+            serde_json::to_value(&price)
+                .unwrap()
+                .get("image_minor_per_image")
+                .is_none()
+        );
+        // Image usage round-trips, complete without token counters.
+        let images = Usage::images(3, None, None);
+        let back: Usage = serde_json::from_value(serde_json::to_value(images).unwrap()).unwrap();
+        assert_eq!(back, images);
+        assert_eq!(back.image_count(), Some(TokenCounter::exact(3)));
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use crate::domain::inference::{AudioCounters, TokenCounter, Usage};
+
+    fn exact(value: u64) -> Option<TokenCounter> {
+        Some(TokenCounter::exact(value))
+    }
+
+    fn priced(audio: AudioPrices) -> PriceSnapshot {
+        PriceSnapshot::new(3, 10, 0)
+            .unwrap()
+            .with_audio_prices(audio)
+            .unwrap()
+    }
+
+    #[test]
+    fn audio_tokens_are_charged_at_their_rate_or_the_plain_one() {
+        let usage = Usage::audio(
+            exact(120),
+            exact(50),
+            AudioCounters {
+                input_tokens: exact(100),
+                output_tokens: exact(40),
+                ..AudioCounters::default()
+            },
+        );
+        let price = priced(AudioPrices {
+            audio_input_minor_per_token: 6,
+            audio_output_minor_per_token: 50,
+            ..AudioPrices::default()
+        });
+        // 20 text in at 3, 100 audio in at 6; 10 text out at 10, 40 audio
+        // out at 50.
+        assert_eq!(
+            price.charge(&usage).unwrap().amount,
+            BudgetAmount::new(60 + 600 + 100 + 2000).unwrap()
+        );
+        assert_eq!(
+            price.charge(&usage).unwrap().counters.audio_input,
+            Some(100)
+        );
+        // Without audio prices, audio is charged as text.
+        let plain = priced(AudioPrices::default());
+        assert_eq!(
+            plain.charge(&usage).unwrap().amount,
+            BudgetAmount::new(120 * 3 + 50 * 10).unwrap()
+        );
+    }
+
+    #[test]
+    fn seconds_and_characters_are_charged_by_the_unit() {
+        let price = PriceSnapshot::new(0, 0, 0)
+            .unwrap()
+            .with_audio_prices(AudioPrices {
+                minor_per_second: 100,
+                ..AudioPrices::default()
+            })
+            .unwrap();
+        assert!(price.priced_by_unit());
+        let usage = Usage::audio(
+            None,
+            None,
+            AudioCounters {
+                seconds: exact(3),
+                ..AudioCounters::default()
+            },
+        );
+        assert_eq!(
+            price.charge(&usage).unwrap().amount,
+            BudgetAmount::new(300).unwrap()
+        );
+        assert_eq!(
+            price.reserve_units(3, 13).unwrap(),
+            BudgetAmount::new(300).unwrap()
+        );
+        // A usage counting no units and no tokens cannot settle a price by
+        // tokens.
+        let tokens = priced(AudioPrices::default());
+        assert!(!tokens.priced_by_unit());
+        let incomplete = Usage::audio(
+            None,
+            None,
+            AudioCounters {
+                characters: exact(13),
+                ..AudioCounters::default()
+            },
+        )
+        .without_tokens_partial();
+        assert!(tokens.charge(&incomplete).is_err());
+    }
+
+    #[test]
+    fn holds_take_the_dearest_audio_rate() {
+        let price = priced(AudioPrices {
+            audio_input_minor_per_token: 6,
+            audio_output_minor_per_token: 50,
+            ..AudioPrices::default()
+        });
+        // Input at 6 (dearer than 3), output at 50 plus reasoning at the
+        // output rate.
+        assert_eq!(
+            price.reserve_tokens(10, 4).unwrap(),
+            BudgetAmount::new(10 * 6 + 4 * (50 + 10)).unwrap()
+        );
+        let ceiling = PriceSnapshot::ceiling([&priced(AudioPrices::default()), &price]).unwrap();
+        assert_eq!(ceiling.audio_input_rate(), 6);
+        assert_eq!(ceiling.audio_output_rate(), 50);
+        assert!(
+            price
+                .with_audio_prices(AudioPrices {
+                    minor_per_second: -1,
+                    ..AudioPrices::default()
+                })
+                .is_err()
         );
     }
 }

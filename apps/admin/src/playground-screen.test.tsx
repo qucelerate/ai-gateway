@@ -47,7 +47,7 @@ function sse(...events: [string, unknown][]) {
 describe('playground helpers', () => {
   it('lists each chat alias once, priced and capped by its chat operation', () => {
     expect(playgroundModels(routes, deployments)[0]).toEqual({
-      alias: 'chat-default', model: 'gpt-5', deploymentName: 'gpt-prod', location: 'eastus2', deployments: 1, price, maxOutputTokens: 1000, tools: false,
+      alias: 'chat-default', model: 'gpt-5', deploymentName: 'gpt-prod', location: 'eastus2', deployments: 1, price, maxOutputTokens: 1000, tools: false, images: false, audio: false,
     });
     expect(playgroundModels(routes, deployments).map(model => model.alias)).toEqual(['chat-default', 'pricey']);
   });
@@ -80,6 +80,44 @@ describe('playground helpers', () => {
     });
     expect(buildRequest({ ...form, system: '', messages: [], maxTokens: '', temperature: '' }, model).request)
       .toEqual({ model: 'chat-default', messages: [{ role: 'user', content: 'How are you?' }] });
+  });
+
+  it('sends attached images with the composer’s message, and counts them against the limit', () => {
+    const [model] = playgroundModels(routes, deployments);
+    const image = { name: 'a.png', mediaType: 'image/png' as const, bytes: 3, dataUrl: 'data:image/png;base64,QUJD' };
+    const form = { alias: 'chat-default', system: '', messages: [], draft: '', images: [image], maxTokens: '', temperature: '' };
+    // An image alone is a message.
+    expect(buildRequest(form, model)).toEqual({
+      request: { model: 'chat-default', messages: [{ role: 'user', content: '', images: [image] }] },
+      errors: {},
+    });
+    // Earlier messages keep theirs.
+    const earlier = { ...form, draft: 'And this?', images: [], messages: [{ role: 'user' as const, content: 'Look', images: [image] }, { role: 'assistant' as const, content: 'A cat.' }] };
+    expect(buildRequest(earlier, model).request.messages).toEqual([
+      { role: 'user', content: 'Look', images: [image] }, { role: 'assistant', content: 'A cat.' }, { role: 'user', content: 'And this?' },
+    ]);
+    expect(buildRequest({ ...form, images: Array.from({ length: 21 }, () => image) }, model).errors.messages).toMatch(/at most 20 images/);
+    // The code sends the images as they are, without an example question.
+    const withImage = { model: 'm', messages: [{ role: 'user' as const, content: '', images: [image] }] };
+    expect(codeRequest(withImage)).toBe(withImage);
+  });
+
+  it('reads images in chat only when every deployment of the alias does', () => {
+    const reading = deployments.map(deployment => (deployment.id === 'd1'
+      ? { ...deployment, operations: deployment.operations.map(op => ({ ...op, capability: op.capability && { ...op.capability, images: true } })) }
+      : deployment));
+    expect(playgroundModels(routes, reading)[0].images).toBe(true);
+    const both = [...routes, { ...routes[0], id: 'r5', deployment_id: 'd2', deployment_name: 'big-prod', priority: 2 }];
+    expect(playgroundModels(both, reading)[0].images).toBe(false);
+  });
+
+  it('hears audio in chat only when every deployment of the alias does (D-038)', () => {
+    const hearing = deployments.map(deployment => (deployment.id === 'd1'
+      ? { ...deployment, operations: deployment.operations.map(op => ({ ...op, capability: op.capability && { ...op.capability, audio_input: true } })) }
+      : deployment));
+    expect(playgroundModels(routes, hearing)[0].audio).toBe(true);
+    const both = [...routes, { ...routes[0], id: 'r5', deployment_id: 'd2', deployment_name: 'big-prod', priority: 2 }];
+    expect(playgroundModels(both, hearing)[0].audio).toBe(false);
   });
 
   it('gives the code an example question while the conversation is empty', () => {
@@ -867,5 +905,582 @@ describe('playground screen', () => {
     const dialog = container.querySelector('[role="dialog"]')!;
     expect(dialog.querySelector('.playground-snippet')?.textContent).toContain('get_weather');
     expect(dialog.querySelector('.playground-snippet')?.textContent).toContain('call_1');
+  });
+
+  describe('images', () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const dalle: CatalogDeployment = {
+      id: 'd4', provider_account_id: 'a', adapter_instance_key: 'openai-main', family: 'openai', name: 'dalle', model: 'dall-e-3', location: null,
+      operations: [{
+        operation: 'image_generation',
+        capability: { id: 'c5', max_output_tokens: 1, image_options: [{ size: '1024x1024', quality: 'standard' }, { size: '1792x1024', quality: 'hd' }] },
+        price: { ...price, input_minor_per_token: 0, output_minor_per_token: 0, image_prices: [{ size: '1024x1024', quality: 'standard', minor_per_image: 4_000_000 }, { size: '1792x1024', quality: 'hd', minor_per_image: 12_000_000 }] },
+      }],
+    };
+    const drawRoute: CatalogRoute = { id: 'r6', alias: 'draw', operation: 'image_generation', deployment_id: 'd4', deployment_name: 'dalle', model: 'dall-e-3', family: 'openai', weight: 1, priority: 1 };
+    const withImages = () => {
+      const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes('/catalog/deployments')) return json({ release_id: 'rel', items: [...deployments, dalle], next_page_token: null });
+        if (url.includes('/catalog/routes')) return json({ release_id: 'rel', items: [...routes, drawRoute], next_page_token: null });
+        if (url === '/api/inference/v1/images/generations') {
+          return json({ created: 1, model: 'dall-e-3', data: [{ b64_json: png, revised_prompt: 'A tall lighthouse at dusk' }], usage: { input_tokens: 0, output_tokens: 0, images: 1 } }, 200, { 'X-Request-Id': 'req-img' });
+        }
+        return answer(url, init);
+      });
+    };
+
+    it('makes images with the chosen size, shows them with a download link, and shows their code', async () => {
+      withImages();
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      const picker = container.querySelector('#playground-model') as HTMLSelectElement;
+      expect(Array.from(picker.querySelectorAll('optgroup')).map(group => group.label)).toEqual(['Chat', 'Embeddings', 'Images']);
+      setValue(picker, 'images:draw');
+      expect(container.querySelector('#playground-draft')).toBeNull();
+      expect(container.querySelector('.playground-model-picker')?.textContent).toContain('1792x1024 hd: $0.12');
+      expect(button('Compare models')!.disabled).toBe(true);
+      setValue(container.querySelector('#playground-image-option') as HTMLSelectElement, '1');
+      setValue(container.querySelector('#playground-image-n') as HTMLInputElement, '5');
+      await click(button('Generate'));
+      expect(container.textContent).toContain('Describe the image to make.');
+      setValue(container.querySelector('#playground-image-prompt') as HTMLTextAreaElement, 'A lighthouse');
+      await click(button('Generate'));
+      expect(container.textContent).toContain('Make 1 to 4 images.');
+      expect(inference()).toHaveLength(0);
+      setValue(container.querySelector('#playground-image-n') as HTMLInputElement, '1');
+      await click(button('Generate'));
+
+      const [[url, init]] = inference();
+      expect(url).toBe('/api/inference/v1/images/generations');
+      expect(init.credentials).toBe('omit');
+      expect(JSON.parse(String(init.body))).toEqual({ model: 'draw', prompt: 'A lighthouse', size: '1792x1024', quality: 'hd' });
+      const image = container.querySelector('.playground-generated img') as HTMLImageElement;
+      expect(image.src).toBe(`data:image/png;base64,${png}`);
+      const download = container.querySelector('.playground-generated a[download]') as HTMLAnchorElement;
+      expect(download.getAttribute('download')).toBe('image-1.png');
+      expect(container.textContent).toContain('Revised prompt: A tall lighthouse at dusk');
+      expect(container.textContent).toContain('1 charged');
+      expect(container.textContent).toContain('$0.12');
+      expect(container.textContent).toContain('req-img');
+
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect((dialog.querySelector('#playground-endpoint') as HTMLInputElement).value).toBe(`${location.origin}/api/inference/v1/images/generations`);
+      const code = () => (dialog.querySelector('.playground-snippet') as HTMLElement).textContent!;
+      expect(code()).toContain('client.image_generations(');
+      expect(code()).toContain('size="1792x1024"');
+      expect(code()).not.toContain('gw_pasted_secret');
+      setValue(dialog.querySelector('select[aria-label="Client"]') as HTMLSelectElement, 'raw');
+      expect(code()).toContain('"prompt": "A lighthouse"');
+      expect(code()).toContain('b64decode');
+      setValue(dialog.querySelector('select[aria-label="Language"]') as HTMLSelectElement, 'javascript');
+      expect(dialog.textContent).toContain('There is no JavaScript client yet');
+      expect((dialog.querySelector('select[aria-label="Client"]') as HTMLSelectElement).disabled).toBe(true);
+    });
+
+    it('attaches an image to a chat message, warns that the model may not read it, and sends it as a content part', async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      const input = container.querySelector('[data-testid="playground-attach-input"]') as HTMLInputElement;
+      const attach = async (files: File[]) => {
+        Object.defineProperty(input, 'files', { configurable: true, value: files });
+        act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+        await settle();
+      };
+      await attach([new File([Buffer.from(png)], 'notes.txt'), new File([Buffer.from(png, 'base64')], 'dot.png', { type: 'image/png' })]);
+      expect(container.textContent).toContain('notes.txt is not a PNG, JPEG, GIF or WebP image.');
+      expect(container.querySelectorAll('.playground-attachments .playground-image')).toHaveLength(1);
+      expect(container.textContent).toContain('chat-default refuses messages with images');
+      // Removed, and attached again.
+      await click(button('Remove dot.png'));
+      expect(container.querySelector('.playground-attachments')).toBeNull();
+      await attach([new File([Buffer.from(png, 'base64')], 'dot.png', { type: 'image/png' })]);
+
+      await say('What is this?');
+      const [, init] = inference()[0];
+      expect(JSON.parse(String(init.body)).messages).toEqual([{
+        role: 'user',
+        content: [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${png}` } }],
+      }]);
+      // The composer is cleared; the conversation shows the image.
+      expect(container.querySelector('.playground-attachments')).toBeNull();
+      expect((container.querySelector('.playground-turn .playground-image img') as HTMLImageElement).src).toBe(`data:image/png;base64,${png}`);
+
+      // The code reads the image from a file.
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog.querySelector('.playground-setup')!.textContent).toContain('Save the attached image as photo.png');
+      expect(dialog.querySelector('.playground-snippet')!.textContent).toContain('Path("photo.png").read_bytes()');
+    });
+
+    it('keeps what changed while files were read: removed images stay removed, and a cleared chat drops the read', async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      const input = container.querySelector('[data-testid="playground-attach-input"]') as HTMLInputElement;
+      const bytes = Buffer.from(png, 'base64');
+      /** A file whose read waits until `release` is called. */
+      const slow = (name: string) => {
+        let release = () => {};
+        const file = new File([bytes], name, { type: 'image/png' });
+        const read = new Promise<ArrayBuffer>(resolve => { release = () => resolve(new Uint8Array(bytes).buffer); });
+        Object.defineProperty(file, 'arrayBuffer', { value: () => read });
+        return { file, release };
+      };
+      const choose = (files: File[]) => {
+        Object.defineProperty(input, 'files', { configurable: true, value: files });
+        act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+      };
+      const names = () => [...container.querySelectorAll('.playground-attachments .playground-image img')].map(img => img.getAttribute('alt'));
+
+      choose([new File([bytes], 'first.png', { type: 'image/png' })]);
+      await settle();
+      expect(names()).toHaveLength(1);
+      // A second file is read while the first is removed: the first stays gone.
+      const second = slow('second.png');
+      choose([second.file]);
+      await click(button('Remove first.png'));
+      second.release();
+      await settle();
+      expect(container.querySelectorAll('.playground-attachments .playground-image')).toHaveLength(1);
+      expect(button('Remove second.png')).toBeTruthy();
+      // A read that finishes after a new chat is dropped.
+      const third = slow('third.png');
+      choose([third.file]);
+      await click(button('New chat'));
+      third.release();
+      await settle();
+      expect(container.querySelector('.playground-attachments')).toBeNull();
+    });
+  });
+
+  describe('audio (D-038)', () => {
+    /** A WAV clip of 8 bytes of samples at 16,000 bytes a second. */
+    const wav = (() => {
+      const bytes = Buffer.alloc(52);
+      bytes.write('RIFF', 0);
+      bytes.writeUInt32LE(44, 4);
+      bytes.write('WAVE', 8);
+      bytes.write('fmt ', 12);
+      bytes.writeUInt32LE(16, 16);
+      bytes.writeUInt16LE(1, 20);
+      bytes.writeUInt16LE(1, 22);
+      bytes.writeUInt32LE(8000, 24);
+      bytes.writeUInt32LE(16000, 28);
+      bytes.writeUInt16LE(2, 32);
+      bytes.writeUInt16LE(16, 34);
+      bytes.write('data', 36);
+      bytes.writeUInt32LE(8, 40);
+      return bytes;
+    })();
+    const whisper: CatalogDeployment = {
+      id: 'd5', provider_account_id: 'a', adapter_instance_key: 'openai-main', family: 'openai', name: 'whisper', model: 'whisper-1', location: null,
+      operations: [{ operation: 'transcription', capability: { id: 'c6', max_output_tokens: 1 }, price: { ...price, input_minor_per_token: 0, output_minor_per_token: 0, minor_per_second: 10_000 } }],
+    };
+    const tts: CatalogDeployment = {
+      id: 'd6', provider_account_id: 'a', adapter_instance_key: 'openai-main', family: 'openai', name: 'tts', model: 'tts-1', location: null,
+      operations: [{ operation: 'speech', capability: { id: 'c7', max_output_tokens: 1 }, price: { ...price, input_minor_per_token: 0, output_minor_per_token: 0, minor_per_character: 1500 } }],
+    };
+    const audioRoutes: CatalogRoute[] = [
+      { id: 'r7', alias: 'listen', operation: 'transcription', deployment_id: 'd5', deployment_name: 'whisper', model: 'whisper-1', family: 'openai', weight: 1, priority: 1 },
+      { id: 'r8', alias: 'say', operation: 'speech', deployment_id: 'd6', deployment_name: 'tts', model: 'tts-1', family: 'openai', weight: 1, priority: 1 },
+    ];
+    const withAudio = () => {
+      const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes('/catalog/deployments')) return json({ release_id: 'rel', items: [...deployments, whisper, tts], next_page_token: null });
+        if (url.includes('/catalog/routes')) return json({ release_id: 'rel', items: [...routes, ...audioRoutes], next_page_token: null });
+        if (url === '/api/inference/v1/audio/transcriptions') {
+          return json({ text: 'Hello there.', usage: { input_tokens: 0, output_tokens: 0, audio_seconds: 3 } }, 200, { 'X-Request-Id': 'req-hear' });
+        }
+        if (url === '/api/inference/v1/audio/speech') {
+          return new Response(new Uint8Array([0x49, 0x44, 0x33, 1, 2]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg', 'X-Request-Id': 'req-say', 'X-Gateway-Usage-Characters': '5', 'X-Gateway-Usage-Quality': 'exact' },
+          });
+        }
+        return answer(url, init);
+      });
+    };
+    const choose = (input: HTMLInputElement, files: File[]) => {
+      Object.defineProperty(input, 'files', { configurable: true, value: files });
+      act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    const attachInput = () => container.querySelector('[data-testid="playground-attach-input"]') as HTMLInputElement;
+    // jsdom makes no object URLs; the speech test stands one in.
+    const objectUrls = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+    afterEach(() => {
+      URL.createObjectURL = objectUrls.create;
+      URL.revokeObjectURL = objectUrls.revoke;
+    });
+
+    it('attaches a WAV clip with a player, warns that the model may not hear it, and sends it as an input_audio part', async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      choose(attachInput(), [new File([Buffer.from('not audio')], 'notes.mp3', { type: 'audio/mpeg' }), new File([wav], 'hello.wav', { type: 'audio/wav' })]);
+      await settle();
+      expect(container.textContent).toContain('notes.mp3 is not a WAV or MP3 file.');
+      const player = container.querySelector('.playground-attachments .playground-clip audio') as HTMLAudioElement;
+      expect(player.getAttribute('src')).toBe(`data:audio/wav;base64,${wav.toString('base64')}`);
+      expect(container.textContent).toContain('chat-default refuses messages with audio');
+
+      await say('What is said?');
+      const [, init] = inference()[0];
+      expect(JSON.parse(String(init.body)).messages).toEqual([{
+        role: 'user',
+        content: [{ type: 'text', text: 'What is said?' }, { type: 'input_audio', input_audio: { data: wav.toString('base64'), format: 'wav' } }],
+      }]);
+      expect(container.querySelector('.playground-attachments')).toBeNull();
+      expect(container.querySelector('.playground-turn .playground-clip audio')).toBeTruthy();
+
+      // The code reads the clip from a file, with the client's audio part.
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog.querySelector('.playground-setup')!.textContent).toContain('Save the attached audio clip as clip.wav');
+      expect(dialog.querySelector('.playground-snippet')!.textContent).toContain('InputAudioContentPart.from_bytes(Path("clip.wav").read_bytes(), "wav")');
+    });
+
+    it('holds a request to four clips, the conversation’s included', async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      choose(attachInput(), ['a', 'b', 'c', 'd', 'e'].map(name => new File([wav], `${name}.wav`, { type: 'audio/wav' })));
+      await settle();
+      expect(container.querySelectorAll('.playground-attachments .playground-clip')).toHaveLength(4);
+      expect(container.textContent).toContain('A request carries at most 4 audio clips, so e.wav was not added.');
+    });
+
+    it('drops a clip read that finishes after a new chat, and keeps a removal made while one was read', async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      const slow = (name: string) => {
+        let release = () => {};
+        const file = new File([wav], name, { type: 'audio/wav' });
+        const read = new Promise<ArrayBuffer>(resolve => { release = () => resolve(new Uint8Array(wav).buffer); });
+        Object.defineProperty(file, 'arrayBuffer', { value: () => read });
+        return { file, release };
+      };
+      choose(attachInput(), [new File([wav], 'first.wav', { type: 'audio/wav' })]);
+      await settle();
+      const second = slow('second.wav');
+      choose(attachInput(), [second.file]);
+      await click(button('Remove first.wav'));
+      second.release();
+      await settle();
+      expect(container.querySelectorAll('.playground-attachments .playground-clip')).toHaveLength(1);
+      expect(button('Remove second.wav')).toBeTruthy();
+      const third = slow('third.wav');
+      choose(attachInput(), [third.file]);
+      await click(button('New chat'));
+      third.release();
+      await settle();
+      expect(container.querySelector('.playground-attachments')).toBeNull();
+    });
+
+    it('transcribes a chosen clip, shows the transcript and usage, and shows its code', async () => {
+      withAudio();
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      const picker = container.querySelector('#playground-model') as HTMLSelectElement;
+      expect(Array.from(picker.querySelectorAll('optgroup')).map(group => group.label)).toEqual(['Chat', 'Embeddings', 'Transcription', 'Speech']);
+      setValue(picker, 'transcription:listen');
+      expect(container.querySelector('#playground-draft')).toBeNull();
+      expect(button('Compare models')!.disabled).toBe(true);
+      expect(container.querySelector('.playground-model-picker')?.textContent).toContain('$0.006 per minute of audio');
+      await click(button('Transcribe'));
+      expect(container.textContent).toContain('Choose or record a clip to transcribe.');
+      const input = container.querySelector('[data-testid="playground-transcribe-input"]') as HTMLInputElement;
+      choose(input, [new File([Buffer.from('text')], 'notes.txt')]);
+      await settle();
+      expect(container.textContent).toContain('notes.txt is not WAV, MP3, FLAC, Ogg, MP4 (M4A) or WebM audio.');
+      choose(input, [new File([wav], 'hello.wav', { type: 'audio/wav' })]);
+      await settle();
+      setValue(container.querySelector('#playground-transcribe-language') as HTMLInputElement, 'en');
+      await click(button('Transcribe'));
+
+      const [[url, init]] = inference();
+      expect(url).toBe('/api/inference/v1/audio/transcriptions');
+      expect(init.credentials).toBe('omit');
+      const form = init.body as FormData;
+      expect(form.get('model')).toBe('listen');
+      expect(form.get('language')).toBe('en');
+      expect(form.get('response_format')).toBe('json');
+      expect((form.get('file') as File).name).toBe('clip.wav');
+      expect(container.textContent).toContain('Hello there.');
+      expect(container.textContent).toContain('3 s of audio');
+      expect(container.textContent).toContain('req-hear');
+
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect((dialog.querySelector('#playground-endpoint') as HTMLInputElement).value).toBe(`${location.origin}/api/inference/v1/audio/transcriptions`);
+      const code = () => (dialog.querySelector('.playground-snippet') as HTMLElement).textContent!;
+      expect(code()).toContain('client.audio_transcriptions(');
+      expect(code()).toContain('language="en"');
+      setValue(dialog.querySelector('select[aria-label="Language"]') as HTMLSelectElement, 'curl');
+      expect(code()).toContain('-F file=@clip.wav');
+    });
+
+    it('opens one microphone however often Record is clicked while the browser asks, and stops it', async () => {
+      withAudio();
+      const stopped = vi.fn();
+      let grant = (_: MediaStream) => {};
+      const getUserMedia = vi.fn(() => new Promise<MediaStream>(resolve => { grant = resolve; }));
+      class FakeRecorder {
+        static made = 0;
+        mimeType = 'audio/webm';
+        ondataavailable: ((event: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        constructor() { FakeRecorder.made += 1; }
+        start() {}
+        stop() { this.onstop?.(); }
+      }
+      vi.stubGlobal('MediaRecorder', FakeRecorder);
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+      try {
+        act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+        await settle();
+        await usePastedKey();
+        setValue(container.querySelector('#playground-model') as HTMLSelectElement, 'transcription:listen');
+        act(() => { button('Record')!.click(); });
+        act(() => { button('Record')!.click(); });
+        expect(getUserMedia).toHaveBeenCalledTimes(1);
+        await act(async () => { grant({ getTracks: () => [{ stop: stopped }] } as unknown as MediaStream); });
+        await settle();
+        expect(FakeRecorder.made).toBe(1);
+        await click(button('Stop recording'));
+        expect(stopped).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+        Reflect.deleteProperty(navigator, 'mediaDevices');
+      }
+    });
+
+    it('speaks text, plays it with a download link and the usage from the headers, and shows its code', async () => {
+      withAudio();
+      URL.createObjectURL = vi.fn(() => 'blob:speech');
+      URL.revokeObjectURL = vi.fn();
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      setValue(container.querySelector('#playground-model') as HTMLSelectElement, 'speech:say');
+      await click(button('Speak'));
+      expect(container.textContent).toContain('Write the text to speak.');
+      setValue(container.querySelector('#playground-speech-speed') as HTMLInputElement, '9');
+      setValue(container.querySelector('#playground-speech-input') as HTMLTextAreaElement, 'Hello');
+      await click(button('Speak'));
+      expect(container.textContent).toContain('Speed is a number from 0.25 to 4, or blank.');
+      expect(inference()).toHaveLength(0);
+      setValue(container.querySelector('#playground-speech-speed') as HTMLInputElement, '');
+      await click(button('Speak'));
+
+      const [[url, init]] = inference();
+      expect(url).toBe('/api/inference/v1/audio/speech');
+      expect(JSON.parse(String(init.body))).toEqual({ model: 'say', input: 'Hello', voice: 'alloy' });
+      expect((container.querySelector('.playground-speech audio') as HTMLAudioElement).getAttribute('src')).toBe('blob:speech');
+      expect((container.querySelector('.playground-speech a[download]') as HTMLAnchorElement).getAttribute('download')).toBe('speech.mp3');
+      expect(container.textContent).toContain('5 characters');
+      expect(container.textContent).toContain('req-say');
+
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      const code = () => (dialog.querySelector('.playground-snippet') as HTMLElement).textContent!;
+      expect(code()).toContain('client.audio_speech(');
+      setValue(dialog.querySelector('select[aria-label="Language"]') as HTMLSelectElement, 'curl');
+      expect(code()).toContain('--output speech.mp3');
+    });
+  });
+
+  describe('realtime voice (D-039)', () => {
+    const realtimeDeployment: CatalogDeployment = {
+      id: 'd7', provider_account_id: 'a', adapter_instance_key: 'openai-main', family: 'openai', name: 'rt', model: 'gpt-realtime', location: null,
+      operations: [{
+        operation: 'realtime',
+        capability: { id: 'c8', max_output_tokens: 4096, tools: true, realtime: { max_session_seconds: 600, max_input_tokens: 32768 } },
+        price: { ...price, input_minor_per_token: 400, output_minor_per_token: 1600, audio_input_minor_per_token: 3200, audio_output_minor_per_token: 6400 },
+      }],
+    };
+    const realtimeRoute: CatalogRoute = { id: 'r9', alias: 'voice', operation: 'realtime', deployment_id: 'd7', deployment_name: 'rt', model: 'gpt-realtime', family: 'openai', weight: 1, priority: 1 };
+
+    /** The browser's WebSocket, driven by the test. */
+    class FakeWebSocket {
+      static made: FakeWebSocket[] = [];
+      readyState = 0;
+      onopen: ((event: Event) => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onclose: ((event: CloseEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      sent: Record<string, unknown>[] = [];
+      closedWith: number | null = null;
+      constructor(public url: string, public protocols: string[]) { FakeWebSocket.made.push(this); }
+      send(data: string) { this.sent.push(JSON.parse(data)); }
+      close(code?: number) { this.closedWith = code ?? 1005; this.readyState = 2; }
+      open() { act(() => { this.readyState = 1; this.onopen?.(new Event('open')); }); }
+      deliver(event: Record<string, unknown>) { act(() => { this.onmessage?.({ data: JSON.stringify(event) } as MessageEvent); }); }
+      closed(code: number, reason = '') { act(() => { this.readyState = 3; this.onclose?.({ code, reason } as CloseEvent); }); }
+    }
+    let track: { stop: ReturnType<typeof vi.fn> };
+    let contexts: { closed: boolean }[];
+    let getUserMedia: ReturnType<typeof vi.fn>;
+    const mediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+
+    beforeEach(() => {
+      FakeWebSocket.made = [];
+      track = { stop: vi.fn() };
+      contexts = [];
+      getUserMedia = vi.fn(async () => ({ getTracks: () => [track] }));
+      Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+      vi.stubGlobal('WebSocket', FakeWebSocket);
+      vi.stubGlobal('AudioContext', class {
+        state = { closed: false };
+        sampleRate = 48000;
+        currentTime = 0;
+        destination = {};
+        constructor() { contexts.push(this.state); }
+        resume() { return Promise.resolve(); }
+        close() { this.state.closed = true; return Promise.resolve(); }
+        createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+        createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+        createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+        createBuffer(_channels: number, length: number, rate: number) { const data = new Float32Array(length); return { duration: length / rate, getChannelData: () => data }; }
+        createBufferSource() { return { buffer: null, connect() {}, start() {}, stop() {}, onended: null }; }
+      });
+      const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.includes('/catalog/deployments')) return json({ release_id: 'rel', items: [...deployments, realtimeDeployment], next_page_token: null });
+        if (url.includes('/catalog/routes')) return json({ release_id: 'rel', items: [...routes, realtimeRoute], next_page_token: null });
+        if (url === '/api/inference/v1/realtime/client_secrets') {
+          const { model } = JSON.parse(String(init?.body)) as { model: string };
+          return json({ value: `gwrt_secret_${FakeWebSocket.made.length + 1}`, expires_at: 1_796_155_260, model });
+        }
+        return answer(url, init);
+      });
+    });
+    afterEach(() => {
+      if (mediaDevices) Object.defineProperty(navigator, 'mediaDevices', mediaDevices);
+      else delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+    });
+
+    const openVoice = async () => {
+      act(() => root.render(<PlaygroundScreen organizationId="org-1" userId="user-1" />));
+      await settle();
+      await usePastedKey();
+      const picker = container.querySelector('#playground-model') as HTMLSelectElement;
+      expect(Array.from(picker.querySelectorAll('optgroup')).map(group => group.label)).toEqual(['Chat', 'Embeddings', 'Realtime voice']);
+      setValue(picker, 'realtime:voice');
+    };
+
+    it('mints a secret with the page’s key, opens the session with it, talks both ways and stops cleanly', async () => {
+      await openVoice();
+      expect(container.querySelector('.playground-model-picker')?.textContent).toContain('Up to 10 minutes · 4096 tokens per response');
+      expect(container.querySelector('.playground-model-picker')?.textContent).toContain('Audio input $32.00 per 1M tokens');
+      expect(button('Compare models')!.disabled).toBe(true);
+      setValue(container.querySelector('#playground-voice-voice') as HTMLSelectElement, 'coral');
+      expect((container.querySelector('#playground-voice-text') as HTMLTextAreaElement).disabled).toBe(true);
+      await click(button('Start session'));
+
+      const [[url, init]] = inference();
+      expect(url).toBe('/api/inference/v1/realtime/client_secrets');
+      expect(init.credentials).toBe('omit');
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer gw_pasted_secret');
+      expect(JSON.parse(String(init.body))).toEqual({ model: 'voice', expires_in: 60 });
+      const [socket] = FakeWebSocket.made;
+      expect(socket.url).toBe(`${location.origin.replace(/^http/, 'ws')}/api/inference/v1/realtime?model=voice`);
+      expect(socket.protocols).toEqual(['realtime', 'gateway-client-secret.gwrt_secret_1']);
+      expect(container.textContent).toContain('Opening the session…');
+      socket.open();
+      socket.deliver({ type: 'session.created', session: { type: 'realtime' } });
+      await settle();
+      expect(socket.sent[0]).toMatchObject({ type: 'session.update', session: { audio: { input: { turn_detection: { type: 'server_vad' } }, output: { voice: 'coral' } } } });
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('Listening. Talk, or type below.');
+
+      socket.deliver({ type: 'input_audio_buffer.speech_started', item_id: 'u1' });
+      socket.deliver({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u1', transcript: 'Hello?' });
+      socket.deliver({ type: 'response.output_audio_transcript.delta', response_id: 'r1', item_id: 'a1', delta: 'Hi there.' });
+      socket.deliver({ type: 'response.done', response: { id: 'r1', status: 'completed', usage: { input_tokens: 10, output_tokens: 20, output_token_details: { audio_tokens: 15 } } } });
+      const turns = Array.from(container.querySelectorAll('.playground-turn')).map(turn => turn.textContent);
+      expect(turns).toEqual(['YouHello?', 'AssistantHi there.']);
+      expect(container.textContent).toContain('Response 1 · completed · 10 in · 20 out · 15 audio out');
+      expect(container.textContent).toContain('1 response · 10 in · 20 out');
+
+      // Typed text, without the microphone.
+      setValue(container.querySelector('#playground-voice-text') as HTMLTextAreaElement, 'And now?');
+      await click(button('Send text'));
+      expect(socket.sent.slice(-2).map(event => event.type)).toEqual(['conversation.item.create', 'response.create']);
+      expect(container.textContent).toContain('You (typed)And now?');
+
+      socket.deliver({ type: 'error', error: { code: 'tools_unsupported', message: 'no tools' } });
+      expect(container.textContent).toContain('This model takes no function tools here, so that was not sent.');
+
+      await click(button('Stop'));
+      expect(socket.closedWith).toBe(1000);
+      expect(track.stop).toHaveBeenCalled();
+      socket.closed(1000, 'stopped');
+      expect(container.textContent).toContain('You ended the session.');
+      expect(contexts.every(context => context.closed)).toBe(true);
+      expect(button('Start again')).toBeTruthy();
+    });
+
+    it('says a budget closed the session (1008) with its code, and New chat clears it', async () => {
+      await openVoice();
+      await click(button('Start session'));
+      const [socket] = FakeWebSocket.made;
+      socket.open();
+      socket.deliver({ type: 'error', error: { code: 'quota_exceeded', message: 'budget' } });
+      socket.closed(1008, 'quota_exceeded');
+      expect(container.textContent).toContain('A budget has no room for the next response. The gateway closed the session (quota_exceeded).');
+      expect(container.textContent).toContain('Close code 1008');
+      await click(button('New chat'));
+      expect(container.textContent).toContain('Talk to voice');
+      expect(container.textContent).not.toContain('quota_exceeded');
+    });
+
+    it('shows a refused secret and opens nothing', async () => {
+      const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => (url === '/api/inference/v1/realtime/client_secrets'
+        ? json({ code: 'quota_exceeded', detail: 'The budget is spent.', status: 429 }, 429, { 'X-Request-Id': 'req-rt' })
+        : answer(url, init)));
+      await openVoice();
+      await click(button('Start session'));
+      expect(FakeWebSocket.made).toHaveLength(0);
+      expect(container.textContent).toContain('A rate limit or budget stopped this request.');
+      expect(container.textContent).toContain('req-rt');
+    });
+
+    it('closes the session and lets go of the microphone when the page is left', async () => {
+      await openVoice();
+      await click(button('Start session'));
+      const [socket] = FakeWebSocket.made;
+      socket.open();
+      socket.deliver({ type: 'session.created', session: { type: 'realtime' } });
+      await settle();
+      act(() => root.unmount());
+      expect(socket.closedWith).toBe(1000);
+      expect(socket.onmessage).toBeNull();
+      expect(track.stop).toHaveBeenCalled();
+      expect(contexts.every(context => context.closed)).toBe(true);
+      // The suite's own unmount finds nothing left to do.
+      root = createRoot(container);
+    });
+
+    it('shows how to mint a secret and open a session in code', async () => {
+      await openVoice();
+      await click(button('Continue in code'));
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect((dialog.querySelector('#playground-endpoint') as HTMLInputElement).value).toBe(`${location.origin}/api/inference/v1/realtime/client_secrets`);
+      const code = () => (dialog.querySelector('.playground-snippet') as HTMLElement).textContent!;
+      expect(code()).toContain('client.realtime_client_secret("voice", expires_in=60)');
+      setValue(dialog.querySelector('select[aria-label="Language"]') as HTMLSelectElement, 'curl');
+      expect(code()).toContain(`-d '{"model":"voice","expires_in":60}'`);
+      const session = () => (dialog.querySelector('pre[aria-label$="session code"]') as HTMLElement).textContent!;
+      expect(session()).toContain('gateway-client-secret.${secret}');
+      expect(session()).toContain('"voice":"alloy"');
+      setValue(dialog.querySelector('select[aria-label="Session code"]') as HTMLSelectElement, 'python');
+      expect(session()).toContain('additional_headers={"Authorization": "Bearer " + os.environ["GATEWAY_API_KEY"]}');
+    });
   });
 });

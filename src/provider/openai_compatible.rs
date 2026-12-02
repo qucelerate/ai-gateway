@@ -387,8 +387,9 @@ struct ChatWireRequest {
 #[derive(Serialize)]
 struct WireMessage {
     role: &'static str,
-    /// Null on an assistant message that only calls tools.
-    content: Option<String>,
+    /// Text, or parts where the message carries images (D-036); null on an
+    /// assistant message that only calls tools.
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -523,6 +524,7 @@ fn parse_choice(value: &Value) -> Result<ChatChoice, ProviderError> {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason,
         tool_calls,
@@ -1072,6 +1074,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),

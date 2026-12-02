@@ -446,7 +446,26 @@ export type ReconciliationStatus = 'open' | 'resolved' | 'all';
 // Catalog (openapi/admin-catalog-v1.json). Prices are money units per token:
 // 10⁻⁶ of the currency's smallest unit.
 export type ProviderFamily = 'openai' | 'anthropic' | 'gemini' | 'bedrock' | 'azure-openai' | 'azure-ai-foundry' | 'openai-compatible';
-export type CatalogOperation = 'chat' | 'chat_stream' | 'embeddings' | 'chat_batch' | 'embeddings_batch';
+export type CatalogOperation = 'chat' | 'chat_stream' | 'embeddings' | 'chat_batch' | 'embeddings_batch' | 'image_generation' | 'transcription' | 'speech' | 'realtime';
+/** A realtime capability's session limits (D-039): the longest a session
+ * lasts and the most input one response reads. */
+export type RealtimeLimits = { max_session_seconds: number; max_input_tokens: number };
+/** A price's audio dimensions (D-038), each absent when zero: audio input
+ * tokens (chat and transcription; zero charges them at the input price),
+ * audio output tokens (speech; zero charges them at the output price), a
+ * second of audio transcribed and a character spoken. */
+export type AudioPrices = {
+  audio_input_minor_per_token?: number;
+  audio_output_minor_per_token?: number;
+  minor_per_second?: number;
+  minor_per_character?: number;
+};
+/** One size and quality an image generation deployment takes (D-037), in its
+ * provider's terms; `output_tokens` bounds one image's output where the
+ * deployment is priced by tokens. */
+export type ImageOption = { size: string; quality: string; output_tokens?: number };
+/** What one image of a size and quality costs, in money units (D-037). */
+export type ImagePrice = { size: string; quality: string; minor_per_image: number };
 export type CatalogRelease = {
   id: string;
   version: string;
@@ -468,7 +487,10 @@ export type CatalogPrice = {
   source: string;
   source_version: string;
   confidence: 'known' | 'conservative';
-};
+  /** An image generation price per image, by size and quality (D-037);
+   * absent where it is priced by tokens, and on every other operation. */
+  image_prices?: ImagePrice[];
+} & AudioPrices;
 export type CatalogDeployment = {
   id: string;
   provider_account_id: string;
@@ -477,7 +499,7 @@ export type CatalogDeployment = {
   name: string;
   model: string;
   location: string | null;
-  operations: { operation: CatalogOperation; capability: { id: string; max_output_tokens: number; tools?: boolean } | null; price: CatalogPrice | null }[];
+  operations: { operation: CatalogOperation; capability: { id: string; max_output_tokens: number; tools?: boolean; images?: boolean; image_options?: ImageOption[]; audio_input?: boolean; realtime?: RealtimeLimits } | null; price: CatalogPrice | null }[];
 };
 export type CatalogRoute = {
   id: string;
@@ -539,6 +561,17 @@ export type ManifestCapability = {
   reasoning_allowance_tokens?: number;
   /** Whether the deployment takes tool definitions (D-032); absent: false. Chat only. */
   tools?: boolean;
+  /** Whether the deployment takes images in chat messages (D-036); absent: false. Chat only. */
+  images?: boolean;
+  /** The sizes and qualities an image generation deployment takes, the first
+   * its default (D-037). Required on `image_generation`, absent elsewhere. */
+  image_options?: ImageOption[];
+  /** Whether the deployment takes audio clips in chat messages (D-038);
+   * absent: false. Chat only, and never on Anthropic or Bedrock. */
+  audio_input?: boolean;
+  /** A realtime deployment's session limits (D-039); absent: the gateway's
+   * defaults (30 minutes, 32,768 tokens). Realtime only. */
+  realtime?: RealtimeLimits;
 };
 export type DriftDimension = 'input' | 'output' | 'cached_input' | 'reasoning' | 'other';
 /** How each billed price compares with what its provider publishes. */
@@ -903,7 +936,13 @@ export type TracePolicyInput = {
 };
 export type TracePolicy = TracePolicyInput & { version: number; updated_at: string | null };
 export type TraceContentState = 'stored' | 'pending' | 'off' | 'unavailable' | 'failed' | 'expired' | 'not_traced';
-export type TracedMessage = { role: string; content: string; name?: string; tool_call_id?: string };
+/** An image a message carried (D-036): what it was, never its bytes. */
+export type TracedImage = { media_type: string; bytes: number; width: number; height: number; sha256: string; detail?: string };
+/** An audio clip a request carried (D-038): its format, size, duration and
+ * digest, never its bytes. `duration_source` says whether the duration was
+ * read from the container or bounded by the clip's size. */
+export type TracedAudio = { format: string; bytes: number; duration_ms: number; duration_source: 'container' | 'size_bound' | string; sha256: string };
+export type TracedMessage = { role: string; content: string; name?: string; tool_call_id?: string; images?: TracedImage[]; audio?: TracedAudio[] };
 export type TracedChoice = {
   index: number;
   content: string;
@@ -922,8 +961,8 @@ export type TraceContent = {
   request_bytes: number | null;
   response_bytes: number | null;
   truncated: { request: boolean; response: boolean };
-  request: TracedChatRequest | TracedEmbeddingRequest | null;
-  response: TracedChatResponse | TracedEmbeddingResponse | null;
+  request: TracedChatRequest | TracedEmbeddingRequest | TracedImageGenerationRequest | TracedTranscriptionRequest | TracedSpeechRequest | TracedRealtimeRequest | null;
+  response: TracedChatResponse | TracedEmbeddingResponse | TracedImageGenerationResponse | TracedTranscriptionResponse | TracedSpeechResponse | TracedRealtimeResponse | null;
 };
 export type TracedChatRequest = { messages: TracedMessage[]; temperature?: number; max_tokens?: number };
 export type TracedChatResponse = { model: string; choices: TracedChoice[] };
@@ -931,6 +970,32 @@ export type TracedChatResponse = { model: string; choices: TracedChoice[] };
 export type TracedEmbeddingRequest = { input: string[] };
 /** Each vector's dimensions and its first values (`preview`); whole vectors are not kept. */
 export type TracedEmbeddingResponse = { model: string; embeddings: { index: number; dimensions: number; preview: number[] }[] };
+/** An image generation request (D-037): the prompt and what it asked for. */
+export type TracedImageGenerationRequest = { prompt: string; n: number; size: string; quality: string; output_format: string };
+/** A generated image as traced: what it is, never its data. The type is
+ * absent where the gateway could not read it. */
+export type TracedGeneratedImage = { media_type?: string; bytes: number; width: number; height: number; sha256: string; revised_prompt?: string };
+export type TracedImageGenerationResponse = { model: string; images: TracedGeneratedImage[] };
+/** A transcription (D-038): the clip as described and what was asked. */
+export type TracedTranscriptionRequest = { audio: TracedAudio; language?: string; prompt?: string; temperature?: number };
+/** A transcription's transcript. */
+export type TracedTranscriptionResponse = { model: string; text: string };
+/** A speech request (D-038): the text spoken and how. */
+export type TracedSpeechRequest = { input: string; voice: string; instructions?: string; speed?: number; response_format: string };
+/** The speech made, described: never the audio. `duration_ms` where its
+ * format says it. */
+export type TracedSpeechResponse = { model: string; format: string; bytes: number; duration_ms?: number; sha256: string };
+/** One response of a realtime session (D-039): its session, its place in it
+ * (from 0) and what the user said since the response before, transcribed;
+ * never the audio. */
+export type TracedRealtimeRequest = { operation: 'realtime'; session_id: string; response: number; input_transcripts: string[] };
+/** What a realtime response reported: the provider's tokens, of them those
+ * read from the cache and those that were audio. */
+export type TracedRealtimeUsage = { input_tokens: number; output_tokens: number; cached_tokens: number; input_audio_tokens: number; output_audio_tokens: number };
+/** How a realtime response ended (`completed`, `cancelled`, `incomplete`,
+ * `failed`), what it said (its text, and its audio's transcript), and its
+ * usage, null where it reported none. */
+export type TracedRealtimeResponse = { status: string | null; transcript: string; usage: TracedRealtimeUsage | null };
 export type ExportDataset = 'usage' | 'traces' | 'audit-events';
 export type ExportFormat = 'csv' | 'ndjson';
 export type DataExport = {
@@ -1593,7 +1658,19 @@ export type CardPrice = {
 /** One operation of a deployment: its limits, whether it takes tools, and
  * the price billed now (null when the release prices no such operation, so
  * no route uses it). */
-export type CardOperation = { operation: string; max_input_bytes: number; max_output_tokens: number; tools: boolean; price: CardPrice | null };
+export type CardOperation = {
+  operation: string;
+  max_input_bytes: number;
+  max_output_tokens: number;
+  tools: boolean;
+  price: (CardPrice & { image_prices?: ImagePrice[] } & AudioPrices) | null;
+  /** An image generation deployment's sizes and qualities (D-037), where the gateway reports them. */
+  image_options?: ImageOption[];
+  /** Whether it takes audio in chat messages (D-038); absent: false. */
+  audio_input?: boolean;
+  /** A realtime deployment's session limits (D-039); absent: the gateway's defaults. */
+  realtime?: RealtimeLimits;
+};
 export type CardAvailability = { state: string; reason: string | null; source: string; observed_at: string; verified_at: string | null };
 export type CardDeployment = {
   deployment: string;
@@ -1770,7 +1847,7 @@ export type ModelCard = {
 // Master model records (openapi/admin-model-cards-v1.json, D-033): one
 // record per model, whoever serves it. Links are catalog metadata: they
 // never route; a route across providers reaches routing through a release.
-export type Modality = 'chat' | 'embeddings';
+export type Modality = 'chat' | 'embeddings' | 'image_generation' | 'transcription' | 'speech' | 'realtime';
 /** How a deployment's master was decided: the organization's link (which
  * may be to none), else the card listing its family and model, else none. */
 export type ResolvedBy = 'link' | 'card' | 'none';
@@ -1833,7 +1910,7 @@ export type OrganizationMaster = {
   /** Deleted (only in the list's `deleted_records`). */
   deleted: boolean;
 };
-export type ProposalOperation = 'chat' | 'embeddings' | 'chat_batch' | 'embeddings_batch';
+export type ProposalOperation = 'chat' | 'embeddings' | 'chat_batch' | 'embeddings_batch' | 'image_generation' | 'transcription' | 'speech' | 'realtime';
 export type ProposedRoute = { operation: string; deployment: string; weight: number; priority: number };
 export type RouteExclusionReason =
   | 'no_price'

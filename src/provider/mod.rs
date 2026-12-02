@@ -35,6 +35,7 @@ use crate::domain::inference::{
 };
 
 pub(crate) mod anthropic;
+pub(crate) mod audio;
 pub(crate) mod azure_ai_foundry;
 pub(crate) mod azure_management;
 pub(crate) mod azure_openai;
@@ -43,9 +44,11 @@ pub(crate) mod bedrock;
 #[cfg(test)]
 mod compatibility_matrix;
 pub(crate) mod gemini;
+pub(crate) mod images;
 mod model_list;
 pub(crate) mod openai;
 pub(crate) mod openai_compatible;
+pub(crate) mod realtime;
 pub(crate) use tools::tool_arguments;
 pub(crate) mod tools;
 
@@ -108,6 +111,20 @@ impl InferenceProviderAdapter for ProviderRegistry {
             |adapter| adapter.validate_chat_request(context, request),
         )
     }
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        self.adapter(context).map_or_else(
+            || {
+                Err(ProviderError::new(
+                    crate::domain::inference::ProviderErrorCategory::Unavailable,
+                ))
+            },
+            |adapter| adapter.validate_image_request(context, request),
+        )
+    }
     async fn count_chat_input_tokens(
         &self,
         context: &InferenceContext,
@@ -152,6 +169,56 @@ impl InferenceProviderAdapter for ProviderRegistry {
         match self.adapter(&context) {
             Some(adapter) => adapter.embeddings(context, request).await,
             None => Err(ProviderError::new(
+                crate::domain::inference::ProviderErrorCategory::Unavailable,
+            )),
+        }
+    }
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        match self.adapter(&context) {
+            Some(adapter) => adapter.generate_images(context, request).await,
+            None => Err(ProviderError::new(
+                crate::domain::inference::ProviderErrorCategory::Unavailable,
+            )),
+        }
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        match self.adapter(&context) {
+            Some(adapter) => adapter.transcribe(context, request).await,
+            None => Err(ProviderError::new(
+                crate::domain::inference::ProviderErrorCategory::Unavailable,
+            )),
+        }
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        match self.adapter(&context) {
+            Some(adapter) => adapter.speak(context, request).await,
+            None => Err(ProviderError::new(
+                crate::domain::inference::ProviderErrorCategory::Unavailable,
+            )),
+        }
+    }
+
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<realtime::RealtimeConnection, ProviderError> {
+        match self.adapter(&context) {
+            Some(adapter) => adapter.connect_realtime(context).await,
+            None => Err(ProviderError::not_sent(
                 crate::domain::inference::ProviderErrorCategory::Unavailable,
             )),
         }
@@ -546,6 +613,16 @@ pub trait InferenceProviderAdapter: Send + Sync {
     ) -> Result<(), ProviderError> {
         Ok(())
     }
+    /// Refuses, before anything is reserved, an image request the model
+    /// cannot honour (D-037): a format it does not write, more images than
+    /// it makes in one call. No network I/O.
+    fn validate_image_request(
+        &self,
+        _context: &InferenceContext,
+        _request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
     /// Count the exact input tokens for a chat request without generating a
     /// response. Implementations must not perform network I/O unless this
     /// operation is explicitly supported by the provider.
@@ -590,6 +667,59 @@ pub trait InferenceProviderAdapter: Send + Sync {
         context: InferenceContext,
         request: EmbeddingRequest,
     ) -> Result<EmbeddingResponse, ProviderError>;
+
+    /// Generate images from a prompt (D-037). Only the families whose
+    /// adapters implement it (OpenAI, Azure OpenAI, Gemini, Bedrock) override
+    /// this; the others refuse before any network request. Every wrapper
+    /// forwards it explicitly, so none silently refuses.
+    async fn generate_images(
+        &self,
+        _context: InferenceContext,
+        _request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        Err(ProviderError::not_sent(
+            crate::domain::inference::ProviderErrorCategory::UnsupportedFeature,
+        ))
+    }
+
+    /// Transcribe an audio clip (D-038). Only the families whose adapters
+    /// implement it (OpenAI, Azure OpenAI) override this; the others refuse
+    /// before any network request. Every wrapper forwards it explicitly.
+    async fn transcribe(
+        &self,
+        _context: InferenceContext,
+        _request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        Err(ProviderError::not_sent(
+            crate::domain::inference::ProviderErrorCategory::UnsupportedFeature,
+        ))
+    }
+
+    /// Speak text (D-038). Only the families whose adapters implement it
+    /// (OpenAI, Azure OpenAI, Gemini) override this; the others refuse
+    /// before any network request. Every wrapper forwards it explicitly.
+    async fn speak(
+        &self,
+        _context: InferenceContext,
+        _request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        Err(ProviderError::not_sent(
+            crate::domain::inference::ProviderErrorCategory::UnsupportedFeature,
+        ))
+    }
+
+    /// Open a realtime session (D-039): a WebSocket to the provider's
+    /// Realtime API for the context's model, carrying OpenAI Realtime
+    /// events. Only OpenAI and Azure OpenAI override this; the others refuse
+    /// before any network request. Every wrapper forwards it explicitly.
+    async fn connect_realtime(
+        &self,
+        _context: InferenceContext,
+    ) -> Result<realtime::RealtimeConnection, ProviderError> {
+        Err(ProviderError::not_sent(
+            crate::domain::inference::ProviderErrorCategory::UnsupportedFeature,
+        ))
+    }
 
     /// The models this provider account reports it can call, following every
     /// page. Nothing is generated or billed. Families without a listing API

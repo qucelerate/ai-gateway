@@ -781,8 +781,8 @@ async fn a_request_every_deployment_refuses_is_released_at_zero() {
     assert_eq!((items, usage, refused), (0, 0, 2));
 }
 
-/// Inference bodies may reach `GATEWAY_INFERENCE_MAX_BODY_BYTES` (4 MiB by
-/// default, room for a prompt near a million tokens), far past the 256 KiB
+/// Inference bodies may reach `GATEWAY_INFERENCE_MAX_BODY_BYTES` (20 MiB by
+/// default, room for images), far past the 256 KiB
 /// other routes accept; a body past it is refused as `request_too_large`.
 #[tokio::test]
 async fn inference_accepts_bodies_up_to_its_own_limit() {
@@ -819,7 +819,7 @@ async fn inference_accepts_bodies_up_to_its_own_limit() {
     assert_ne!(status, 413, "{body}");
     assert_ne!(body["code"], "request_too_large", "{body}");
     assert_ne!(body["code"], "chat_input_bound_exceeded", "{body}");
-    let response = send(4 * 1024 * 1024 + 1).await.unwrap();
+    let response = send(20 * 1024 * 1024 + 1).await.unwrap();
     assert_eq!(response.status(), 413);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["code"], "request_too_large", "{body}");

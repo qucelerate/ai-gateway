@@ -61,6 +61,22 @@ pub struct ResolvedCatalogRoute {
     pub reasoning_allowance_tokens: u32,
     /// Whether every deployment the route may reach takes tools (D-032).
     pub tools: bool,
+    /// Whether every deployment the route may reach takes images (D-036).
+    pub images: bool,
+    /// The sizes and qualities every deployment the route may reach takes,
+    /// with the largest output token bound of any (D-037); empty for other
+    /// operations.
+    pub image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// This deployment's per-image prices (D-037); empty where it is priced
+    /// by tokens.
+    pub image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// Whether every deployment the route may reach takes audio in chat
+    /// (D-038).
+    pub audio_input: bool,
+    /// A realtime route's session limits (D-039): the shortest session and
+    /// the largest per-response input bound of the deployments it may
+    /// reach; the defaults where none sets them.
+    pub realtime: crate::domain::catalog::RealtimeLimits,
     /// Whether the deployments the route may reach make tool call ids of
     /// different dialects, Gemini's and the others' (D-032).
     pub mixed_tool_call_ids: bool,
@@ -108,6 +124,18 @@ pub(crate) struct RouteRow {
     pub(crate) chat_input_count_mode: String,
     pub(crate) reasoning_allowance_tokens: i64,
     pub(crate) tools: bool,
+    pub(crate) images: bool,
+    /// The capability's image options (D-037), narrowed to the route's.
+    pub(crate) image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// The catalog's per-image prices (D-037); an override never sets them.
+    pub(crate) image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// Whether the capability takes audio in chat (D-038), narrowed to the
+    /// route's.
+    pub(crate) audio_input: bool,
+    /// The catalog's audio prices (D-038); an override never sets them.
+    pub(crate) audio_prices: crate::domain::accounting::AudioPrices,
+    /// A realtime capability's limits (D-039), narrowed to the route's.
+    pub(crate) realtime: Option<crate::domain::catalog::RealtimeLimits>,
     /// Whether the route's deployments make tool call ids of different
     /// dialects (D-032).
     pub(crate) mixed_tool_call_ids: bool,
@@ -249,6 +277,18 @@ pub(crate) fn route_from_row(row: RouteRow) -> Result<ResolvedCatalogRoute, Cata
     {
         return Err(CatalogStoreError::Graph);
     }
+    // Per-image prices are the catalog's alone (D-037): an override replaces
+    // token prices, so one on a deployment priced per image is refused, as
+    // the console and release activation refuse it.
+    if row.price_override_id.is_some() && !row.image_prices.is_empty() {
+        return Err(CatalogStoreError::Graph);
+    }
+    // Likewise audio prices (D-038).
+    if row.price_override_id.is_some()
+        && row.audio_prices != crate::domain::accounting::AudioPrices::default()
+    {
+        return Err(CatalogStoreError::Graph);
+    }
     let currency = Currency::new(row.currency)?;
     let price = PriceSnapshot::configured_with_breakdown(
         row.input_minor_per_token,
@@ -258,7 +298,8 @@ pub(crate) fn route_from_row(row: RouteRow) -> Result<ResolvedCatalogRoute, Cata
         row.other_minor_per_token,
         row.source_version,
         confidence,
-    )?;
+    )?
+    .with_audio_prices(row.audio_prices)?;
     Ok(ResolvedCatalogRoute {
         release_id: row.release_id,
         route_id: row.route_id,
@@ -292,6 +333,11 @@ pub(crate) fn route_from_row(row: RouteRow) -> Result<ResolvedCatalogRoute, Cata
         reasoning_allowance_tokens: u32::try_from(row.reasoning_allowance_tokens)
             .map_err(|_| CatalogStoreError::Graph)?,
         tools: row.tools,
+        images: row.images,
+        image_options: row.image_options,
+        image_prices: row.image_prices,
+        audio_input: row.audio_input,
+        realtime: row.realtime.unwrap_or_default(),
         mixed_tool_call_ids: row.mixed_tool_call_ids,
         tool_option_refusals: row.tool_option_refusals,
         price,
@@ -370,7 +416,7 @@ pub(crate) async fn insert_release(
                 reservation_ttl_seconds,
                 count_mode,
             ) = capability.limits();
-            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
+            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools,images,image_options,audio_input,realtime_session_seconds,realtime_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18)")
                 .bind(Uuid::new_v4()).bind(organization_id.0).bind(release_id)
                 .bind(id).bind(capability.operation())
                 .bind(i64::try_from(max_input_bytes).map_err(|_| CatalogStoreError::Graph)?)
@@ -380,6 +426,11 @@ pub(crate) async fn insert_release(
                 .bind(count_mode)
                 .bind(i32::try_from(capability.reasoning_allowance_tokens).map_err(|_| CatalogStoreError::Graph)?)
                 .bind(capability.tools)
+                .bind(capability.images)
+                .bind(json_list(&capability.image_options)?)
+                .bind(capability.audio_input)
+                .bind(capability.realtime.map(|limits| i32::try_from(limits.max_session_seconds)).transpose().map_err(|_| CatalogStoreError::Graph)?)
+                .bind(capability.realtime.map(|limits| i32::try_from(limits.max_input_tokens)).transpose().map_err(|_| CatalogStoreError::Graph)?)
                 .execute(&mut *conn).await?;
         }
     }
@@ -389,12 +440,17 @@ pub(crate) async fn insert_release(
             .get(&price.deployment)
             .ok_or(CatalogStoreError::Graph)?;
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO gateway.catalog_price (id,organization_id,release_id,deployment_id,operation,input_minor_per_token,output_minor_per_token,cached_input_minor_per_token,reasoning_minor_per_token,other_minor_per_token,currency,source,source_version,confidence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
+        sqlx::query("INSERT INTO gateway.catalog_price (id,organization_id,release_id,deployment_id,operation,input_minor_per_token,output_minor_per_token,cached_input_minor_per_token,reasoning_minor_per_token,other_minor_per_token,currency,source,source_version,confidence,image_prices,audio_input_minor_per_token,audio_output_minor_per_token,minor_per_second,minor_per_character) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18,$19)")
             .bind(id).bind(organization_id.0).bind(release_id).bind(deployment_id)
             .bind(&price.operation).bind(price.input_minor_per_token).bind(price.output_minor_per_token)
             .bind(price.cached_input_minor_per_token).bind(price.reasoning_minor_per_token)
             .bind(price.other_minor_per_token).bind(&price.currency).bind(&price.source)
             .bind(&price.source_version).bind(&price.confidence)
+            .bind(json_list(&price.image_prices)?)
+            .bind(price.audio_input_minor_per_token)
+            .bind(price.audio_output_minor_per_token)
+            .bind(price.minor_per_second)
+            .bind(price.minor_per_character)
             .execute(&mut *conn).await?;
         prices.insert((price.deployment.clone(), price.operation.clone()), id);
     }
@@ -429,6 +485,17 @@ pub(crate) async fn insert_release(
     Ok(())
 }
 
+/// A manifest list stored as a JSONB column (D-037): NULL when empty, so
+/// rows without one read as they did.
+fn json_list<T: serde::Serialize>(values: &[T]) -> Result<Option<String>, CatalogStoreError> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(values)
+        .map(Some)
+        .map_err(|_| CatalogStoreError::Graph)
+}
+
 /// Point the organization at `release_id`. A release whose provider family
 /// cannot bill a price set by an unrevoked, unexpired override is refused:
 /// route resolution would otherwise fail closed on the overridden route.
@@ -437,9 +504,12 @@ pub(crate) async fn activate_release(
     organization_id: OrganizationId,
     release_id: Uuid,
 ) -> Result<(), CatalogStoreError> {
-    let overrides = sqlx::query_as::<_, (Uuid, String, i64, i64, i64)>(
+    let overrides = sqlx::query_as::<_, (Uuid, String, i64, i64, i64, bool)>(
         "SELECT o.id, p.family, o.cached_input_minor_per_token, o.reasoning_minor_per_token,
-                o.other_minor_per_token
+                o.other_minor_per_token,
+                pr.image_prices IS NOT NULL OR pr.audio_input_minor_per_token <> 0
+                    OR pr.audio_output_minor_per_token <> 0 OR pr.minor_per_second <> 0
+                    OR pr.minor_per_character <> 0
          FROM gateway.catalog_price_override o
          JOIN gateway.catalog_deployment d
            ON d.organization_id = o.organization_id AND d.release_id = $2
@@ -458,11 +528,13 @@ pub(crate) async fn activate_release(
     .bind(release_id)
     .fetch_all(&mut *conn)
     .await?;
-    for (id, family, cached_input, reasoning, other) in overrides {
-        if family
-            .parse::<ProviderFamily>()
-            .map_err(|_| CatalogStoreError::Graph)?
-            .charges_unreported_usage(cached_input, reasoning, other)
+    for (id, family, cached_input, reasoning, other, per_unit) in overrides {
+        // Per-image (D-037) and audio (D-038) prices are never overridden.
+        if per_unit
+            || family
+                .parse::<ProviderFamily>()
+                .map_err(|_| CatalogStoreError::Graph)?
+                .charges_unreported_usage(cached_input, reasoning, other)
         {
             return Err(CatalogStoreError::IncompatiblePriceOverride(id));
         }

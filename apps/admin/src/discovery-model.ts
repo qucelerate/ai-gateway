@@ -73,7 +73,7 @@ export function listingState(model: DiscoveredModel): { listed: boolean; text: s
   return { listed: true, text: model.availability === 'unknown' ? 'Listed; location not confirmed' : 'Listed' };
 }
 
-const operationNames: Record<CatalogOperation, string> = { chat: 'chat', chat_stream: 'streamed chat', embeddings: 'embeddings', chat_batch: 'chat batches', embeddings_batch: 'embedding batches' };
+const operationNames: Record<CatalogOperation, string> = { chat: 'chat', chat_stream: 'streamed chat', embeddings: 'embeddings', chat_batch: 'chat batches', embeddings_batch: 'embedding batches', image_generation: 'image generation', transcription: 'transcription', speech: 'speech', realtime: 'realtime voice' };
 
 /** What is known of a discovered model's capabilities: the catalog's for a
  * deployed model, else what the listing reported, else unknown. Never

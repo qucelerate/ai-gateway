@@ -1,5 +1,6 @@
-import type { CatalogOperation, PriceOverride, PriceOverrideInput, PriceSource, PriceSourceErrorCode, ProviderFamily } from './api';
+import type { CatalogDeployment, CatalogOperation, PriceOverride, PriceOverrideInput, PriceSource, PriceSourceErrorCode, ProviderFamily } from './api';
 import { perTokenPrice } from './add-provider-form';
+import { hasAudioPrices } from './audio-prices';
 import { formatMoney } from './money';
 
 // Pricing in plain words, and the override form's checks, matching the
@@ -43,6 +44,15 @@ export const priceFieldLabels: Record<PriceField, string> = {
 /** The prices an override may set: a family that never reports usage for a
  * dimension can only bill it at zero, so the form leaves it out. */
 export function billableFields(family: ProviderFamily | null, operation: CatalogOperation): PriceField[] {
+  // Image generation bills the prompt's tokens and the images' output
+  // tokens (D-037); nothing else.
+  if (operation === 'image_generation') return ['input', 'output'];
+  // Transcription bills its text tokens in and the transcript's out;
+  // speech its text in and the audio's tokens out (D-038).
+  if (operation === 'transcription' || operation === 'speech') return ['input', 'output'];
+  // A realtime response bills its tokens in, cached and out (D-039), and
+  // reports neither reasoning nor other tokens.
+  if (operation === 'realtime') return ['input', 'output', 'cached_input'];
   const fields: PriceField[] = operation === 'embeddings' ? ['input'] : ['input', 'output'];
   fields.push('cached_input');
   // Anthropic and Bedrock count thinking as output.
@@ -120,6 +130,20 @@ export function overridePrices(override: PriceOverride): string {
   if (override.reasoning_minor_per_token) parts.push(`reasoning ${per(override.reasoning_minor_per_token)}`);
   if (override.other_minor_per_token) parts.push(`other ${per(override.other_minor_per_token)}`);
   return parts.join(' · ');
+}
+
+/** Whether the release prices `operation` of `deployment` per image (D-037):
+ * no override can replace such a price; a release with new per-image prices
+ * does. */
+export function pricedPerImage(deployment: CatalogDeployment | null, operation: CatalogOperation): boolean {
+  return Boolean(deployment?.operations.find(op => op.operation === operation)?.price?.image_prices?.length);
+}
+
+/** Whether the release's price of `operation` of `deployment` has an audio
+ * dimension (D-038): per second, per character, or by audio token. No
+ * override can replace such a price either. */
+export function pricedWithAudio(deployment: CatalogDeployment | null, operation: CatalogOperation): boolean {
+  return hasAudioPrices(deployment?.operations.find(op => op.operation === operation)?.price);
 }
 
 export const overrideBadge: Record<PriceOverride['status'], string> = {

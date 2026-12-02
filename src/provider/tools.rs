@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::domain::inference::{
-    ChatMessage, ChatRequest, ProviderError, ProviderErrorCategory, ToolChoice,
+    ChatMessage, ChatRequest, ContentPart, ProviderError, ProviderErrorCategory, ToolChoice,
 };
 
 /// A tool call's arguments as the JSON object providers other than OpenAI's
@@ -52,11 +52,35 @@ pub(crate) fn wire_tool_calls(message: &ChatMessage) -> Option<Vec<WireToolCall>
     })
 }
 
-/// An assistant message's content on the OpenAI wire: null when it only
-/// calls tools, as OpenAI documents.
-pub(crate) fn wire_content(message: &ChatMessage) -> Option<String> {
+/// A message's content on the OpenAI wire: its text, or its parts where it
+/// carries images (D-036), or null when an assistant message only calls
+/// tools, as OpenAI documents.
+pub(crate) fn wire_content(message: &ChatMessage) -> Option<Value> {
+    if !message.parts.is_empty() {
+        return Some(Value::Array(
+            message
+                .parts
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text(text) => json!({"type": "text", "text": text}),
+                    ContentPart::Image(image) => {
+                        let mut url = json!({"url": image.data_url()});
+                        if let Some(detail) = image.detail() {
+                            url["detail"] = json!(detail.as_str());
+                        }
+                        json!({"type": "image_url", "image_url": url})
+                    }
+                    // Audio (D-038), as OpenAI's audio models take it.
+                    ContentPart::Audio(audio) => json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": audio.base64(), "format": audio.format().as_str()},
+                    }),
+                })
+                .collect(),
+        ));
+    }
     (!(message.content.is_empty() && !message.tool_calls.is_empty()))
-        .then(|| message.content.clone())
+        .then(|| Value::String(message.content.clone()))
 }
 
 /// The request's tools, tool choice and parallel calls as OpenAI's Chat
@@ -151,10 +175,51 @@ pub(crate) fn tool_conversation() -> ChatRequest {
     }
 }
 
+/// A user message of text, an empty text part and an image, then more text
+/// (D-036): what every adapter's image mapping is tested with.
+#[cfg(test)]
+pub(crate) fn image_request() -> ChatRequest {
+    use crate::domain::inference::ChatRole;
+    use crate::domain::media::{ImageDetail, ImageInput, tests::png_data_url};
+    let image = ImageInput::from_data_url(&png_data_url(64, 32), Some(ImageDetail::Low)).unwrap();
+    ChatRequest {
+        messages: vec![ChatMessage {
+            parts: vec![
+                ContentPart::Text("What is this?".into()),
+                ContentPart::Text(String::new()),
+                ContentPart::Image(image),
+                ContentPart::Text("Be brief.".into()),
+            ],
+            ..ChatMessage::text(ChatRole::User, "What is this?\n\nBe brief.")
+        }],
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::inference::{ChatRole, ToolCall, ToolDefinition};
+
+    #[test]
+    fn openai_wire_carries_image_parts_in_order() {
+        let request = image_request();
+        let image = request.messages[0].images().next().unwrap().clone();
+        assert_eq!(
+            wire_content(&request.messages[0]),
+            Some(json!([
+                {"type": "text", "text": "What is this?"},
+                {"type": "text", "text": ""},
+                {"type": "image_url", "image_url": {"url": image.data_url(), "detail": "low"}},
+                {"type": "text", "text": "Be brief."}
+            ]))
+        );
+        // Text alone is still a string.
+        assert_eq!(
+            wire_content(&ChatMessage::text(ChatRole::User, "hi")),
+            Some(json!("hi"))
+        );
+    }
 
     #[test]
     fn openai_wire_carries_tools_choice_and_calls() {

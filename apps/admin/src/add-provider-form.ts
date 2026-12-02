@@ -1,5 +1,8 @@
 import type { CatalogManifest, CatalogOperation, ManifestCapability, PriceObservation, ProviderFamily } from './api';
+import { audioOperationOf, audioPriceProblem, audioPriceUnits, blankAudioPrices, hearsAudio, speaks, takesAudioByDefault, transcribes, writeAudioPrices, type AudioPriceForm } from './audio-prices';
+import { blankImageOption, generatesImages, imageManifest, imageOptionsProblem, isImageModel, type ImageOptionForm, type ImagePricing } from './image-options';
 import { parseMoney } from './money';
+import { REALTIME_OUTPUT_TOKENS, blankRealtimeLimits, isRealtimeModel, opensRealtime, realtimeLimits, realtimeLimitsProblem, takesToolDefinitions, type RealtimeLimitsForm } from './realtime-limits';
 
 // Add provider: a new release that is the active one plus a provider
 // account, a deployment per chosen model, its prices and its aliases. The
@@ -23,6 +26,9 @@ export type ModelChoice = {
   source: { name: string; item: string } | null;
   /** Whether its chat and chat batch take tool definitions (D-032). */
   tools: boolean;
+  /** Whether its chat and chat batch read images (D-036). Which models do
+   * depends on the model, so the admin opts in. */
+  images: boolean;
   /** OpenAI's chat reasoning price, if the admin enters one: empty or 0
    * charges reasoning tokens at the output price. */
   reasoning: string;
@@ -34,6 +40,20 @@ export type ModelChoice = {
   batchInput: string | null;
   batchOutput: string | null;
   batchCachedInput: string | null;
+  /** Image generation's sizes and qualities and how it is priced (D-037),
+   * used when `operations` has `image_generation`. */
+  imageOptions: ImageOptionForm[];
+  imagePricing: ImagePricing;
+  /** Whether its chat and chat batch take audio clips (D-038); offered only
+   * where the family's API hears audio. */
+  audioInput: boolean;
+  /** Its audio prices (D-038): audio input tokens on chat and
+   * transcription, per minute on transcription, per character and audio
+   * output tokens on speech; blank is zero. */
+  audio: AudioPriceForm;
+  /** A realtime session's limits (D-039), used when `operations` has
+   * `realtime`; blank is the gateway's default. */
+  realtime: RealtimeLimitsForm;
 };
 
 // Limits for a new deployment; the Releases tab shows them per release.
@@ -53,9 +73,20 @@ const CAPABILITY: Omit<ManifestCapability, 'operation'> = {
  * price of its own; elsewhere the Pricing tab can add one later. */
 export function offeredOperations(family: ProviderFamily): CatalogOperation[] {
   if (family === 'anthropic') return ['chat', 'chat_batch'];
-  if (family === 'openai') return ['chat', 'embeddings', 'chat_batch'];
-  return ['chat', 'embeddings'];
+  const operations: CatalogOperation[] = family === 'openai' ? ['chat', 'embeddings', 'chat_batch'] : ['chat', 'embeddings'];
+  // Image generation where the family's adapter makes images (D-037),
+  // transcription and speech where it transcribes and speaks (D-038).
+  if (generatesImages(family)) operations.push('image_generation');
+  if (transcribes(family)) operations.push('transcription');
+  if (speaks(family)) operations.push('speech');
+  // Realtime voice where the adapter opens realtime sessions (D-039).
+  if (opensRealtime(family)) operations.push('realtime');
+  return operations;
 }
+
+/** Transcription, speech and realtime voice: priced by tokens or by their
+ * audio prices, so a blank token price is zero. */
+const audioOperation = (operation: CatalogOperation) => operation === 'transcription' || operation === 'speech' || operation === 'realtime';
 
 /** Whether a new deployment takes tools unless the admin says otherwise:
  * Anthropic's and OpenAI's APIs take them natively, for every model that
@@ -127,9 +158,16 @@ export function derived(choice: ModelChoice): { batchInput: string; batchOutput:
   };
 }
 
-/** Embedding models embed; everything else chats (streamed or not: one operation). */
+/** Embedding models embed, image models make images where the family's
+ * adapter does, speech to text models transcribe, text to speech models
+ * speak and realtime models hold voice sessions (none of them chats);
+ * everything else chats (streamed or not: one operation). */
 export function defaultOperations(family: ProviderFamily, model: string): CatalogOperation[] {
   if (/embed/i.test(model) && family !== 'anthropic') return ['embeddings'];
+  if (isRealtimeModel(model) && opensRealtime(family)) return ['realtime'];
+  if (isImageModel(model) && generatesImages(family)) return ['image_generation'];
+  const audio = audioOperationOf(model);
+  if (audio && offeredOperations(family).includes(audio)) return [audio];
   return ['chat'];
 }
 
@@ -192,13 +230,29 @@ export function newChoice(family: ProviderFamily, model: string): ModelChoice {
     cachedAssumed: false,
     source: null,
     tools: toolsByDefault(family),
+    images: false,
     reasoning: '',
     cacheWrite: null,
     batchInput: null,
     batchOutput: null,
     batchCachedInput: null,
+    imageOptions: [blankImageOption()],
+    // gpt-image and Gemini's image models bill tokens; the others per image.
+    imagePricing: /gpt-image|gemini/i.test(model) ? 'tokens' : 'per_image',
+    audioInput: takesAudioByDefault(family, model),
+    audio: blankAudioPrices(),
+    realtime: blankRealtimeLimits(),
   };
 }
+
+/** Whether the choice makes only images, priced per image: its output price may then be blank, for 0. */
+const imagesPerImageOnly = (choice: ModelChoice) =>
+  choice.operations.length > 0 && choice.operations.every(operation => operation === 'image_generation') && choice.imagePricing === 'per_image';
+
+/** The audio prices an operation of the choice takes: none on chat that
+ * takes no audio. */
+const audioOf = (choice: ModelChoice, operation: CatalogOperation): AudioPriceForm =>
+  (takesTools(operation) && !choice.audioInput ? blankAudioPrices() : choice.audio);
 
 /** What is wrong with one choice, if anything. */
 export function choiceProblem(family: ProviderFamily, choice: ModelChoice): string | null {
@@ -209,9 +263,13 @@ export function choiceProblem(family: ProviderFamily, choice: ModelChoice): stri
   const chats = choice.operations.includes('chat');
   const batch = choice.operations.includes('chat_batch');
   const follows = derived(choice);
+  // Transcription, speech and realtime alone may leave token prices blank,
+  // for 0: they may be priced by the minute, the character or audio tokens
+  // instead.
+  const audioOnly = choice.operations.every(audioOperation);
   const prices: [string, string, boolean][] = [
-    ['input', choice.input, true],
-    ['output', choice.output, !embeddingsOnly],
+    ['input', choice.input, !(audioOnly && !choice.input.trim())],
+    ['output', choice.output, !embeddingsOnly && !(imagesPerImageOnly(choice) && !choice.output.trim()) && !(audioOnly && !choice.output.trim())],
     ['cached input', choice.cachedInput, true],
     ['cache write', follows.cacheWrite, !embeddingsOnly && pricesCacheWrite(family)],
     // Optional: empty is zero, charged at the output price.
@@ -223,6 +281,19 @@ export function choiceProblem(family: ProviderFamily, choice: ModelChoice): stri
   ];
   for (const [label, value, asked] of prices) {
     if (asked && perTokenPrice(value, choice.currency) === null) return `Enter the ${label} price per million tokens, like 2.50.`;
+  }
+  const tokens = (value: string) => (value.trim() ? perTokenPrice(value, choice.currency)?.units ?? 0 : 0);
+  for (const operation of choice.operations) {
+    const problem = audioPriceProblem(audioOf(choice, operation), operation, choice.currency, { input: tokens(choice.input), output: tokens(choice.output) });
+    if (problem) return problem;
+  }
+  if (choice.operations.includes('realtime')) {
+    const problem = realtimeLimitsProblem(choice.realtime);
+    if (problem) return problem;
+  }
+  if (choice.operations.includes('image_generation')) {
+    const output = choice.output.trim() ? perTokenPrice(choice.output, choice.currency) : null;
+    return imageOptionsProblem(choice.imageOptions, choice.imagePricing, choice.currency, (output?.units ?? 0) > 0);
   }
   return null;
 }
@@ -247,6 +318,9 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
     const problem = choiceProblem(family, choice);
     if (problem) return { problem: `${choice.model}: ${problem}` };
     const name = deploymentName(key, choice.model);
+    const images = imageManifest(choice.imageOptions, choice.imagePricing, choice.currency);
+    const limits = realtimeLimits(choice.realtime);
+    const realtime = 'limits' in limits ? limits.limits : undefined;
     if (manifest.deployments.some(deployment => deployment.name === name)) {
       return { problem: `${choice.model} is chosen twice.` };
     }
@@ -255,7 +329,17 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
       model: choice.model,
       location,
       adapter_instance_key: key,
-      capabilities: choice.operations.map(operation => ({ operation, ...CAPABILITY, ...(choice.tools && takesTools(operation) ? { tools: true } : {}) })),
+      capabilities: choice.operations.map(operation => ({
+        operation,
+        ...CAPABILITY,
+        // A realtime response's output cap is the model's (D-039).
+        ...(operation === 'realtime' ? { max_output_tokens: REALTIME_OUTPUT_TOKENS } : {}),
+        ...(choice.tools && takesToolDefinitions(operation) ? { tools: true } : {}),
+        ...(choice.images && takesTools(operation) ? { images: true } : {}),
+        ...(choice.audioInput && takesTools(operation) && hearsAudio(family, choice.model) ? { audio_input: true } : {}),
+        ...(operation === 'image_generation' ? { image_options: images.options } : {}),
+        ...(operation === 'realtime' && realtime ? { realtime } : {}),
+      })),
     });
     const zero = { units: 0, exact: true };
     const price = (value: string) => perTokenPrice(value, choice.currency) ?? zero;
@@ -270,12 +354,15 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
       const cached = price(batch ? follows.batchCachedInput : choice.cachedInput);
       const cacheWrite = operation !== 'embeddings' && pricesCacheWrite(family) ? price(batch ? follows.batchCacheWrite : follows.cacheWrite) : zero;
       const reasoning = operation === 'chat' && pricesReasoning(family) && choice.reasoning.trim() ? price(choice.reasoning) : zero;
+      // The operation's own audio prices (D-038); checked above.
+      const audio = audioPriceUnits(audioOf(choice, operation), operation, choice.currency);
+      if ('problem' in audio) return { problem: `${choice.model}: ${audio.problem}` };
       const alias = choice.alias;
       if (routes.has(`${alias}\u0000${operation}`)) {
         return { problem: `The alias ${alias} already routes ${operation}; choose another.` };
       }
       routes.add(`${alias}\u0000${operation}`);
-      manifest.prices.push({
+      const row: CatalogManifest['prices'][number] = {
         deployment: name,
         operation,
         input_minor_per_token: input.units,
@@ -288,8 +375,11 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
         source_version: choice.source ? choice.source.item.slice(0, 128) : date,
         // Rounded up to whole units per token, or charging cached input as
         // input, a price is an upper bound.
-        confidence: input.exact && output.exact && cached.exact && reasoning.exact && cacheWrite.exact && !choice.cachedAssumed ? 'known' : 'conservative',
-      });
+        confidence: input.exact && output.exact && cached.exact && reasoning.exact && cacheWrite.exact && audio.exact && !choice.cachedAssumed ? 'known' : 'conservative',
+        // Per-image prices (D-037), left out when priced by tokens.
+        ...(operation === 'image_generation' && images.prices.length ? { image_prices: images.prices } : {}),
+      };
+      manifest.prices.push(writeAudioPrices(row, audio.prices));
       manifest.routes.push({ alias, operation, deployment: name });
     }
   }

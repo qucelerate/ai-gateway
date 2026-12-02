@@ -33,6 +33,16 @@ struct OperationRow {
     max_input_bytes: i64,
     max_output_tokens: i64,
     tools: bool,
+    images: bool,
+    image_options: Option<sqlx::types::Json<Vec<crate::domain::catalog::ImageOption>>>,
+    image_prices: Option<sqlx::types::Json<Vec<crate::domain::catalog::ImagePrice>>>,
+    audio_input: bool,
+    realtime_session_seconds: Option<i32>,
+    realtime_input_tokens: Option<i32>,
+    audio_input_price: Option<i64>,
+    audio_output_price: Option<i64>,
+    second_price: Option<i64>,
+    character_price: Option<i64>,
     /// `None`: the release prices no such operation (no route can use it).
     currency: Option<String>,
     /// The release price's currency, override or not.
@@ -262,6 +272,12 @@ impl ModelCardStore {
         let operations = sqlx::query_as::<_, OperationRow>(
             "SELECT d.name AS deployment, d.model, d.adapter_instance_key, p.family, d.location,
                     c.operation, c.max_input_bytes, c.max_output_tokens, c.tools,
+                    c.images, c.image_options, pr.image_prices, c.audio_input,
+                    c.realtime_session_seconds, c.realtime_input_tokens,
+                    pr.audio_input_minor_per_token AS audio_input_price,
+                    pr.audio_output_minor_per_token AS audio_output_price,
+                    pr.minor_per_second AS second_price,
+                    pr.minor_per_character AS character_price,
                     btrim(COALESCE(o.currency, pr.currency)) AS currency,
                 btrim(pr.currency) AS release_currency,
                     o.id IS NOT NULL AS overridden,
@@ -393,6 +409,16 @@ impl ModelCardStore {
                 max_input_bytes: row.max_input_bytes,
                 max_output_tokens: row.max_output_tokens,
                 tools: row.tools,
+                images: row.images,
+                image_options: row.image_options.map(|json| json.0).unwrap_or_default(),
+                audio_input: row.audio_input,
+                realtime: match (row.realtime_session_seconds, row.realtime_input_tokens) {
+                    (Some(seconds), Some(tokens)) => Some(crate::domain::catalog::RealtimeLimits {
+                        max_session_seconds: u32::try_from(seconds).unwrap_or_default(),
+                        max_input_tokens: u32::try_from(tokens).unwrap_or_default(),
+                    }),
+                    _ => None,
+                },
                 price: match (row.currency, row.confidence) {
                     (Some(currency), Some(confidence)) => Some(CardPrice {
                         currency,
@@ -402,6 +428,11 @@ impl ModelCardStore {
                         cached_input_minor_per_token: row.cached_input.unwrap_or_default(),
                         reasoning_minor_per_token: row.reasoning.unwrap_or_default(),
                         other_minor_per_token: row.other.unwrap_or_default(),
+                        image_prices: row.image_prices.map(|json| json.0).unwrap_or_default(),
+                        audio_input_minor_per_token: row.audio_input_price.unwrap_or_default(),
+                        audio_output_minor_per_token: row.audio_output_price.unwrap_or_default(),
+                        minor_per_second: row.second_price.unwrap_or_default(),
+                        minor_per_character: row.character_price.unwrap_or_default(),
                         billed_by: if row.overridden {
                             "override"
                         } else {
@@ -881,7 +912,21 @@ impl ModelCardStore {
                                           pr.input_minor_per_token, pr.output_minor_per_token,
                                           pr.cached_input_minor_per_token,
                                           pr.reasoning_minor_per_token,
-                                          pr.other_minor_per_token),
+                                          pr.other_minor_per_token,
+                                          -- NULL (skipped) but for image
+                                          -- generation (D-037).
+                                          c.image_options::TEXT,
+                                          pr.image_prices::TEXT,
+                                          -- NULL (skipped) but audio (D-038),
+                                          -- so earlier fingerprints stand.
+                                          NULLIF(c.audio_input, false)::TEXT,
+                                          NULLIF(pr.audio_input_minor_per_token, 0),
+                                          NULLIF(pr.audio_output_minor_per_token, 0),
+                                          NULLIF(pr.minor_per_second, 0),
+                                          NULLIF(pr.minor_per_character, 0),
+                                          -- NULL (skipped) but realtime (D-039).
+                                          c.realtime_session_seconds,
+                                          c.realtime_input_tokens),
                                 ',' ORDER BY c.operation)) AS fingerprint
                  FROM gateway.catalog_deployment d
                  JOIN gateway.catalog_provider_account p

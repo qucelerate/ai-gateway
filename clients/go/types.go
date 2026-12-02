@@ -1,6 +1,9 @@
 package gateway
 
-import "encoding/json"
+import (
+	"encoding/base64"
+	"encoding/json"
+)
 
 // Message roles of a chat request.
 const (
@@ -20,12 +23,31 @@ type Message struct {
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// ToolCallID is a tool message's: the id of the call it answers.
 	ToolCallID string `json:"tool_call_id,omitempty"`
+	// ContentParts are a user message's content as parts, text and
+	// images (D-036), sent as the content array in place of Content when
+	// not empty. See UserParts.
+	ContentParts []ContentPart `json:"-"`
 }
 
-// MarshalJSON sends an empty content as null on a message that only calls
-// tools, as OpenAI documents.
+// UserParts is a user message made of parts: TextPart, ImagePart,
+// ImageURLPart or InputAudioPart. A model alias whose deployments do not
+// all take images refuses the request (images_unsupported); one whose
+// deployments do not all take audio, audio_input_unsupported.
+func UserParts(parts ...ContentPart) Message {
+	return Message{Role: RoleUser, ContentParts: parts}
+}
+
+// MarshalJSON sends ContentParts as the content array when there are any,
+// and an empty content as null on a message that only calls tools, as
+// OpenAI documents.
 func (m Message) MarshalJSON() ([]byte, error) {
 	type plain Message
+	if len(m.ContentParts) > 0 {
+		return json.Marshal(struct {
+			Content []ContentPart `json:"content"`
+			plain
+		}{m.ContentParts, plain(m)})
+	}
 	if m.Content == "" && len(m.ToolCalls) > 0 {
 		return json.Marshal(struct {
 			Content *string `json:"content"`
@@ -33,6 +55,111 @@ func (m Message) MarshalJSON() ([]byte, error) {
 		}{nil, plain(m)})
 	}
 	return json.Marshal(plain(m))
+}
+
+// UnmarshalJSON reads content as a string, null (read as empty) or an
+// array of content parts (into ContentParts).
+func (m *Message) UnmarshalJSON(data []byte) error {
+	type plain Message
+	wire := struct {
+		Content json.RawMessage `json:"content"`
+		*plain
+	}{plain: (*plain)(m)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	m.Content, m.ContentParts = "", nil
+	if len(wire.Content) > 0 && wire.Content[0] == '[' {
+		return json.Unmarshal(wire.Content, &m.ContentParts)
+	}
+	if len(wire.Content) > 0 && string(wire.Content) != "null" {
+		return json.Unmarshal(wire.Content, &m.Content)
+	}
+	return nil
+}
+
+// Content part types.
+const (
+	ContentPartText       = "text"
+	ContentPartImage      = "image_url"
+	ContentPartInputAudio = "input_audio"
+)
+
+// ContentPart is one part of a user message's content (D-036, D-038),
+// OpenAI-shaped: text (Text), an image (ImageURL) or an audio clip
+// (InputAudio). Text parts are joined with newlines. Build one with
+// TextPart, ImagePart, ImageURLPart or InputAudioPart.
+type ContentPart struct {
+	Type       string      `json:"type"`
+	Text       string      `json:"text,omitempty"`
+	ImageURL   *ImageURL   `json:"image_url,omitempty"`
+	InputAudio *InputAudio `json:"input_audio,omitempty"`
+}
+
+// MarshalJSON always sends a text part's text, even when empty.
+func (p ContentPart) MarshalJSON() ([]byte, error) {
+	if p.Type == ContentPartText {
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{p.Type, p.Text})
+	}
+	type plain ContentPart
+	return json.Marshal(plain(p))
+}
+
+// ImageURL is an image part's image. URL is a base64 data: URL (PNG, JPEG,
+// GIF or WebP, at most 3.75 MB decoded and 8,000 pixels a side, at most 20
+// per request); the gateway never fetches URLs. Detail is "auto", "low" or
+// "high", read by OpenAI-family providers only; empty sends none.
+type ImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// TextPart is a text content part.
+func TextPart(text string) ContentPart {
+	return ContentPart{Type: ContentPartText, Text: text}
+}
+
+// ImageURLPart is an image content part from a data: URL you built.
+func ImageURLPart(url, detail string) ContentPart {
+	return ContentPart{Type: ContentPartImage, ImageURL: &ImageURL{URL: url, Detail: detail}}
+}
+
+// ImagePart is an image content part from the image's bytes and media type
+// (image/png, image/jpeg, image/gif or image/webp), sent as a base64 data:
+// URL.
+func ImagePart(mediaType string, data []byte, detail string) ContentPart {
+	return ImageURLPart(ImageDataURL(mediaType, data), detail)
+}
+
+// ImageDataURL is data:<mediaType>;base64,<data>, the form an image part's
+// URL takes.
+func ImageDataURL(mediaType string, data []byte) string {
+	return "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+// Audio clip formats for InputAudio.Format.
+const (
+	AudioFormatWAV = "wav"
+	AudioFormatMP3 = "mp3"
+)
+
+// InputAudio is an audio part's clip (D-038): Data is the clip in standard
+// base64 (no data: prefix), Format is wav or mp3 and must match the bytes.
+// A clip is at most 25 MB decoded, at most 4 per request.
+type InputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
+// InputAudioPart is an audio content part from the clip's bytes and format
+// (AudioFormatWAV or AudioFormatMP3), sent base64-encoded.
+func InputAudioPart(data []byte, format string) ContentPart {
+	return ContentPart{Type: ContentPartInputAudio, InputAudio: &InputAudio{
+		Data: base64.StdEncoding.EncodeToString(data), Format: format,
+	}}
 }
 
 // ToolCall is a call the model made to one of the request's tools,
@@ -110,6 +237,74 @@ type EmbeddingRequest struct {
 	Input []string `json:"input"`
 }
 
+// Image output formats for ImageGenerationRequest.OutputFormat.
+const (
+	ImageFormatPNG  = "png"
+	ImageFormatJPEG = "jpeg"
+	ImageFormatWebP = "webp"
+)
+
+// ImageGenerationRequest is the body of an image generation call (D-037).
+// Prompt is 1 to 32,000 characters. N is 1 to 4 (1 when nil). Size and
+// Quality are in the provider's terms ("1024x1024", "16:9"; "high", "2K")
+// and must be ones the model alias's route lists; empty means the route's
+// default. OutputFormat is png (the default when empty), jpeg or webp. User
+// names the end user where the Gateway-End-User header is not sent.
+type ImageGenerationRequest struct {
+	Model        string `json:"model"`
+	Prompt       string `json:"prompt"`
+	N            *int   `json:"n,omitempty"`
+	Size         string `json:"size,omitempty"`
+	Quality      string `json:"quality,omitempty"`
+	OutputFormat string `json:"output_format,omitempty"`
+	User         string `json:"user,omitempty"`
+}
+
+// TranscriptionRequest is a transcription call (D-038), sent as a
+// multipart form. File is the clip (FLAC, MP3, MP4/M4A, Ogg, WAV or WebM, at
+// most 25 MB), sent exactly as given; the gateway recognises it by its
+// bytes. FileName is the form's file name ("audio" when empty). Language is
+// an ISO-639-1 code such as "en"; Prompt (at most 4,096 characters) guides
+// the transcript's style or vocabulary; Temperature is 0 to 1. Empty and nil
+// fields are not sent. User names the end user where the Gateway-End-User
+// header is not sent. The client always asks for the json response format.
+type TranscriptionRequest struct {
+	File        []byte   `json:"-"`
+	FileName    string   `json:"-"`
+	Model       string   `json:"model"`
+	Language    string   `json:"language,omitempty"`
+	Prompt      string   `json:"prompt,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	User        string   `json:"user,omitempty"`
+}
+
+// Speech response formats for SpeechRequest.ResponseFormat.
+const (
+	SpeechFormatMP3  = "mp3"
+	SpeechFormatOpus = "opus"
+	SpeechFormatAAC  = "aac"
+	SpeechFormatFLAC = "flac"
+	SpeechFormatWAV  = "wav"
+	SpeechFormatPCM  = "pcm"
+)
+
+// SpeechRequest is the body of a speech call (D-038). Input is 1 to 4,096
+// characters; Voice is one of the provider's ("alloy", "nova"; "Kore").
+// Instructions say how to speak (gpt-4o-mini-tts only). Speed is 0.25 to 4
+// (OpenAI only). ResponseFormat is mp3 (the default when empty), opus, aac,
+// flac, wav or pcm; Gemini deployments return wav or pcm only. Deployments
+// that cannot honour an option refuse it (audio_options_unsupported). User
+// names the end user where the Gateway-End-User header is not sent.
+type SpeechRequest struct {
+	Model          string   `json:"model"`
+	Input          string   `json:"input"`
+	Voice          string   `json:"voice"`
+	Instructions   string   `json:"instructions,omitempty"`
+	Speed          *float64 `json:"speed,omitempty"`
+	ResponseFormat string   `json:"response_format,omitempty"`
+	User           string   `json:"user,omitempty"`
+}
+
 // Float returns a pointer to v, for optional request fields.
 func Float(v float64) *float64 { return &v }
 
@@ -132,6 +327,21 @@ type Usage struct {
 	OtherTokens       *int64 `json:"other_tokens"`
 	Quality           string `json:"quality"`
 	Completeness      string `json:"completeness"`
+	// Images is how many images an image generation call returned; nil on
+	// every other operation.
+	Images *int64 `json:"images,omitempty"`
+	// AudioInputTokens are those of InputTokens that were audio; nil where
+	// none were counted.
+	AudioInputTokens *int64 `json:"audio_input_tokens,omitempty"`
+	// AudioOutputTokens are those of OutputTokens that were audio (speech
+	// from a model priced by tokens); nil where none were counted.
+	AudioOutputTokens *int64 `json:"audio_output_tokens,omitempty"`
+	// AudioSeconds is the seconds of audio a transcription heard, rounded
+	// up; nil on every other operation.
+	AudioSeconds *int64 `json:"audio_seconds,omitempty"`
+	// Characters is the characters of input a speech call spoke (Unicode
+	// scalar values); nil on every other operation.
+	Characters *int64 `json:"characters,omitempty"`
 }
 
 // MessageResponse is the assistant message of a choice. Content is empty
@@ -195,6 +405,49 @@ type EmbeddingResponse struct {
 	Data      []Embedding `json:"data"`
 	Usage     *Usage      `json:"usage"`
 	RequestID string      `json:"request_id,omitempty"`
+}
+
+// ImageData is one generated image. B64JSON is the image in standard base64;
+// RevisedPrompt is the prompt the model drew from, where it rewrote the
+// request's (empty otherwise).
+type ImageData struct {
+	B64JSON       string `json:"b64_json"`
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+}
+
+// Bytes decodes the image.
+func (d ImageData) Bytes() ([]byte, error) {
+	return base64.StdEncoding.DecodeString(d.B64JSON)
+}
+
+// ImageGenerationResponse holds the generated images. Created is when they
+// were made, in Unix seconds.
+type ImageGenerationResponse struct {
+	Created   int64       `json:"created"`
+	Model     string      `json:"model"`
+	Data      []ImageData `json:"data"`
+	Usage     *Usage      `json:"usage"`
+	RequestID string      `json:"request_id,omitempty"`
+}
+
+// TranscriptionResponse is a transcript. Usage is nil when the gateway
+// counted nothing.
+type TranscriptionResponse struct {
+	Text      string `json:"text"`
+	Usage     *Usage `json:"usage"`
+	RequestID string `json:"request_id,omitempty"`
+}
+
+// SpeechResponse is generated speech: Audio is the body's bytes as the
+// gateway sent them, ContentType their media type (audio/mpeg, audio/ogg,
+// audio/aac, audio/flac, audio/wav or audio/pcm). Usage is read from the
+// X-Gateway-Usage-* response headers: nil when none was sent, else only
+// the counts sent are set.
+type SpeechResponse struct {
+	Audio       []byte `json:"audio"`
+	ContentType string `json:"content_type"`
+	Usage       *Usage `json:"usage"`
+	RequestID   string `json:"request_id,omitempty"`
 }
 
 // Event is an event of a chat stream. Events this version does not know are

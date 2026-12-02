@@ -1,0 +1,87 @@
+{
+  "name": "audio_transcription_retried",
+  "description": "A transcription refused before anything was reserved is retried after Retry-After with the same Idempotency-Key and the same form, clip bytes included; only the required fields are sent when no options are given (D-038).",
+  "operation": "audio_transcriptions",
+  "call": {
+    "body": {
+      "model": "transcribe-tokens"
+    },
+    "file": {
+      "name": "clip.mp3",
+      "base64": "SUQzBAAAAAAAAP/7kAANCg=="
+    },
+    "request_id": "req-tr-retry"
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/audio/transcriptions",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key",
+      "x-request-id": "req-tr-retry"
+    },
+    "multipart": {
+      "fields": {
+        "model": "transcribe-tokens",
+        "response_format": "json"
+      },
+      "file": {
+        "filename": "clip.mp3",
+        "base64": "SUQzBAAAAAAAAP/7kAANCg=="
+      }
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 429,
+      "headers": {
+        "retry-after": "2",
+        "x-request-id": "req-tr-retry"
+      },
+      "json": {
+        "type": "https://gateway.invalid/problems/rate_limit_exceeded",
+        "title": "error",
+        "status": 429,
+        "detail": "detail",
+        "instance": "/api/inference/v1/audio/transcriptions",
+        "code": "rate_limit_exceeded",
+        "request_id": "req-tr-retry"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "x-request-id": "req-tr-retry"
+      },
+      "json": {
+        "text": "Hello.",
+        "usage": {
+          "input_tokens": 40,
+          "output_tokens": 3,
+          "cached_input_tokens": null,
+          "reasoning_tokens": null,
+          "other_tokens": null,
+          "audio_input_tokens": 38,
+          "quality": "exact",
+          "completeness": "complete"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 2,
+    "same_idempotency_key": true,
+    "sleeps": [
+      2
+    ],
+    "result": {
+      "request_id": "req-tr-retry",
+      "text": "Hello.",
+      "usage": {
+        "input_tokens": 40,
+        "output_tokens": 3,
+        "audio_input_tokens": 38
+      }
+    }
+  }
+}

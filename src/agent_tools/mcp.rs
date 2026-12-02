@@ -25,10 +25,10 @@ use super::{
 const MAX_BATCH: usize = 32;
 const BATCH_CONCURRENCY: usize = 8;
 /// The longest message `gwctl mcp` reads from standard input: well above a
-/// catalog manifest (1 MiB) or a default-sized chat body (4 MiB) as JSON
-/// text, so no real call is refused, while a client that never sends a
-/// newline cannot grow the line without bound.
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// catalog manifest (1 MiB) or a default-sized chat body (20 MiB, room for
+/// images) as JSON text, so no real call is refused, while a client that
+/// never sends a newline cannot grow the line without bound.
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -728,7 +728,7 @@ const TOOLS: &[Tool] = &[
             optional(
                 "operations",
                 Kind::List,
-                "chat (the default), embeddings, chat_batch, embeddings_batch.",
+                "chat (the default), embeddings, chat_batch, embeddings_batch, image_generation, transcription, speech, realtime.",
             ),
             optional(
                 "tools",

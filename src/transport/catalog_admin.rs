@@ -882,6 +882,13 @@ fn write_problem(error: CatalogWriteError, path: &str, id: &str) -> Response {
             path,
             id,
         ),
+        CatalogWriteError::PerImagePrice => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_price_override",
+            "the deployment's operation is priced per image, per second or per character, or has audio prices, which a price override cannot replace; publish a release with the new prices",
+            path,
+            id,
+        ),
         CatalogWriteError::AlreadyRevoked => problem(
             StatusCode::CONFLICT,
             "already_revoked",

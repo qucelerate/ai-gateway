@@ -682,6 +682,13 @@ impl InferenceProviderAdapter for CircuitGuardedAdapter {
     ) -> Result<(), ProviderError> {
         self.inner.validate_chat_request(context, request)
     }
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        self.inner.validate_image_request(context, request)
+    }
 
     /// Counting precedes the call itself, so only a failure is reported;
     /// success leaves the outcome to the call.
@@ -742,6 +749,55 @@ impl InferenceProviderAdapter for CircuitGuardedAdapter {
     ) -> Result<EmbeddingResponse, ProviderError> {
         let timer = CallTimer::start(&context, "embeddings");
         let result = self.inner.embeddings(context, request).await;
+        timer.finish_result(&result);
+        self.record_result(&result);
+        result
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        let timer = CallTimer::start(&context, "image_generation");
+        let result = self.inner.generate_images(context, request).await;
+        timer.finish_result(&result);
+        self.record_result(&result);
+        result
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        let timer = CallTimer::start(&context, "transcription");
+        let result = self.inner.transcribe(context, request).await;
+        timer.finish_result(&result);
+        self.record_result(&result);
+        result
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        let timer = CallTimer::start(&context, "speech");
+        let result = self.inner.speak(context, request).await;
+        timer.finish_result(&result);
+        self.record_result(&result);
+        result
+    }
+
+    /// The circuit sees the handshake only: a session that opened counts
+    /// healthy, one the provider refused counts as any refused call.
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<crate::provider::realtime::RealtimeConnection, ProviderError> {
+        let timer = CallTimer::start(&context, "realtime");
+        let result = self.inner.connect_realtime(context).await;
         timer.finish_result(&result);
         self.record_result(&result);
         result

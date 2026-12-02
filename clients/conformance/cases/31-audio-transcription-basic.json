@@ -1,0 +1,75 @@
+{
+  "name": "audio_transcription_basic",
+  "description": "A transcription call sends a multipart form: every text field, response_format json, and the clip's bytes exactly as given under a file name with its quote escaped; it returns the transcript and usage.audio_seconds (D-038).",
+  "operation": "audio_transcriptions",
+  "call": {
+    "body": {
+      "model": "transcribe-default",
+      "language": "en",
+      "prompt": "Gateway, Qucelerate",
+      "temperature": 0.5,
+      "user": "user-42"
+    },
+    "file": {
+      "name": "memo \"1\".wav",
+      "base64": "UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAA/w0KLS0NCoB/AAA="
+    }
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/audio/transcriptions",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key"
+    },
+    "multipart": {
+      "fields": {
+        "model": "transcribe-default",
+        "language": "en",
+        "prompt": "Gateway, Qucelerate",
+        "temperature": "0.5",
+        "user": "user-42",
+        "response_format": "json"
+      },
+      "file": {
+        "filename": "memo %221%22.wav",
+        "base64": "UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAA/w0KLS0NCoB/AAA="
+      }
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "x-request-id": "req-tr-1"
+      },
+      "json": {
+        "text": "What time is it?",
+        "usage": {
+          "input_tokens": null,
+          "output_tokens": null,
+          "cached_input_tokens": null,
+          "reasoning_tokens": null,
+          "other_tokens": null,
+          "audio_seconds": 3,
+          "quality": "exact",
+          "completeness": "complete"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "result": {
+      "request_id": "req-tr-1",
+      "text": "What time is it?",
+      "usage": {
+        "input_tokens": null,
+        "output_tokens": null,
+        "audio_seconds": 3,
+        "quality": "exact"
+      }
+    }
+  }
+}

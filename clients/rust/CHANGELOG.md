@@ -7,6 +7,56 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## Unreleased
+
+## 2026.12.0
+
+### Added
+
+- Image input (D-036): a user message may carry content parts, text and images, instead of a
+  string. `Message::user_parts`, `ContentPart` (`text`, `image_url`, and `image`, which
+  base64-encodes bytes into a `data:` URL; `detail` sets `ImageDetail`), `ImageUrl` and
+  `image_data_url`. `Message` gains `content_parts`, sent as the content array when non-empty;
+  string content is sent as before, and reading a request accepts either form. A model alias
+  whose deployments do not take images refuses the request with `images_unsupported`.
+- Image generation (D-037): `Client::image_generations` and `image_generations_with` call
+  `POST /api/inference/v1/images/generations`, with the same idempotency keys, retries and
+  errors as embeddings. `ImageGenerationRequest` (builder methods `n`, `size`, `quality`,
+  `output_format`, `user`), `ImageOutputFormat`, `ImageGenerationResponse` and
+  `GeneratedImage`, whose `bytes()` decodes `b64_json`. `Usage` gains `images`, the images
+  returned, `None` on every other operation. A request outside the bounds is refused with
+  `image_request_invalid`, one a route cannot generate with `image_options_unsupported`.
+- Audio (D-038): `Client::audio_transcriptions` and `audio_transcriptions_with` call
+  `POST /api/inference/v1/audio/transcriptions` with a multipart form (a random boundary
+  absent from the clip, the file name escaped as browsers do, `response_format=json`), built
+  once and resent unchanged on a retry. `TranscriptionRequest::new(model, file, file_name)`
+  (builder methods `language`, `prompt`, `temperature`, `user`) and `TranscriptionResponse`.
+  `Client::audio_speech` and `audio_speech_with` call `POST /api/inference/v1/audio/speech`:
+  `SpeechRequest::new(model, input, voice)` (builder methods `instructions`, `speed`,
+  `response_format`, `user`), `SpeechFormat`, and `SpeechResponse` with the audio bytes, their
+  `content_type`, the request id and `usage` read from the `X-Gateway-Usage-*` headers (`None`
+  when none is sent). Chat takes audio clips in user messages: `ContentPart::audio(format,
+  bytes)` base64-encodes a clip, `ContentPart::input_audio` takes base64, with `InputAudio`
+  and `AudioFormat` (`Wav`, `Mp3`). `Usage` gains `audio_input_tokens`, `audio_output_tokens`,
+  `audio_seconds` and `characters`, each `None` where not counted. New problem codes:
+  `audio_request_invalid`, `audio_options_unsupported`, `audio_input_unsupported`.
+- Realtime voice (D-039): `Client::realtime_client_secret(model, expires_in, user)` mints a
+  single-use client secret (`POST /api/inference/v1/realtime/client_secrets`) for a browser
+  session and returns `RealtimeClientSecret { value, expires_at, model, request_id }`, whose
+  `Debug` redacts the value. It sends no `Idempotency-Key` and is retried on the same codes as
+  every call. `Client::realtime_url(model)` gives the session's `wss://` (or `ws://`) URL,
+  `Client::realtime_headers()` the bearer header for a server, and
+  `realtime_subprotocols(secret)` the subprotocols a secret is offered with
+  (`REALTIME_SUBPROTOCOL`, `CLIENT_SECRET_SUBPROTOCOL_PREFIX`). The client does not open the
+  WebSocket; the README shows a session with `tokio-tungstenite`. An alias with no realtime
+  route is refused with `realtime_unsupported`.
+
+### Breaking
+
+- Only for code that builds `Message` with a struct literal or destructures it without `..`:
+  it now has a `content_parts` field. Code using the constructors (`Message::user`,
+  `Message::tool`, ...) is unaffected.
+
 ## 2026.11.2
 
 ### Security

@@ -884,6 +884,7 @@ fn request() -> ChatRequest {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         }],
         temperature: None,
         max_tokens: Some(4),
@@ -3624,6 +3625,7 @@ impl InferenceProviderAdapter for TracedProvider {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
                 finish_reason: Some(FinishReason::new("stop")),
                 tool_calls: Vec::new(),
@@ -5875,6 +5877,7 @@ async fn paced_from(
                             name: None,
                             tool_call_id: None,
                             tool_calls: Vec::new(),
+                            parts: Vec::new(),
                         }],
                         ..request()
                     },

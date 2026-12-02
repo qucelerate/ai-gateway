@@ -1,5 +1,7 @@
 // Package gateway is a client for the Gateway inference API, contract 1.0.0:
-// chat, streaming chat, and embeddings.
+// chat, streaming chat, embeddings, image generation, transcription, speech,
+// and realtime voice (client secrets and connection details; see
+// RealtimeClientSecret).
 //
 //	client, err := gateway.NewClient("https://gateway.example.com", os.Getenv("GATEWAY_API_KEY"))
 //	response, err := client.Chat(ctx, gateway.ChatRequest{
@@ -9,10 +11,11 @@
 //	fmt.Println(response.Content())
 //
 // The client is a transport wrapper: authorization, budgets, routing and
-// settlement stay on the gateway. Every call sends an Idempotency-Key
-// (generated unless you pass WithIdempotencyKey) and retries automatically
-// only when the gateway refused the request before reserving anything; see
-// WithMaxRetries. Cancel the context to cancel a call or close a stream.
+// settlement stay on the gateway. Every call but RealtimeClientSecret sends
+// an Idempotency-Key (generated unless you pass WithIdempotencyKey). Calls
+// retry automatically only when the gateway refused the request before
+// reserving anything; see WithMaxRetries. Cancel the context to cancel a
+// call or close a stream.
 package gateway
 
 import (
@@ -34,12 +37,15 @@ import (
 )
 
 // Version is this client's version.
-const Version = "2026.11.2"
+const Version = "2026.12.0"
 
 const (
 	chatPath          = "/api/inference/v1/chat/completions"
 	streamPath        = "/api/inference/v1/chat/completions/stream"
 	embeddingsPath    = "/api/inference/v1/embeddings"
+	imagesPath        = "/api/inference/v1/images/generations"
+	transcriptionPath = "/api/inference/v1/audio/transcriptions"
+	speechPath        = "/api/inference/v1/audio/speech"
 	maxWait           = 60 * time.Second
 	maxKeyChars       = 255
 	maxRequestIDChars = 128
@@ -193,6 +199,67 @@ func (c *Client) Embeddings(ctx context.Context, request EmbeddingRequest, optio
 	return &out, nil
 }
 
+// ImageGenerations generates 1 to 4 images from a prompt, returned as base64
+// (ImageData.Bytes decodes one). A body outside the contract's bounds fails
+// with the image_request_invalid problem; a size, quality or output format
+// the model alias's route cannot make, with image_options_unsupported.
+func (c *Client) ImageGenerations(ctx context.Context, request ImageGenerationRequest, options ...CallOption) (*ImageGenerationResponse, error) {
+	response, err := c.send(ctx, imagesPath, request, options, false)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var out ImageGenerationResponse
+	if err := decodeBody(response, &out, c.maxResponseBytes); err != nil {
+		return nil, err
+	}
+	out.RequestID = response.Header.Get("X-Request-Id")
+	return &out, nil
+}
+
+// AudioTranscriptions transcribes an audio clip (D-038), sent as a
+// multipart form built once and resent unchanged on a retry. A request
+// outside the contract's bounds, or a clip the gateway does not recognise,
+// fails with the audio_request_invalid problem; an option the model alias's
+// route cannot honour, with audio_options_unsupported.
+func (c *Client) AudioTranscriptions(ctx context.Context, request TranscriptionRequest, options ...CallOption) (*TranscriptionResponse, error) {
+	contentType, body := transcriptionForm(request, newBoundary)
+	response, err := c.sendBody(ctx, transcriptionPath, contentType, body, options, false)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var out TranscriptionResponse
+	if err := decodeBody(response, &out, c.maxResponseBytes); err != nil {
+		return nil, err
+	}
+	out.RequestID = response.Header.Get("X-Request-Id")
+	return &out, nil
+}
+
+// AudioSpeech generates speech from text (D-038) and returns the audio's
+// bytes, its Content-Type, and the usage the X-Gateway-Usage-* headers
+// report. A refusal is a *ProblemError, never audio: audio_request_invalid
+// for a body outside the contract's bounds, audio_options_unsupported for
+// an option the model alias's route cannot honour.
+func (c *Client) AudioSpeech(ctx context.Context, request SpeechRequest, options ...CallOption) (*SpeechResponse, error) {
+	response, err := c.send(ctx, speechPath, request, options, false)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	audio, err := readBody(response, c.maxResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &SpeechResponse{
+		Audio:       audio,
+		ContentType: response.Header.Get("Content-Type"),
+		Usage:       usageFromHeaders(response.Header),
+		RequestID:   response.Header.Get("X-Request-Id"),
+	}, nil
+}
+
 // ChatStream streams a chat completion. Read it with Next and Event until
 // Next returns false, then check Err; always Close it.
 func (c *Client) ChatStream(ctx context.Context, request ChatRequest, options ...CallOption) (*Stream, error) {
@@ -204,6 +271,18 @@ func (c *Client) ChatStream(ctx context.Context, request ChatRequest, options ..
 }
 
 func decodeBody(response *http.Response, out any, limit int64) error {
+	body, err := readBody(response, limit)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return &DecodeError{Err: err}
+	}
+	return nil
+}
+
+// readBody reads a successful body of at most limit bytes.
+func readBody(response *http.Response, limit int64) ([]byte, error) {
 	// One byte past the limit shows the body is longer, without overflowing.
 	readLimit := limit
 	if readLimit < math.MaxInt64 {
@@ -211,15 +290,12 @@ func decodeBody(response *http.Response, out any, limit int64) error {
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, readLimit))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(body)) > limit {
-		return &DecodeError{Err: fmt.Errorf("the response body exceeded %d bytes", limit)}
+		return nil, &DecodeError{Err: fmt.Errorf("the response body exceeded %d bytes", limit)}
 	}
-	if err := json.Unmarshal(body, out); err != nil {
-		return &DecodeError{Err: err}
-	}
-	return nil
+	return body, nil
 }
 
 func newKey() string {
@@ -231,9 +307,19 @@ func newKey() string {
 	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" + text[16:20] + "-" + text[20:]
 }
 
-// send posts the request, retrying with the same key only when nothing was
-// reserved, and returns the first successful response with its body open.
+// send posts the request as JSON; see sendBody.
 func (c *Client) send(ctx context.Context, path string, request any, options []CallOption, stream bool) (*http.Response, error) {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrConfig, err)
+	}
+	return c.sendBody(ctx, path, "application/json", body, options, stream)
+}
+
+// sendBody posts body, retrying it unchanged with the same key only when
+// nothing was reserved, and returns the first successful response with its
+// body open.
+func (c *Client) sendBody(ctx context.Context, path, contentType string, body []byte, options []CallOption, stream bool) (*http.Response, error) {
 	var call callOptions
 	for _, option := range options {
 		option(&call)
@@ -246,10 +332,6 @@ func (c *Client) send(ctx context.Context, path string, request any, options []C
 	}
 	if len([]rune(call.requestID)) > maxRequestIDChars {
 		return nil, fmt.Errorf("%w: an X-Request-Id must be at most %d characters", ErrConfig, maxRequestIDChars)
-	}
-	body, err := json.Marshal(request)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrConfig, err)
 	}
 	for retries := 0; ; retries++ {
 		attemptCtx, cancel := context.WithCancel(ctx)
@@ -274,7 +356,7 @@ func (c *Client) send(ctx context.Context, path string, request any, options []C
 			return nil, fmt.Errorf("%w: %v", ErrConfig, err)
 		}
 		httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
-		httpRequest.Header.Set("Content-Type", "application/json")
+		httpRequest.Header.Set("Content-Type", contentType)
 		httpRequest.Header.Set("Idempotency-Key", key)
 		httpRequest.Header.Set("User-Agent", "qucelerate-ai-gateway-go/"+Version)
 		if call.requestID != "" {

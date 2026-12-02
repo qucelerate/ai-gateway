@@ -27,6 +27,12 @@ defaults:
   run:
     working-directory: clients/java
 
+env:
+  # Maven Central answers bursts with HTTP 429. Maven 3.9 retries a 429 or
+  # 503 only 3 times, from 5 s apart, by default; retry longer so a short rate
+  # limit doesn't fail the job. Maven reads MAVEN_ARGS on every call.
+  MAVEN_ARGS: -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000
+
 jobs:
   check-and-test:
     runs-on: ${{ vars.CI_RUNNER && fromJSON(vars.CI_RUNNER) || 'ubuntu-24.04' }}

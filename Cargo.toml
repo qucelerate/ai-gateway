@@ -1,6 +1,6 @@
 [package]
 name = "gateway"
-version = "2026.11.2"
+version = "2026.12.0"
 edition = "2024"
 # 1.87: the first release ctutils 0.4.4+ supports (RUSTSEC-2026-0385 fix,
 # via aes-gcm 0.11). The release image builds with a newer toolchain.
@@ -39,7 +39,7 @@ type_complexity = "allow"
 useless_conversion = "allow"
 
 [dependencies]
-axum = { version = "0.8.8", features = ["http2", "json", "multipart"] }
+axum = { version = "0.8.8", features = ["http2", "json", "multipart", "ws"] }
 async-trait = "0.1.89"
 async-stream = "0.3.6"
 aes-gcm = "0.11.1"
@@ -68,6 +68,9 @@ tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 tower = { version = "0.5.2", features = ["util"] }
 url = "2.5.7"
+# The upstream side of realtime sessions (D-039): WebSockets over rustls
+# (ring), no OpenSSL; trust roots from webpki-roots, as `doctor` uses.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 zeroize = { version = "1.9.0", features = ["serde"] }
 argon2 = { version = "0.5.3", features = ["std"] }
 hickory-resolver = "0.26.3"

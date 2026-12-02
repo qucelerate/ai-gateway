@@ -434,9 +434,26 @@ pub struct CardOperation {
     pub max_output_tokens: i64,
     /// Whether it takes function tools (D-032).
     pub tools: bool,
+    /// Whether it takes images in chat messages (D-036).
+    pub images: bool,
+    /// The sizes and qualities an image generation deployment makes
+    /// (D-037), the first its default; left out for other operations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// Whether it takes audio in chat messages (D-038); left out when not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub audio_input: bool,
+    /// A realtime deployment's session limits (D-039); left out for other
+    /// operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<crate::domain::catalog::RealtimeLimits>,
     /// The price billed now: the release's, or an effective price override's.
     /// `None` when the release prices no such operation, so no route uses it.
     pub price: Option<CardPrice>,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -451,6 +468,21 @@ pub struct CardPrice {
     pub cached_input_minor_per_token: i64,
     pub reasoning_minor_per_token: i64,
     pub other_minor_per_token: i64,
+    /// What one image of each size and quality costs (D-037), where the
+    /// deployment is priced per image; left out otherwise. Always the
+    /// release's: overrides never replace per-image prices.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// The audio prices (D-038), each left out when zero. Always the
+    /// release's: overrides never replace them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub audio_input_minor_per_token: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub audio_output_minor_per_token: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub minor_per_second: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub minor_per_character: i64,
     /// `release` or `override`.
     pub billed_by: &'static str,
     /// The release price's source and version (an override's version).

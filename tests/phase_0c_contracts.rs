@@ -40,6 +40,7 @@ fn request() -> ChatRequest {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         }],
         temperature: None,
         max_tokens: None,
@@ -101,6 +102,7 @@ impl InferenceProviderAdapter for FakeAdapter {
                         name: None,
                         tool_call_id: None,
                         tool_calls: Vec::new(),
+                        parts: Vec::new(),
                     },
                     finish_reason: Some(FinishReason::new("provider-future-reason")),
                     tool_calls: vec![],
@@ -116,6 +118,7 @@ impl InferenceProviderAdapter for FakeAdapter {
                         name: None,
                         tool_call_id: None,
                         tool_calls: Vec::new(),
+                        parts: Vec::new(),
                     },
                     finish_reason: None,
                     tool_calls: vec![ToolCall {

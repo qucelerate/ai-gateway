@@ -25,8 +25,13 @@ import {
 import { conflictMessage, useCatalogChange } from './catalog-change';
 import { ActionError, type SignIn } from './screen-feedback';
 import { Button, FormField, TextInput, CheckOption, Message } from './ui';
+import { ImageOptionsEditor } from './image-options-editor';
+import { AudioPricesEditor } from './audio-prices-editor';
+import { hearsAudio } from './audio-prices';
+import { RealtimeLimitsEditor } from './realtime-limits-editor';
+import { REALTIME_OUTPUT_TOKENS, takesToolDefinitions } from './realtime-limits';
 
-const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streamed chat', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' };
+const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streamed chat', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 const SHOWN = 100;
 
 /**
@@ -132,6 +137,9 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
   const chats = choice.operations.includes('chat');
   const batch = choice.operations.includes('chat_batch');
   const follows = derived(choice);
+  const audioOnly = choice.operations.length > 0 && choice.operations.every(operation => operation === 'transcription' || operation === 'speech');
+  const realtime = choice.operations.includes('realtime');
+  const realtimeOnly = realtime && choice.operations.length === 1;
   const problem = choiceProblem(family, choice);
   const toggle = (operation: CatalogOperation) => onChange({
     ...choice,
@@ -158,20 +166,30 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
           <CheckOption key={operation} checked={choice.operations.includes(operation)} onChange={() => toggle(operation)}>{operationLabels[operation]}</CheckOption>
         ))}
       </div>
-      {choice.operations.some(takesTools) && (
+      {choice.operations.some(takesToolDefinitions) && (
         <CheckOption id={`${id}-tools`} checked={choice.tools} onChange={() => onChange({ ...choice, tools: !choice.tools })}>
           Tool calling: takes tool definitions and returns tool calls
+        </CheckOption>
+      )}
+      {choice.operations.some(takesTools) && (
+        <CheckOption id={`${id}-images`} checked={choice.images} onChange={() => onChange({ ...choice, images: !choice.images })}>
+          Images: reads images sent in chat messages
+        </CheckOption>
+      )}
+      {choice.operations.some(takesTools) && hearsAudio(family, choice.model) && (
+        <CheckOption id={`${id}-audio-input`} checked={choice.audioInput} onChange={() => onChange({ ...choice, audioInput: !choice.audioInput })}>
+          Audio: hears audio clips sent in chat messages
         </CheckOption>
       )}
       {publishesNoPriceList(family)
         ? <p className="muted">Anthropic and OpenAI publish no machine-readable price list: enter the model’s list price.</p>
         : <PriceLookup organizationId={organizationId} model={choice.model} onUse={observation => onChange(fromObservation(choice, observation))} />}
       <div className="form-grid">
-        <FormField label={`Input, ${choice.currency} per 1M tokens`} htmlFor={`${id}-input`}>
+        <FormField label={`Input, ${choice.currency} per 1M tokens`} htmlFor={`${id}-input`} hint={audioOnly ? 'Text tokens; blank or 0 for a model priced per minute or per character only.' : realtimeOnly ? 'Text tokens; blank or 0 when only audio input is priced.' : undefined}>
           <TextInput id={`${id}-input`} inputMode="decimal" value={choice.input} onChange={event => price('input', event.target.value)} />
         </FormField>
         {!embeddingsOnly && (
-          <FormField label={`Output, ${choice.currency} per 1M tokens`} htmlFor={`${id}-output`}>
+          <FormField label={`Output, ${choice.currency} per 1M tokens`} htmlFor={`${id}-output`} hint={choice.operations.includes('image_generation') ? 'Image output tokens too; blank or 0 for a model priced per image only.' : audioOnly ? 'Blank or 0 for a model priced per minute or per character only.' : realtimeOnly ? 'Text tokens; blank or 0 when only audio output is priced.' : undefined}>
             <TextInput id={`${id}-output`} inputMode="decimal" value={choice.output} onChange={event => price('output', event.target.value)} />
           </FormField>
         )}
@@ -203,8 +221,31 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
         </div>
       )}
       {family === 'anthropic' && <p className="muted">Anthropic counts thinking as output, so there is no reasoning price.{batch ? ' A batch’s cache writes are charged at half the cache write price.' : ''}</p>}
+      <AudioPricesEditor
+        id={id}
+        operations={choice.operations.filter(operation => operation !== 'chat_batch' && (operation !== 'chat' || choice.audioInput))}
+        currency={choice.currency}
+        value={choice.audio}
+        onChange={audio => onChange({ ...choice, audio, source: null })}
+      />
+      {realtime && (
+        <>
+          <RealtimeLimitsEditor id={id} value={choice.realtime} onChange={limits => onChange({ ...choice, realtime: limits })} />
+          <p className="muted">Realtime voice: each response may say up to {REALTIME_OUTPUT_TOKENS.toLocaleString('en')} tokens, which Edit on the deployment can lower. Realtime models are never offered automatically.</p>
+        </>
+      )}
+      {choice.operations.includes('image_generation') && (
+        <ImageOptionsEditor
+          id={`${id}-images`}
+          family={family}
+          currency={choice.currency}
+          options={choice.imageOptions}
+          pricing={choice.imagePricing}
+          onChange={(imageOptions, imagePricing) => onChange({ ...choice, imageOptions, imagePricing })}
+        />
+      )}
       {choice.source && <p className="muted">From {choice.source.name}: {choice.source.item}</p>}
-      {problem && (choice.input || choice.output) && <Message kind="error">{problem}</Message>}
+      {problem && (choice.input || choice.output || Object.values(choice.audio).some(Boolean) || Object.values(choice.realtime).some(Boolean)) && <Message kind="error">{problem}</Message>}
     </fieldset>
   );
 }

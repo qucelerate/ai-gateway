@@ -1,5 +1,6 @@
 package com.qucelerate.aigateway;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -19,9 +20,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -74,6 +79,9 @@ class ConformanceTest {
             if (response.has("json")) {
                 payload = Json.MAPPER.writeValueAsBytes(response.get("json"));
                 contentType = "application/json";
+            } else if (response.has("base64")) {
+                payload = Base64.getDecoder().decode(response.get("base64").asText());
+                contentType = "application/octet-stream";
             } else if (response.has("sse")) {
                 payload = Files.readAllBytes(SUITE.resolve("fixtures").resolve(response.get("sse").asText()));
                 contentType = "text/event-stream";
@@ -131,6 +139,36 @@ class ConformanceTest {
                             : client.embeddings(request, options);
                     result = Json.MAPPER.valueToTree(response);
                 }
+                case "images" -> {
+                    ImageGenerationRequest request = Json.convert(call.get("body"), ImageGenerationRequest.class);
+                    ImageGenerationResponse response = async
+                            ? unwrapJoin(client.imageGenerationsAsync(request, options))
+                            : client.imageGenerations(request, options);
+                    result = Json.MAPPER.valueToTree(response);
+                }
+                case "audio_transcriptions" -> {
+                    TranscriptionRequest request = transcriptionRequest(call);
+                    TranscriptionResponse response = async
+                            ? unwrapJoin(client.audioTranscriptionsAsync(request, options))
+                            : client.audioTranscriptions(request, options);
+                    result = Json.MAPPER.valueToTree(response);
+                }
+                case "audio_speech" -> {
+                    SpeechRequest request = Json.convert(call.get("body"), SpeechRequest.class);
+                    SpeechResponse response = async
+                            ? unwrapJoin(client.audioSpeechAsync(request, options))
+                            : client.audioSpeech(request, options);
+                    // Through bytes, so the audio is the base64 text the case lists.
+                    result = Json.MAPPER.readTree(Json.MAPPER.writeValueAsBytes(response));
+                }
+                case "realtime_client_secret" -> {
+                    RealtimeClientSecretRequest request =
+                            Json.convert(call.get("body"), RealtimeClientSecretRequest.class);
+                    RealtimeClientSecret response = async
+                            ? unwrapJoin(client.realtimeClientSecretAsync(request))
+                            : client.realtimeClientSecret(request);
+                    result = Json.MAPPER.valueToTree(response);
+                }
                 case "chat_stream" -> {
                     ChatRequest request = Json.convert(call.get("body"), ChatRequest.class);
                     try (ChatStream stream = async ? unwrapJoin(client.chatStreamAsync(request, options))
@@ -169,7 +207,12 @@ class ConformanceTest {
         for (Recorded request : requests) {
             assertEquals(expectRequest.get("method").asText(), request.method(), name);
             assertEquals(expectRequest.get("path").asText(), request.path(), name);
-            assertEquals("application/json", request.headers().getFirst("Content-Type"), name);
+            if (expectRequest.has("multipart")) {
+                checkMultipart(expectRequest.get("multipart"), request, name);
+            } else {
+                assertEquals("application/json", request.headers().getFirst("Content-Type"), name);
+                assertEquals(expectRequest.get("body"), Json.MAPPER.readTree(request.body()), name + ": body");
+            }
             for (Map.Entry<String, JsonNode> header : expectRequest.get("headers").properties()) {
                 assertEquals(header.getValue().asText(), request.headers().getFirst(header.getKey()),
                         name + ": header " + header.getKey());
@@ -182,12 +225,124 @@ class ConformanceTest {
                 assertTrue(key != null && !key.isEmpty() && key.length() <= 255, name + ": key " + key);
             }
             keys.add(key);
-            assertEquals(expectRequest.get("body"), Json.MAPPER.readTree(request.body()), name + ": body");
         }
         assertEquals(1, keys.size(), name + ": keys " + keys);
         List<Double> expectedSleeps = new ArrayList<>();
         expect.get("sleeps").forEach(sleep -> expectedSleeps.add(sleep.asDouble()));
         assertEquals(expectedSleeps, sleeps, name + ": sleeps");
+    }
+
+    /** A typed transcription request from the case's text fields and file. */
+    static TranscriptionRequest transcriptionRequest(JsonNode call) {
+        JsonNode body = call.get("body");
+        JsonNode file = call.get("file");
+        TranscriptionRequest request = new TranscriptionRequest(body.get("model").asText(),
+                Base64.getDecoder().decode(file.get("base64").asText()), file.get("name").asText());
+        if (body.has("language")) {
+            request = request.withLanguage(body.get("language").asText());
+        }
+        if (body.has("prompt")) {
+            request = request.withPrompt(body.get("prompt").asText());
+        }
+        if (body.has("temperature")) {
+            request = request.withTemperature(body.get("temperature").asDouble());
+        }
+        if (body.has("user")) {
+            request = request.withUser(body.get("user").asText());
+        }
+        return request;
+    }
+
+    /** One part of a multipart form: its headers (names lowercased) and content. */
+    record Part(Map<String, String> headers, byte[] content) {
+        /** A parameter of the Content-Disposition header, raw, between its quotes. */
+        String disposition(String parameter) {
+            String value = headers.get("content-disposition");
+            String marker = "; " + parameter + "=\"";
+            int start = value.indexOf(marker);
+            if (start < 0) {
+                return null;
+            }
+            start += marker.length();
+            return value.substring(start, value.indexOf('"', start));
+        }
+    }
+
+    /** Split a multipart body on its boundary: every part, in order. */
+    static List<Part> parseMultipart(byte[] body, String boundary) {
+        byte[] delimiter = ("\r\n--" + boundary).getBytes(StandardCharsets.US_ASCII);
+        byte[] text = new byte[body.length + 2];
+        text[0] = '\r';
+        text[1] = '\n';
+        System.arraycopy(body, 0, text, 2, body.length);
+        List<Part> parts = new ArrayList<>();
+        int at = indexOf(text, delimiter, 0);
+        assertEquals(0, at, "the form starts with its boundary");
+        while (true) {
+            int start = at + delimiter.length;
+            if (text.length >= start + 4 && text[start] == '-' && text[start + 1] == '-'
+                    && text[start + 2] == '\r' && text[start + 3] == '\n') {
+                assertEquals(text.length, start + 4, "nothing follows the closing boundary");
+                return parts;
+            }
+            assertTrue(text[start] == '\r' && text[start + 1] == '\n', "CRLF after a boundary");
+            int next = indexOf(text, delimiter, start);
+            assertTrue(next >= 0, "the form is closed");
+            byte[] part = Arrays.copyOfRange(text, start + 2, next);
+            int split = indexOf(part, "\r\n\r\n".getBytes(StandardCharsets.US_ASCII), 0);
+            assertTrue(split >= 0, "a part has headers");
+            Map<String, String> headers = new HashMap<>();
+            for (String line : new String(part, 0, split, StandardCharsets.UTF_8).split("\r\n")) {
+                int colon = line.indexOf(':');
+                headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                        line.substring(colon + 1).trim());
+            }
+            parts.add(new Part(headers, Arrays.copyOfRange(part, split + 4, part.length)));
+            at = next;
+        }
+    }
+
+    static int indexOf(byte[] haystack, byte[] needle, int from) {
+        outer:
+        for (int start = from; start <= haystack.length - needle.length; start++) {
+            for (int index = 0; index < needle.length; index++) {
+                if (haystack[start + index] != needle[index]) {
+                    continue outer;
+                }
+            }
+            return start;
+        }
+        return -1;
+    }
+
+    static void checkMultipart(JsonNode expected, Recorded request, String name) {
+        String contentType = request.headers().getFirst("Content-Type");
+        String prefix = "multipart/form-data; boundary=";
+        assertTrue(contentType != null && contentType.startsWith(prefix), name + ": content type " + contentType);
+        List<Part> parts = parseMultipart(request.body(), contentType.substring(prefix.length()));
+        Map<String, String> fields = new HashMap<>();
+        Part file = null;
+        for (Part part : parts) {
+            String field = part.disposition("name");
+            assertNotNull(field, name + ": a part without a name");
+            if (field.equals("file")) {
+                assertNull(file, name + ": two file parts");
+                file = part;
+            } else {
+                assertNull(fields.put(field, new String(part.content(), StandardCharsets.UTF_8)),
+                        name + ": field " + field + " twice");
+            }
+        }
+        Map<String, String> expectedFields = new HashMap<>();
+        expected.get("fields").properties().forEach(field -> expectedFields.put(field.getKey(),
+                field.getValue().asText()));
+        assertEquals(expectedFields, fields, name + ": fields");
+        assertNotNull(file, name + ": no file part");
+        assertEquals(expected.get("file").get("filename").asText(), file.disposition("filename"), name + ": filename");
+        assertEquals("application/octet-stream", file.headers().get("content-type"), name + ": file type");
+        assertArrayEquals(
+                Base64.getDecoder().decode(expected.get("file").get("base64").asText()), file.content(),
+                name + ": file bytes");
     }
 
     static JsonNode responses(JsonNode testCase) {

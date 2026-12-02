@@ -44,9 +44,9 @@ type Props = SignIn & {
   onReleaseChanged: (summary: string) => void;
 };
 
-const operationLabels: Record<string, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' };
+const operationLabels: Record<string, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 const operationLabel = (operation: string) => operationLabels[operation] ?? operation;
-const modalityLabels: Record<Modality, string> = { chat: 'Chat', embeddings: 'Embeddings' };
+const modalityLabels: Record<Modality, string> = { chat: 'Chat', embeddings: 'Embeddings', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 const embeds = (operation: string) => operation === 'embeddings' || operation === 'embeddings_batch';
 const availabilityLabels: Record<string, [string, 'success' | 'danger' | 'warning' | 'neutral']> = {
   verified: ['Verified', 'success'],
@@ -67,7 +67,7 @@ function masterProblem(problem: ApiProblem | null): ApiProblem | null {
   if (!problem) return null;
   const detail: Record<string, string> = {
     master_in_use: 'Links still name this record. Change or clear those links first.',
-    modality_mismatch: 'That record is for another modality than this deployment serves: a chat deployment links only to a chat model’s record, an embeddings deployment to an embedding model’s.',
+    modality_mismatch: 'That record is for another modality than this deployment serves: a chat deployment links only to a chat model’s record, an embeddings deployment to an embedding model’s, an image generation deployment to an image model’s, a transcription, speech or realtime voice deployment to a record of that modality.',
     unknown_master: 'No card or organization record has that id any more. Reload and choose another.',
     deployment_not_found: 'The active release no longer serves this model on this provider. Reload to see the catalog now.',
   };
@@ -436,7 +436,7 @@ function NewOrganizationMasterDialog({ organizationId, deleted, onClose, onChang
           </FormField>
           <fieldset className="plain-fieldset">
             <legend className="cds--label">What the model does</legend>
-            {(['chat', 'embeddings'] as const).map(value => (
+            {(['chat', 'embeddings', 'image_generation', 'transcription', 'speech', 'realtime'] as const).map(value => (
               <RadioOption key={value} id={`master-modality-${value}`} name="master-modality" checked={modality === value} onChange={() => setModality(value)}>{modalityLabels[value]}</RadioOption>
             ))}
           </fieldset>

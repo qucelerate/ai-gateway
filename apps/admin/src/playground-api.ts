@@ -13,6 +13,16 @@ export type Usage = {
   cached_input_tokens?: number;
   reasoning_tokens?: number;
   other_tokens?: number;
+  /** Images generated and charged, on image generation (D-037). */
+  images?: number;
+  /** Of the input tokens, those that were audio (D-038). */
+  audio_input_tokens?: number;
+  /** Of the output tokens, those that were audio: speech priced by tokens. */
+  audio_output_tokens?: number;
+  /** Transcription: the seconds of audio heard, rounded up. */
+  audio_seconds?: number;
+  /** Speech: the characters spoken. */
+  characters?: number;
   quality?: string;
   completeness?: string;
 };
@@ -274,11 +284,19 @@ export function estimateCost(usage: Usage | null, price: CatalogPrice | null | u
   if (!usage || !price) return null;
   const cached = Math.min(usage.cached_input_tokens ?? 0, usage.input_tokens);
   const reasoningRate = price.reasoning_minor_per_token || price.output_minor_per_token;
+  // Audio tokens are part of input and output (D-038), at their own price
+  // where there is one: of the uncached input, as many as were audio.
+  const audioInput = Math.min(usage.audio_input_tokens ?? 0, usage.input_tokens - cached);
+  const audioOutput = Math.min(usage.audio_output_tokens ?? 0, usage.output_tokens);
   return (
-    (usage.input_tokens - cached) * price.input_minor_per_token
-    + usage.output_tokens * price.output_minor_per_token
+    (usage.input_tokens - cached - audioInput) * price.input_minor_per_token
+    + (usage.output_tokens - audioOutput) * price.output_minor_per_token
     + cached * price.cached_input_minor_per_token
     + (usage.reasoning_tokens ?? 0) * reasoningRate
     + (usage.other_tokens ?? 0) * price.other_minor_per_token
+    + audioInput * (price.audio_input_minor_per_token || price.input_minor_per_token)
+    + audioOutput * (price.audio_output_minor_per_token || price.output_minor_per_token)
+    + (usage.audio_seconds ?? 0) * (price.minor_per_second ?? 0)
+    + (usage.characters ?? 0) * (price.minor_per_character ?? 0)
   );
 }

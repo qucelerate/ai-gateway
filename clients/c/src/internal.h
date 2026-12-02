@@ -56,12 +56,21 @@ gw_sse_result gw_sse_feed(gw_sse_parser *parser, const char *chunk, size_t lengt
 void gw_sse_free(gw_sse_parser *parser);
 
 /* ---- usage views (decode.c) */
+/** The counters gw_usage_get reads: the five token counters, images and the four audio counters. */
+#define GW_USAGE_COUNTERS 10
 struct gw_usage {
-    bool present[5];
-    int64_t counts[5];
+    bool present[GW_USAGE_COUNTERS];
+    int64_t counts[GW_USAGE_COUNTERS];
     const char *quality;
     const char *completeness;
 };
+
+/*
+ * The X-Gateway-Usage-* headers of a speech response, in this order:
+ * Input-Tokens, Output-Tokens, Audio-Output-Tokens, Characters, Quality,
+ * Completeness.
+ */
+#define GW_SPEECH_USAGE_HEADERS 6
 
 /** Validate and read a usage object; false if it does not match the contract. */
 bool gw_usage_read(yyjson_val *value, gw_usage *usage);
@@ -90,5 +99,10 @@ gw_status gw_http_send(gw_client *client, const gw_http_request *request, const 
 void gw_http_response_free(gw_http_response *response);
 /** `bytes` random bytes (at most 32) as lowercase hex into `out` (2 * bytes + 1). */
 bool gw_random_hex(char *out, size_t bytes);
+
+
+/* ---- realtime (realtime.c) */
+/** The client's base URL, without a trailing slash. */
+const char *gw_client_base_url(const gw_client *client);
 
 #endif

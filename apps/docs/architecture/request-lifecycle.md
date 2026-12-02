@@ -163,7 +163,7 @@ A reservation that is never settled, because its process died, expires. The work
 | --- | --- | --- |
 | Authentication | `401 invalid_api_key`, `403 insufficient_scope` | No |
 | Idempotency | `409 idempotency_conflict`, `idempotency_in_progress`, `idempotency_terminal` | No new reservation |
-| Routing | `model_unavailable`, `routing_policy_denied`, `tools_unsupported`, `503 provider_circuit_open` | No |
+| Routing | `model_unavailable`, `routing_policy_denied`, `tools_unsupported`, `images_unsupported`, `503 provider_circuit_open` | No |
 | Admission | `429 rate_limit_exceeded`, `concurrency_limit_exceeded`, `quota_exceeded` | No |
 | Provider call | `provider_rate_limited`, `provider_unavailable`, `provider_timeout`, `provider_failure` | Released, or held as `unknown` |
 

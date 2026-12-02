@@ -548,6 +548,151 @@ impl InferenceProviderAdapter for AzureOpenAiAdapter {
         parse_embedding_response(value, request_id.clone())
             .map_err(|error| preserve_request_id(error, request_id.as_deref()))
     }
+
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        azure_image_body(context, request).map(drop)
+    }
+
+    /// `images/generations` on the deployment (D-037), at the adapter's API
+    /// version (`gpt-image-1` needs `2025-04-01-preview` or later). Whether
+    /// it is DALL·E 3 is read from the quality the request takes, as a
+    /// deployment's name is the tenant's own.
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        let deployment = context.deployment.model().to_owned();
+        let body = azure_image_body(&context, &request)?;
+        let url = self.endpoint(&deployment, "images/generations")?;
+        let response = self
+            .request(url, &context)
+            .await?
+            .json(&body)
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("apim-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let value = read_json_bounded(
+            response,
+            super::images::response_limit(self.max_response_bytes),
+        )
+        .await
+        .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        super::images::parse_openai(value, request_id.clone(), &deployment, request.n)
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        use super::audio;
+        let deployment = context.deployment.model().to_owned();
+        // The deployment, in the path, names the model.
+        let form = audio::transcription_form(None, &request)?;
+        let url = self.endpoint(&deployment, "audio/transcriptions")?;
+        let http = audio::form_request(self.request(url, &context).await?, form)?;
+        let response = self.client.execute(http).await.map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("apim-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let value = read_json_bounded(response, self.max_response_bytes)
+            .await
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        audio::parse_transcription(value, request_id.clone(), &deployment)
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
+
+    /// The GA endpoint `openai/v1/realtime?model={deployment}`, or, where
+    /// the account is pinned to a preview API version, the preview
+    /// `openai/realtime?api-version=…&deployment=…` (D-039). A key or an
+    /// Entra token, as every other call.
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<super::realtime::RealtimeConnection, ProviderError> {
+        let deployment = context.deployment.model();
+        if deployment.is_empty() || deployment.contains(['?', '#', ' ', '\n', '\r']) {
+            return Err(internal_error());
+        }
+        let url = realtime_url(&self.base_url, &self.api_version, deployment)?;
+        let (name, value) = self.auth_header().await?;
+        super::realtime::connect(
+            PROVIDER,
+            url,
+            vec![
+                (name, value),
+                (
+                    header::HeaderName::from_static("x-client-request-id"),
+                    header::HeaderValue::from_str(&context.correlation_id.0.to_string())
+                        .map_err(|_| internal_error())?,
+                ),
+            ],
+            self.request_timeout,
+            if self.api_version.contains("preview") {
+                crate::domain::realtime::Dialect::Beta
+            } else {
+                crate::domain::realtime::Dialect::Ga
+            },
+        )
+        .await
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        use super::audio;
+        let deployment = context.deployment.model().to_owned();
+        let body = audio::speech_body(&deployment, &request, audio::azure_speech_streams(&request));
+        let url = self.endpoint(&deployment, "audio/speech")?;
+        let response = self
+            .request(url, &context)
+            .await?
+            .json(&body)
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("apim-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let events = audio::is_event_stream(response.headers());
+        let bytes = read_bounded(response, audio::response_limit(self.max_response_bytes))
+            .await
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        audio::parse_speech(
+            bytes,
+            events,
+            request_id.clone(),
+            &deployment,
+            request.response_format,
+        )
+        .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
 }
 
 fn percent_encode_path_segment(value: &str) -> String {
@@ -586,8 +731,9 @@ struct ChatWireRequest {
 #[derive(Serialize)]
 struct WireMessage {
     role: &'static str,
-    /// Null on an assistant message that only calls tools.
-    content: Option<String>,
+    /// Text, or parts where the message carries images (D-036); null on an
+    /// assistant message that only calls tools.
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -725,6 +871,7 @@ fn parse_choice(value: &Value) -> Result<ChatChoice, ProviderError> {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason,
         tool_calls,
@@ -1180,8 +1327,56 @@ fn internal_error() -> ProviderError {
     ProviderError::new(ProviderErrorCategory::Internal)
 }
 
+/// An Azure image generation body: the deployment called as DALL·E 3 or
+/// a GPT image model by the quality the request takes (D-037).
+fn azure_image_body(
+    context: &InferenceContext,
+    request: &crate::domain::inference::ImageGenerationRequest,
+) -> Result<Value, ProviderError> {
+    super::images::openai_body_for(
+        super::images::OpenAiImageModel::on_azure(&request.quality),
+        context.deployment.model(),
+        request,
+    )
+}
+
+/// The realtime WebSocket URL of `deployment` (D-039): GA unless the
+/// account's API version is a preview.
+fn realtime_url(base: &Url, api_version: &str, deployment: &str) -> Result<Url, ProviderError> {
+    let mut url = if api_version.contains("preview") {
+        let mut url = super::realtime::websocket_url(base, "openai/realtime")?;
+        url.query_pairs_mut()
+            .append_pair("api-version", api_version)
+            .append_pair("deployment", deployment);
+        url
+    } else {
+        super::realtime::websocket_url(base, "openai/v1/realtime")?
+    };
+    if !api_version.contains("preview") {
+        url.query_pairs_mut().append_pair("model", deployment);
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn realtime_urls_follow_the_api_version() {
+        let base = Url::parse("https://example.openai.azure.com/").unwrap();
+        assert_eq!(
+            super::realtime_url(&base, "2025-04-01-preview", "voice")
+                .unwrap()
+                .as_str(),
+            "wss://example.openai.azure.com/openai/realtime?api-version=2025-04-01-preview&deployment=voice"
+        );
+        assert_eq!(
+            super::realtime_url(&base, "2024-10-21", "voice")
+                .unwrap()
+                .as_str(),
+            "wss://example.openai.azure.com/openai/v1/realtime?model=voice"
+        );
+    }
+
     use super::*;
     use crate::domain::inference::{
         CorrelationId, DeploymentModelReference, ProviderAttemptIdempotencyKey,
@@ -1261,6 +1456,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),

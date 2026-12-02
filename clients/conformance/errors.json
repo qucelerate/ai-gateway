@@ -315,6 +315,76 @@
       "reserved": false,
       "retry": "fix",
       "description": "The request defines tools or carries tool calls or results, and the model alias's route does not take tools, or its provider cannot honour a tool option the request sets; the detail says which."
+    },
+    {
+      "code": "chat_content_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A message's content parts break the contract's rules: an image that is not a base64 data: URL, is not PNG, JPEG, GIF or WebP, is too large, or is on a message other than a user message; the detail says which."
+    },
+    {
+      "code": "images_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A message carries an image, and the model alias's route does not take images."
+    },
+    {
+      "code": "image_options_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "An image generation request asks for a size or quality the model alias's route does not generate on every deployment it routes to, or a deployment cannot generate it as asked (more images per call, or an output format, than its model makes); nothing was held."
+    },
+    {
+      "code": "image_request_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "An image generation request body is outside the contract's bounds: the prompt, n, size, quality or output_format; the detail says which."
+    },
+    {
+      "code": "audio_request_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A transcription or speech request is outside the contract's bounds: an audio file that is missing, unreadable, over 25 MB or not FLAC, MP3, MP4, Ogg, WAV or WebM, or a model, language, prompt, temperature, input, voice, instructions, speed or response_format out of range; the detail says which."
+    },
+    {
+      "code": "audio_options_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A deployment the model alias routes to cannot serve the audio request as asked (for speech, Gemini returns wav or pcm only and takes no speed or instructions); the detail says what. Nothing was held."
+    },
+    {
+      "code": "audio_input_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A message carries audio, and the model alias's route does not take audio."
+    },
+    {
+      "code": "realtime_unsupported",
+      "status": 404,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The model alias has no realtime route (D-039), before the WebSocket upgrade. Nothing was held."
+    },
+    {
+      "code": "realtime_secret_invalid",
+      "status": 401,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The realtime client secret offered as a WebSocket subprotocol is unknown, already used, expired, bound to another model alias, or its API key is no longer active. Mint a new one. Nothing was held."
+    },
+    {
+      "code": "realtime_request_invalid",
+      "status": 400,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A realtime request breaks the gateway's rules: a session request that is not a WebSocket upgrade or names no model, or a client secret request whose model or expires_in is out of bounds; the detail says which. Nothing was held."
     }
   ]
 }

@@ -193,13 +193,21 @@ ingress:
   # ingress-nginx annotations; adjust them for another ingress controller.
   annotations:
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
-    # Catalog manifests are up to 1 MiB.
-    nginx.ingress.kubernetes.io/proxy-body-size: 2m
+    # The gateway enforces its own body limits: inference requests up to
+    # GATEWAY_INFERENCE_MAX_BODY_BYTES (20 MiB by default, 64 MiB at most,
+    # room for images) and batch files up to 64 MiB.
+    nginx.ingress.kubernetes.io/proxy-body-size: 65m
     # Streamed completions and exports: unbuffered, long-lived.
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "900"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "900"
+    # Realtime voice sessions (D-039) are WebSockets, which ingress-nginx
+    # upgrades without an annotation. A session lasts up to its route's
+    # max_session_seconds (at most an hour); the read timeout above is the
+    # longest silence between frames it tolerates, so raise both timeouts
+    # (to "3900", say) if clients hold sessions open without sending audio.
+    # HTTP/3 carries no WebSockets: realtime clients use HTTP/1.1 or HTTP/2.
 
 # The documentation site (apps/docs), a static nginx image, on a host of
 # its own. Off by default.

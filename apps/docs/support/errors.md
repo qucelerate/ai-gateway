@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 45 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 55 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -45,14 +45,17 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 400 | [`idempotency_key_invalid`](#idempotency_key_invalid) | no |
 | 400 | [`idempotency_key_required`](#idempotency_key_required) | no |
 | 400 | [`invalid_request_body`](#invalid_request_body) | no |
+| 400 | [`realtime_request_invalid`](#realtime_request_invalid) | no |
 | 401 | [`authentication_required`](#authentication_required) | no |
 | 401 | [`invalid_api_key`](#invalid_api_key) | no |
+| 401 | [`realtime_secret_invalid`](#realtime_secret_invalid) | no |
 | 403 | [`end_user_not_registered`](#end_user_not_registered) | no |
 | 403 | [`insufficient_scope`](#insufficient_scope) | no |
 | 403 | [`routing_policy_denied`](#routing_policy_denied) | no |
 | 404 | [`batch_not_found`](#batch_not_found) | no |
 | 404 | [`file_not_found`](#file_not_found) | no |
 | 404 | [`model_unavailable`](#model_unavailable) | no |
+| 404 | [`realtime_unsupported`](#realtime_unsupported) | no |
 | 409 | [`idempotency_conflict`](#idempotency_conflict) | no |
 | 409 | [`idempotency_in_progress`](#idempotency_in_progress) | no |
 | 409 | [`idempotency_terminal`](#idempotency_terminal) | no |
@@ -60,12 +63,19 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 413 | [`request_too_large`](#request_too_large) | no |
 | 415 | [`unsupported_media_type`](#unsupported_media_type) | no |
 | 422 | [`accounting_bound_exceeded`](#accounting_bound_exceeded) | no |
+| 422 | [`audio_input_unsupported`](#audio_input_unsupported) | no |
+| 422 | [`audio_options_unsupported`](#audio_options_unsupported) | no |
+| 422 | [`audio_request_invalid`](#audio_request_invalid) | no |
+| 422 | [`chat_content_invalid`](#chat_content_invalid) | no |
 | 422 | [`chat_input_bound_exceeded`](#chat_input_bound_exceeded) | no |
 | 422 | [`chat_request_out_of_bounds`](#chat_request_out_of_bounds) | no |
 | 422 | [`chat_role_invalid`](#chat_role_invalid) | no |
 | 422 | [`chat_tools_invalid`](#chat_tools_invalid) | no |
 | 422 | [`embedding_input_bound_exceeded`](#embedding_input_bound_exceeded) | no |
 | 422 | [`embedding_request_out_of_bounds`](#embedding_request_out_of_bounds) | no |
+| 422 | [`image_options_unsupported`](#image_options_unsupported) | no |
+| 422 | [`image_request_invalid`](#image_request_invalid) | no |
+| 422 | [`images_unsupported`](#images_unsupported) | no |
 | 422 | [`max_tokens_invalid`](#max_tokens_invalid) | no |
 | 422 | [`provider_invalid_request`](#provider_invalid_request) | no |
 | 422 | [`request_body_unprocessable`](#request_body_unprocessable) | no |
@@ -179,6 +189,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
+### realtime_request_invalid {#realtime_request_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 400 |
+| Code | `realtime_request_invalid` |
+| Meaning | A realtime request breaks the gateway's rules: a session request that is not a WebSocket upgrade or names no model, or a client secret request whose model or expires_in is out of bounds; the detail says which. Nothing was held. |
+| Likely causes | A realtime request breaks the gateway's rules: the session request is not a WebSocket upgrade, names no `model` with a key, or offers a client secret without the `realtime` subprotocol; or a client secret request has a `model` or `expires_in` (10 to 600 seconds) out of bounds. |
+| What to do | Fix what `detail` names and send the request again. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
 ### authentication_required {#authentication_required}
 
 | Field | Value |
@@ -200,6 +222,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | The key is unknown, revoked, disabled, or expired. |
 | Likely causes | A typo or truncated key; the key was revoked, disabled or has expired; the key belongs to a different gateway deployment. |
 | What to do | Check the key in the admin console and issue a new one if it is revoked or expired. Never paste the key into an issue. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### realtime_secret_invalid {#realtime_secret_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 401 |
+| Code | `realtime_secret_invalid` |
+| Meaning | The realtime client secret offered as a WebSocket subprotocol is unknown, already used, expired, bound to another model alias, or its API key is no longer active. Mint a new one. Nothing was held. |
+| Likely causes | The client secret offered as the `gateway-client-secret.` subprotocol is unknown, already opened a session, expired, was minted for another alias, or its API key was revoked, disabled or expired. |
+| What to do | Mint a new secret with `POST /api/inference/v1/realtime/client_secrets` and open the session with it at once; each secret opens one session. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -275,6 +309,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
+### realtime_unsupported {#realtime_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 404 |
+| Code | `realtime_unsupported` |
+| Meaning | The model alias has no realtime route (D-039), before the WebSocket upgrade. Nothing was held. |
+| Likely causes | The alias named in a realtime session request, or in a client secret request, has no realtime route: it is unknown, routes another operation, or its deployments are not OpenAI or Azure OpenAI realtime models. |
+| What to do | Use an alias with a realtime route, or ask an administrator to add one (a deployment with a `realtime` capability and audio prices). |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
 ### idempotency_conflict {#idempotency_conflict}
 
 | Field | Value |
@@ -330,7 +376,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | HTTP status | 413 |
 | Code | `request_too_large` |
 | Meaning | The request body is over the size limit. |
-| Likely causes | The body is over the inference body limit (4 MiB unless the operator set `GATEWAY_INFERENCE_MAX_BODY_BYTES`), or a proxy in front has a smaller limit. |
+| Likely causes | The body is over the inference body limit (20 MiB unless the operator set `GATEWAY_INFERENCE_MAX_BODY_BYTES`), or a proxy in front has a smaller limit. |
 | What to do | Send less input per request. Operators can raise `GATEWAY_INFERENCE_MAX_BODY_BYTES` (up to 64 MiB) and any proxy body limit. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
@@ -358,6 +404,54 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | What to do | Shorten the request or lower `max_tokens`. If it recurs for normal requests, report it with the `request_id`. |
 | Retryable | No: do not resend automatically. |
 | Reserved | Depends on where it failed; the `detail` says. |
+
+### audio_input_unsupported {#audio_input_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `audio_input_unsupported` |
+| Meaning | A message carries audio, and the model alias's route does not take audio. |
+| Likely causes | A message carries an `input_audio` part and the alias's route does not take audio: not every deployment it routes to is set to take it. |
+| What to do | Use an alias whose model listens (OpenAI's audio models, Gemini), or ask an administrator to set Audio input on its deployments' chat capability. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### audio_options_unsupported {#audio_options_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `audio_options_unsupported` |
+| Meaning | A deployment the model alias routes to cannot serve the audio request as asked (for speech, Gemini returns wav or pcm only and takes no speed or instructions); the detail says what. Nothing was held. |
+| Likely causes | A deployment the alias routes to cannot serve the speech request as asked: Gemini speech models return `wav` or `pcm` only and take neither `speed` nor `instructions`. |
+| What to do | Ask for `wav` or `pcm` and leave out `speed` and `instructions` (say how to speak in `input`), or use an alias routed to OpenAI's speech models. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### audio_request_invalid {#audio_request_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `audio_request_invalid` |
+| Meaning | A transcription or speech request is outside the contract's bounds: an audio file that is missing, unreadable, over 25 MB or not FLAC, MP3, MP4, Ogg, WAV or WebM, or a model, language, prompt, temperature, input, voice, instructions, speed or response_format out of range; the detail says which. |
+| Likely causes | A transcription form or speech body is outside the bounds: no `file`, a file that is empty, over 25 MB, truncated or not FLAC, MP3, MP4, Ogg, WAV or WebM, a form field given twice or not in the contract, or a `language`, `prompt`, `temperature`, `response_format`, `input`, `voice`, `instructions` or `speed` out of range. |
+| What to do | Fix what `detail` names and send the request again with a new `Idempotency-Key`. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### chat_content_invalid {#chat_content_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `chat_content_invalid` |
+| Meaning | A message's content parts break the contract's rules: an image that is not a base64 data: URL, is not PNG, JPEG, GIF or WebP, is too large, or is on a message other than a user message; the detail says which. |
+| Likely causes | An image is not a base64 `data:` URL (the gateway does not fetch URLs), is not PNG, JPEG, GIF or WebP, does not match its declared type, is over 3.75 MB or 8,000 pixels on a side, or is on a message other than a user message; or a content part has another type. |
+| What to do | Fix what `detail` names: send each image inline as `data:image/png;base64,...` in a user message, within the limits. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
 
 ### chat_input_bound_exceeded {#chat_input_bound_exceeded}
 
@@ -428,6 +522,42 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | Input count or sizes are outside the documented bounds. |
 | Likely causes | Too many inputs, an empty input list, or an input larger than the documented bounds. |
 | What to do | Send fewer or smaller inputs per request. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### image_options_unsupported {#image_options_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `image_options_unsupported` |
+| Meaning | An image generation request asks for a size or quality the model alias's route does not generate on every deployment it routes to, or a deployment cannot generate it as asked (more images per call, or an output format, than its model makes); nothing was held. |
+| Likely causes | An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL·E 3 and Gemini image models make one image per call, DALL·E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG. |
+| What to do | Leave `size` and `quality` out to take the route's default, or ask for one the alias lists; send `n: 1` or `output_format: "png"` where the detail says the model needs it. An administrator adds sizes and qualities on the deployments' image generation capability. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### image_request_invalid {#image_request_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `image_request_invalid` |
+| Meaning | An image generation request body is outside the contract's bounds: the prompt, n, size, quality or output_format; the detail says which. |
+| Likely causes | The image generation body is outside the bounds: an empty prompt or one over 32,000 characters, `n` outside 1 to 4, an empty or over-long `size` or `quality`, or an `output_format` other than `png`, `jpeg` or `webp`. |
+| What to do | Fix what `detail` names and send the request again with a new `Idempotency-Key`. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### images_unsupported {#images_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `images_unsupported` |
+| Meaning | A message carries an image, and the model alias's route does not take images. |
+| Likely causes | A message carries an image and the alias's route does not take images: not every deployment it routes to is set to take them. |
+| What to do | Use an alias whose model reads images, or ask an administrator to set Images on its deployments' chat capability. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 

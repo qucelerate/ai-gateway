@@ -28,6 +28,104 @@ class OpenApiContractTests(unittest.TestCase):
         self.assertEqual(item_schema["type"], "string")
         self.assertEqual(item_schema["minLength"], 1)
 
+    def test_image_generation_is_a_closed_request_with_base64_only_responses(self):
+        document = json.loads(generate.SOURCE.read_text())
+        self.assertIn("/api/inference/v1/images/generations", generate.PATHS)
+        schemas = document["components"]["schemas"]
+        request = schemas["ImageGenerationRequest"]
+        self.assertIs(request["additionalProperties"], False)
+        self.assertEqual(request["required"], ["model", "prompt"])
+        self.assertEqual(request["properties"]["prompt"]["maxLength"], 32000)
+        self.assertEqual(
+            (request["properties"]["n"]["minimum"], request["properties"]["n"]["maximum"]),
+            (1, 4),
+        )
+        self.assertEqual(
+            request["properties"]["output_format"]["enum"], ["png", "jpeg", "webp"]
+        )
+        item = schemas["ImageGenerationResponse"]["properties"]["data"]["items"]
+        self.assertEqual(item["required"], ["b64_json"])
+        self.assertNotIn("url", item["properties"])
+        operation = document["paths"]["/api/inference/v1/images/generations"]["post"]
+        for code in ("image_request_invalid", "image_options_unsupported"):
+            self.assertIn(code, operation["description"])
+
+    def test_a_document_without_the_image_path_is_rejected(self):
+        document = json.loads(generate.SOURCE.read_text())
+        del document["paths"]["/api/inference/v1/images/generations"]
+        with self.assertRaises(AssertionError):
+            generate.validate(document)
+
+    def test_audio_paths_take_a_form_and_return_audio(self):
+        document = json.loads(generate.SOURCE.read_text())
+        schemas = document["components"]["schemas"]
+        transcription = document["paths"]["/api/inference/v1/audio/transcriptions"]["post"]
+        form = transcription["requestBody"]["content"]["multipart/form-data"]["schema"]
+        self.assertEqual(form["$ref"], "#/components/schemas/TranscriptionRequest")
+        self.assertEqual(schemas["TranscriptionRequest"]["required"], ["file", "model"])
+        self.assertEqual(
+            set(transcription["responses"]["200"]["content"]), {"application/json", "text/plain"}
+        )
+        self.assertIn("audio_request_invalid", transcription["description"])
+        speech = document["paths"]["/api/inference/v1/audio/speech"]["post"]
+        self.assertEqual(set(speech["responses"]["200"]["content"]), generate.SPEECH_CONTENT)
+        request = schemas["SpeechRequest"]
+        self.assertIs(request["additionalProperties"], False)
+        self.assertEqual(request["properties"]["input"]["maxLength"], 4096)
+        self.assertEqual(
+            (request["properties"]["speed"]["minimum"], request["properties"]["speed"]["maximum"]),
+            (0.25, 4),
+        )
+        for code in ("audio_request_invalid", "audio_options_unsupported"):
+            self.assertIn(code, speech["description"])
+        part = schemas["AudioContentPart"]["properties"]["input_audio"]
+        self.assertEqual(part["properties"]["format"]["enum"], ["wav", "mp3"])
+        self.assertEqual(
+            schemas["ContentPart"]["discriminator"]["mapping"]["input_audio"],
+            "#/components/schemas/AudioContentPart",
+        )
+
+    def test_realtime_is_a_websocket_and_secrets_are_minted(self):
+        document = json.loads(generate.SOURCE.read_text())
+        self.assertEqual(
+            generate.REALTIME_PATHS,
+            {"/api/inference/v1/realtime", "/api/inference/v1/realtime/client_secrets"},
+        )
+        session = document["paths"]["/api/inference/v1/realtime"]["get"]
+        self.assertIn("101", session["responses"])
+        for code in (
+            "realtime_request_invalid",
+            "realtime_secret_invalid",
+            "realtime_unsupported",
+            "realtime_output_cap_exceeded",
+            "gateway-client-secret.",
+        ):
+            self.assertIn(code, session["description"])
+        mint = document["paths"]["/api/inference/v1/realtime/client_secrets"]["post"]
+        request = document["components"]["schemas"]["RealtimeClientSecretRequest"]
+        self.assertIs(request["additionalProperties"], False)
+        expires = request["properties"]["expires_in"]
+        self.assertEqual((expires["minimum"], expires["maximum"], expires["default"]), (10, 600, 60))
+        self.assertNotIn(
+            "#/components/parameters/IdempotencyKey",
+            [parameter["$ref"] for parameter in mint["parameters"]],
+        )
+
+    def test_the_realtime_session_must_switch_protocols(self):
+        document = json.loads(generate.SOURCE.read_text())
+        del document["paths"]["/api/inference/v1/realtime"]["get"]["responses"]["101"]
+        with self.assertRaises(AssertionError):
+            generate.validate(document)
+
+    def test_speech_must_answer_with_audio(self):
+        document = json.loads(generate.SOURCE.read_text())
+        content = document["paths"]["/api/inference/v1/audio/speech"]["post"]["responses"]["200"][
+            "content"
+        ]
+        content["application/json"] = {"schema": {"type": "object"}}
+        with self.assertRaises(AssertionError):
+            generate.validate(document)
+
 
 class SseContractTests(unittest.TestCase):
     @classmethod
@@ -211,7 +309,20 @@ class StableContractTests(unittest.TestCase):
     """
 
     STREAM = "/api/inference/v1/chat/completions/stream"
-    REQUESTS = {"ChatRequest", "Message", "EmbeddingRequest", "Tool", "ToolCallRequest"}
+    REQUESTS = {
+        "ChatRequest",
+        "Message",
+        "EmbeddingRequest",
+        "Tool",
+        "ToolCallRequest",
+        "TextContentPart",
+        "ImageContentPart",
+        "ImageGenerationRequest",
+        "AudioContentPart",
+        "TranscriptionRequest",
+        "SpeechRequest",
+        "RealtimeClientSecretRequest",
+    }
 
     @classmethod
     def setUpClass(cls):

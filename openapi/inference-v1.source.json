@@ -400,6 +400,127 @@
         }
       }
     },
+    "/api/inference/v1/images/generations": {
+      "post": {
+        "operationId": "imageGenerationsV1",
+        "description": "Images from a prompt (D-037), served with an `inference` key and returned as base64 only, never as URLs. `size` and `quality` are in the provider's own terms and must be ones the alias's route lists on every deployment it may reach; a request takes the first listed option matching whichever of them it names, and the route's default when it names neither. The reservation holds the prompt's input bound and the images: at the per-image price of the size and quality, or, where the route bills image output by tokens, `n` times the most output tokens one image may take, held in full (a budget that cannot hold it refuses the request with `quota_exceeded`). Settlement charges the images returned and the tokens the provider reports. A body outside the bounds is refused with `image_request_invalid` (422, the detail says which); a size or quality the route does not take, or a request a deployment's model cannot make as asked, with `image_options_unsupported` (422), before anything is held.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageGenerationRequest"
+              },
+              "examples": {
+                "basic": {
+                  "summary": "One image at the route's default size and quality",
+                  "value": {
+                    "model": "image-default",
+                    "prompt": "A lighthouse at dusk, watercolour"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Generated images",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageGenerationResponse"
+                },
+                "examples": {
+                  "completed": {
+                    "summary": "One generated image",
+                    "value": {
+                      "created": 1764547200,
+                      "model": "image-default",
+                      "data": [
+                        {
+                          "b64_json": "iVBORw0KGgo="
+                        }
+                      ],
+                      "usage": {
+                        "input_tokens": null,
+                        "output_tokens": null,
+                        "cached_input_tokens": null,
+                        "reasoning_tokens": null,
+                        "other_tokens": null,
+                        "images": 1,
+                        "quality": "exact",
+                        "completeness": "complete"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/inference/v1/files": {
       "post": {
         "operationId": "uploadFileV1",
@@ -849,6 +970,451 @@
           }
         }
       }
+    },
+    "/api/inference/v1/audio/transcriptions": {
+      "post": {
+        "operationId": "audioTranscriptionsV1",
+        "description": "Text from an audio clip (D-038), sent as a `multipart/form-data` form and served with an `inference` key; OpenAI and Azure OpenAI deployments (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`). The body may be up to 26 MiB whatever the gateway's usual inference body limit. The clip's duration is read from its file: exactly for WAV, MP3, FLAC and Ogg, and bounded by its size at 16 kbit/s for MP4 and WebM. Where the route prices by the second (Whisper) the reservation holds its seconds, rounded up; where it prices by tokens, the clip's audio tokens at 64 a second and the prompt's at the route's tokens per byte, and the transcript's output tokens (32 a second plus 256, no more than the deployment's output cap) in full. Settlement charges the seconds or tokens the provider reports, else the seconds measured. A form outside the bounds is refused with `audio_request_invalid` (422, the detail says which), before anything is held.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/TranscriptionRequest"
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "application/octet-stream, audio/*"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The transcript",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptionResponse"
+                },
+                "examples": {
+                  "completed": {
+                    "summary": "A Whisper transcript, priced by the second",
+                    "value": {
+                      "text": "Hello, world.",
+                      "usage": {
+                        "input_tokens": null,
+                        "output_tokens": null,
+                        "cached_input_tokens": null,
+                        "reasoning_tokens": null,
+                        "other_tokens": null,
+                        "audio_seconds": 3,
+                        "quality": "exact",
+                        "completeness": "complete"
+                      }
+                    }
+                  }
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "examples": {
+                  "text": {
+                    "summary": "`response_format` `text`",
+                    "value": "Hello, world."
+                  }
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/inference/v1/audio/speech": {
+      "post": {
+        "operationId": "audioSpeechV1",
+        "description": "Audio from text (D-038), served with an `inference` key; OpenAI and Azure OpenAI deployments (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) and Gemini speech models. The body is the audio in the format asked for, not streamed, and its usage is in `X-Gateway-Usage-*` headers. Where the route prices by the character (`tts-1`) the reservation holds the input's characters; where it prices by tokens, the input's and instructions' tokens at the route's tokens per byte and the audio's output tokens (16 a character plus 256, no more than the deployment's output cap) in full. Settlement charges the characters spoken or the tokens the provider reports. A body outside the bounds is refused with `audio_request_invalid` (422, the detail says which); a request a deployment cannot serve as asked (a Gemini deployment asked for a format other than `wav` or `pcm`, a `speed` or `instructions`) with `audio_options_unsupported` (422), before anything is held.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpeechRequest"
+              },
+              "examples": {
+                "basic": {
+                  "summary": "MP3 in one of OpenAI's voices",
+                  "value": {
+                    "model": "speech-default",
+                    "input": "Hello, world.",
+                    "voice": "alloy"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The audio",
+            "content": {
+              "audio/mpeg": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "audio/ogg": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "audio/aac": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "audio/flac": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              },
+              "audio/pcm": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "X-Gateway-Usage-Input-Tokens": {
+                "$ref": "#/components/headers/UsageInputTokens"
+              },
+              "X-Gateway-Usage-Output-Tokens": {
+                "$ref": "#/components/headers/UsageOutputTokens"
+              },
+              "X-Gateway-Usage-Audio-Output-Tokens": {
+                "$ref": "#/components/headers/UsageAudioOutputTokens"
+              },
+              "X-Gateway-Usage-Characters": {
+                "$ref": "#/components/headers/UsageCharacters"
+              },
+              "X-Gateway-Usage-Quality": {
+                "$ref": "#/components/headers/UsageQuality"
+              },
+              "X-Gateway-Usage-Completeness": {
+                "$ref": "#/components/headers/UsageCompleteness"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/inference/v1/realtime/client_secrets": {
+      "post": {
+        "operationId": "realtimeClientSecretsV1",
+        "description": "Mints a single-use secret a browser opens one realtime session with (D-039), since a browser cannot set headers on a WebSocket. Served with an `inference` key, which the secret is bound to with its service account, budgets and limits: revoking the key, or disabling its service account, invalidates its secrets. Bound to `model` and the end user too, and stored as its SHA-256 only. Nothing is held until the session opens. An alias with no realtime route is refused with `realtime_unsupported` (404); a `model` or `expires_in` out of bounds with `realtime_request_invalid` (400). Takes no `Idempotency-Key`: a retry mints another secret, and an unused one expires.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RealtimeClientSecretRequest"
+              },
+              "examples": {
+                "basic": {
+                  "summary": "A secret living two minutes",
+                  "value": {
+                    "model": "voice",
+                    "expires_in": 120
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The secret",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealtimeClientSecret"
+                },
+                "examples": {
+                  "basic": {
+                    "summary": "A secret for one session",
+                    "value": {
+                      "value": "gwrt_conformance_secret_example",
+                      "expires_at": 1796155260,
+                      "model": "voice"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/inference/v1/realtime": {
+      "get": {
+        "operationId": "realtimeV1",
+        "description": "Opens a realtime voice session (D-039): a WebSocket (an HTTP/1.1 upgrade, or an HTTP/2 extended CONNECT; HTTP/3 carries no WebSockets) relaying OpenAI Realtime events to an OpenAI or Azure OpenAI deployment. Authenticate with an `inference` key as a bearer, or, from a browser, with a client secret offered as the subprotocol `gateway-client-secret.<secret>` beside `realtime` (`model` may then be omitted; a secret for another alias is refused and stays unspent).\n\nThe session is one request against rate limits however many responses it has. Each response is held before it starts, at the route's output cap and the input the conversation holds (counted from the text and audio sent, at most the route's `max_input_tokens`), and settled at the usage its `response.done` reports; the next is held as soon as one settles. The gateway sets the session's `max_output_tokens` to the cap and refuses a `session.update` or `response.create` above it with an `error` event (`realtime_output_cap_exceeded`), as it does tools where the route takes none (`tools_unsupported`), an event that is not JSON (`realtime_event_invalid`) or one over 1 MiB (`realtime_event_too_large`); a refused event is not forwarded and the session goes on. When a budget or limit refuses the next response the client gets an `error` event with that problem code and a close with code 1008; the session ends with an `error` event (`realtime_session_expired`) and 1000 at the route's `max_session_seconds`, and with `provider_failure` and 1011 when the provider's socket fails. A response cut off by a disconnect settles as unknown and is reconciled. Traces keep transcripts and usage, never audio.\n\nBefore the upgrade, refusals are problems: not a WebSocket upgrade or no `model` (`realtime_request_invalid`, 400), no credential or a bad key (401), a spent, expired or mismatched client secret (`realtime_secret_invalid`, 401), an alias with no realtime route (`realtime_unsupported`, 404), and budgets, limits and provider failures as on every inference request.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          },
+          {}
+        ],
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "description": "The model alias, which must have a realtime route. Required with a key; with a client secret, the secret's alias.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "Sec-WebSocket-Protocol",
+            "in": "header",
+            "required": false,
+            "description": "`realtime`, and with a client secret `gateway-client-secret.<secret>` too.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols: the session is open. Events are OpenAI Realtime events as JSON text frames, both ways; the subprotocol `realtime` is selected where the client offered it."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -929,6 +1495,56 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 60
+        }
+      },
+      "UsageInputTokens": {
+        "description": "Speech (D-038): input tokens the provider reported; absent where none were.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "UsageOutputTokens": {
+        "description": "Speech (D-038): output tokens the provider reported; absent where none were.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "UsageAudioOutputTokens": {
+        "description": "Speech (D-038): of the output tokens, those that were audio.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "UsageCharacters": {
+        "description": "Speech (D-038): characters of `input` spoken.",
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "UsageQuality": {
+        "description": "Speech (D-038): the usage's quality, as `Usage.quality`.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "estimated",
+            "unknown"
+          ]
+        }
+      },
+      "UsageCompleteness": {
+        "description": "Speech (D-038): the usage's completeness, as `Usage.completeness`.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "partial",
+            "unavailable"
+          ]
         }
       }
     },
@@ -1227,11 +1843,23 @@
             ]
           },
           "content": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "maxLength": 131072
+            "description": "The message's text, or (user messages only) an array of content parts mixing text, images (D-036) and audio (D-038). Text-only parts are joined with newlines. An image is sent inline as a base64 `data:` URL; the gateway never fetches URLs. Only a model alias whose every deployment takes images accepts them; others refuse the request with `images_unsupported`. Audio is sent inline as base64 `input_audio`; only a model alias whose every deployment takes audio accepts it, others refuse the request with `audio_input_unsupported`.",
+            "oneOf": [
+              {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 131072
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/components/schemas/ContentPart"
+                }
+              }
+            ]
           },
           "tool_calls": {
             "type": "array",
@@ -1350,6 +1978,103 @@
           }
         }
       },
+      "ImageGenerationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "prompt"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32000,
+            "description": "At most 32,000 characters."
+          },
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "default": 1,
+            "description": "How many images. DALL\u00b7E 3 and Gemini image models make one per call."
+          },
+          "size": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "One the alias lists, in the provider's terms (`1024x1024`, `16:9`); the route's default when absent."
+          },
+          "quality": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "One the alias lists, in the provider's terms (`high`, `standard`, `2K`); the route's default when absent."
+          },
+          "output_format": {
+            "type": "string",
+            "enum": [
+              "png",
+              "jpeg",
+              "webp"
+            ],
+            "default": "png",
+            "description": "DALL\u00b7E, Gemini image models and Bedrock write PNG only; Imagen PNG or JPEG."
+          },
+          "user": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The end user, as OpenAI's `user` field; used where `Gateway-End-User` is not sent (D-028)."
+          }
+        }
+      },
+      "ImageGenerationResponse": {
+        "type": "object",
+        "required": [
+          "created",
+          "model",
+          "data"
+        ],
+        "properties": {
+          "created": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the images were made, in Unix seconds."
+          },
+          "model": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "b64_json"
+              ],
+              "properties": {
+                "b64_json": {
+                  "type": "string",
+                  "contentEncoding": "base64",
+                  "description": "The image, standard base64."
+                },
+                "revised_prompt": {
+                  "type": "string",
+                  "description": "The prompt the model drew from, where it rewrote the request's (DALL\u00b7E 3)."
+                }
+              }
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        }
+      },
       "Usage": {
         "type": "object",
         "properties": {
@@ -1382,6 +2107,31 @@
               "integer",
               "null"
             ]
+          },
+          "images": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Image generation only (D-037): the images returned. Absent on every other operation."
+          },
+          "audio_input_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Of `input_tokens`, those that were audio (D-038). Absent where none were counted."
+          },
+          "audio_output_tokens": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Of `output_tokens`, those that were audio (D-038): speech from a model priced by tokens. Absent where none were counted."
+          },
+          "audio_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Transcription only (D-038): seconds of audio heard, rounded up; the provider's count, else the gateway's measure of the clip. Absent on other operations."
+          },
+          "characters": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Speech only (D-038): characters of `input` spoken, as the gateway counts them (Unicode scalar values). Absent on other operations."
           },
           "quality": {
             "type": "string",
@@ -2314,6 +3064,301 @@
             }
           }
         ]
+      },
+      "ContentPart": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TextContentPart"
+          },
+          {
+            "$ref": "#/components/schemas/ImageContentPart"
+          },
+          {
+            "$ref": "#/components/schemas/AudioContentPart"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "text": "#/components/schemas/TextContentPart",
+            "image_url": "#/components/schemas/ImageContentPart",
+            "input_audio": "#/components/schemas/AudioContentPart"
+          }
+        }
+      },
+      "TextContentPart": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "text"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "text"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "ImageContentPart": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "image_url"
+        ],
+        "description": "An image: PNG, JPEG, GIF or WebP, at most 3.75 MB decoded and 8,000 pixels on a side, at most 20 per request. User messages only. It is reserved against the most any provider counts for it (at most 48,169 tokens: gpt-4o-mini's tile count, or 2,833 at `low` detail; or one token per 512 pixels plus 2,560 where larger) and settled at what the provider reports.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "image_url"
+          },
+          "image_url": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "url"
+            ],
+            "properties": {
+              "url": {
+                "type": "string",
+                "pattern": "^data:image/(png|jpeg|jpg|gif|webp);base64,",
+                "description": "A base64 `data:` URL. The declared type must match the image's bytes."
+              },
+              "detail": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "low",
+                  "high"
+                ],
+                "description": "OpenAI-family providers' image detail; others ignore it."
+              }
+            }
+          }
+        }
+      },
+      "AudioContentPart": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "input_audio"
+        ],
+        "description": "An audio clip (D-038): base64 WAV or MP3, at most 25 MB decoded, at most 4 per request. User messages only. Its duration is read from the file (a clip that is truncated or not the format named is refused with `chat_content_invalid`), and it is reserved against at 64 tokens a second, twice the most any provider counts (Gemini 32 a second; OpenAI about 10), and settled on what the provider reports. Only a model alias whose every deployment takes audio accepts it; others refuse the request with `audio_input_unsupported`.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "input_audio"
+          },
+          "input_audio": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "data",
+              "format"
+            ],
+            "properties": {
+              "data": {
+                "type": "string",
+                "contentEncoding": "base64",
+                "description": "The clip, base64 (no `data:` prefix)."
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "wav",
+                  "mp3"
+                ],
+                "description": "Must match the clip's bytes."
+              }
+            }
+          }
+        }
+      },
+      "TranscriptionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "model"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "description": "The audio: FLAC, MP3, MP4 (M4A), Ogg, WAV or WebM, at most 25 MB, recognised by its bytes (its file name and part type are ignored)."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "language": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16,
+            "pattern": "^[A-Za-z0-9-]+$",
+            "description": "The language spoken, as an ISO-639-1 code such as `en`."
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Text to guide the transcript's style or vocabulary; at most 4,096 characters."
+          },
+          "temperature": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "text"
+            ],
+            "default": "json",
+            "description": "`json` returns the transcript and its usage; `text` the transcript alone, as `text/plain`."
+          },
+          "user": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The end user, OpenAI's `user` field; used where `Gateway-End-User` is not sent (D-028)."
+          }
+        }
+      },
+      "TranscriptionResponse": {
+        "type": "object",
+        "required": [
+          "text",
+          "usage"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Usage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SpeechRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "input",
+          "voice"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "The text to speak; at most 4,096 characters."
+          },
+          "voice": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "A voice of the provider's (`alloy`, `nova` for OpenAI; `Kore`, `Puck` for Gemini)."
+          },
+          "instructions": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "How to speak (`gpt-4o-mini-tts` only; Gemini deployments refuse it, say how to speak in `input` instead)."
+          },
+          "speed": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 4,
+            "description": "OpenAI only; Gemini deployments refuse it."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": [
+              "mp3",
+              "opus",
+              "aac",
+              "flac",
+              "wav",
+              "pcm"
+            ],
+            "default": "mp3",
+            "description": "Gemini deployments return `wav` or `pcm` only (24 kHz 16-bit mono); `pcm` is raw samples, little-endian."
+          },
+          "user": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The end user, OpenAI's `user` field; used where `Gateway-End-User` is not sent (D-028)."
+          }
+        }
+      },
+      "RealtimeClientSecretRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600,
+            "default": 60,
+            "description": "Seconds until the secret expires, if unused."
+          },
+          "user": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The end user the session is for, OpenAI's `user` field; used where `Gateway-End-User` is not sent (D-028)."
+          }
+        }
+      },
+      "RealtimeClientSecret": {
+        "type": "object",
+        "required": [
+          "value",
+          "expires_at",
+          "model"
+        ],
+        "properties": {
+          "value": {
+            "type": "string",
+            "description": "The secret (`gwrt_\u2026`), shown once. Offer it as the WebSocket subprotocol `gateway-client-secret.<value>` beside `realtime`."
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "When the secret expires unused, in Unix seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model alias it is bound to."
+          }
+        }
       }
     }
   }

@@ -51,6 +51,20 @@ pub struct CapabilityView {
     pub reasoning_allowance_tokens: i32,
     /// Whether the deployment takes function tools (D-032).
     pub tools: bool,
+    /// Whether the deployment takes images in chat (D-036).
+    pub images: bool,
+    /// The sizes and qualities an image generation deployment takes
+    /// (D-037); absent elsewhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// Whether the deployment takes audio in chat (D-038); left out when
+    /// not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub audio_input: bool,
+    /// A realtime deployment's session limits (D-039), where set; absent
+    /// elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<crate::domain::catalog::RealtimeLimits>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -65,6 +79,25 @@ pub struct PriceView {
     pub source: String,
     pub source_version: String,
     pub confidence: String,
+    /// An image generation deployment's per-image prices (D-037); absent
+    /// where it is priced by tokens and elsewhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// The audio prices (D-038), each left out when zero: audio input
+    /// tokens, audio output tokens, a second of audio transcribed and a
+    /// character spoken.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub audio_input_minor_per_token: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub audio_output_minor_per_token: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub minor_per_second: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub minor_per_character: i64,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// One operation a deployment is catalogued for. Capability and price are

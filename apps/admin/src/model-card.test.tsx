@@ -240,6 +240,23 @@ describe('model card', () => {
     expect(row.textContent).toContain('Deprecating');
   });
 
+  it('shows a realtime deployment’s session limits', async () => {
+    card = {
+      ...fullCard,
+      deployments: [{
+        ...fullCard.deployments[1],
+        operations: [
+          { operation: 'realtime', max_input_bytes: 4096, max_output_tokens: 4096, tools: true, realtime: { max_session_seconds: 1800, max_input_tokens: 32_768 }, price: price(400) },
+        ],
+      }],
+    };
+    await render(cardPath(MODEL));
+    const sessions = container.querySelector('ul[aria-label$="realtime sessions"]')!;
+    expect(sessions.textContent).toContain('responses up to 4,096 tokens');
+    expect(sessions.textContent).toContain('Sessions up to 30 min; each response reads up to 32,768 tokens');
+    expect(sessions.textContent).toContain('Takes function tools');
+  });
+
   it('shows the organization evaluations as its own', async () => {
     await render(cardPath(MODEL));
     const table = container.querySelector('table[aria-label="Organization evaluations of this model"]');

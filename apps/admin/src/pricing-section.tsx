@@ -13,7 +13,7 @@ import {
   type PriceSource,
 } from './api';
 import { perMillion } from './add-provider-form';
-import { billableFields, overrideBadge, overrideInput, overridePrices, priceFieldLabels, revocable, sourceStatus, type OverrideErrors, type OverrideForm } from './pricing-model';
+import { billableFields, overrideBadge, pricedPerImage, pricedWithAudio, overrideInput, overridePrices, priceFieldLabels, revocable, sourceStatus, type OverrideErrors, type OverrideForm } from './pricing-model';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { everyPage, useCollection } from './use-collection';
 import { DataTable, type Column } from './data-table';
@@ -22,7 +22,7 @@ import { MoreHint, SectionSwitcher, useSectionView } from './section-views';
 import { Button, DataCell, Dialog, EmptyState, FormField, LoadMore, Select, TextArea, TextInput, formatDate, RadioOption, Badge, Message, CheckOption } from './ui';
 
 type Props = SignIn & { organizationId: string; canChange: boolean };
-const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streamed chat (this release routes it apart)', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' };
+const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streamed chat (this release routes it apart)', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 const problemOf = (caught: unknown, fallback: string): ApiProblem => (caught as { problem?: ApiProblem }).problem ?? loadFailed(fallback);
 
 /** Whether prices follow their sources: on (the default), the gateway adopts
@@ -497,9 +497,12 @@ function OverrideDialog({ organizationId, onClose, onCreated, ...signIn }: SignI
     set({ deployment: name, operation, currency: chosen?.operations.find(op => op.price)?.price?.currency ?? form.currency, prices: {} });
   };
   const built = overrideInput(form, deployment?.family ?? null);
+  const perImage = pricedPerImage(deployment, form.operation);
+  const withAudio = pricedWithAudio(deployment, form.operation);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (perImage || withAudio) return;
     if ('errors' in built) {
       setErrors(built.errors);
       return;
@@ -561,12 +564,23 @@ function OverrideDialog({ organizationId, onClose, onCreated, ...signIn }: SignI
           <FormField label="Reason" htmlFor="override-reason" hint="Recorded with the override and in the audit log." error={errors.reason}>
             <TextArea id="override-reason" rows={2} maxLength={1024} value={form.reason} onChange={event => set({ reason: event.target.value })} />
           </FormField>
+          {perImage && (
+            <Message kind="warning" title="Priced per image">
+              This deployment’s image generation is priced per image, which an override cannot replace. Change its per-image prices with Edit on the deployment, in a new release.
+            </Message>
+          )}
+          {withAudio && !perImage && (
+            <Message kind="warning" title="Has audio prices">
+              This deployment’s price for the operation has audio prices (per minute, per character or by audio token), which an override cannot replace. Change them with Edit on the deployment, in a new release.
+            </Message>
+          )}
+          {form.operation === 'image_generation' && !perImage && <p className="cds--form__helper-text">Image generation priced by tokens: input is the prompt, output the images’ tokens.</p>}
           {'rounded' in built && built.rounded && <p className="cds--form__helper-text" role="status">A price is finer than the catalog can store, so it is rounded up and the override is marked conservative.</p>}
         </fieldset>
         <ActionError problem={problem} action="add price overrides" {...signIn} />
         <div className="dialog-actions">
           <Button variant="ghost" type="button" onClick={onClose} disabled={submitting}>Cancel</Button>
-          <Button type="submit" loading={submitting}>Add override</Button>
+          <Button type="submit" loading={submitting} disabled={perImage || withAudio}>Add override</Button>
         </div>
       </form>
     </Dialog>

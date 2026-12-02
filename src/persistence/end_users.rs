@@ -209,6 +209,9 @@ pub(crate) enum RateDemand {
     /// A batch: one request, refused while the user's tokens for the minute
     /// are used up; its lines are not counted.
     Batch,
+    /// A realtime session's next response (D-039): the session was admitted
+    /// as one request when it opened, so only its tokens are asked.
+    Continuation { min_tokens: u64 },
 }
 
 /// Apply the plan's rate limits to a new admission of `admission`'s user,
@@ -238,14 +241,17 @@ pub(crate) async fn check_rate(
         .fetch_one(&mut *conn)
         .await?;
     // The user's requests in flight, as a policy's `max_concurrent` counts
-    // them: single requests reserved or claimed, a batch's lines not. Read
+    // them: single requests reserved or claimed, a batch's lines not, and a
+    // realtime session once (its own reservation, not its responses'). Read
     // up to the limit only, with the user's row locked.
-    if let Some(limit) = limits.max_concurrent {
+    let continuation = matches!(demand, RateDemand::Continuation { .. });
+    if let Some(limit) = limits.max_concurrent.filter(|_| !continuation) {
         let in_flight: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM (
                  SELECT 1 FROM gateway.accounting_reservation
                  WHERE end_user_id = $1 AND batch_id IS NULL
                    AND state IN ('reserved', 'claimed')
+                   AND COALESCE(realtime_response, 0) = 0
                  LIMIT $2) AS flight",
         )
         .bind(admission.end_user_id)
@@ -256,7 +262,7 @@ pub(crate) async fn check_rate(
             return Err(refuse(EndUserRateLimitKind::Concurrency, Some(1)));
         }
     }
-    if let Some(limit) = limits.requests_per_minute {
+    if let Some(limit) = limits.requests_per_minute.filter(|_| !continuation) {
         // The `limit`-th newest admission in the window: while it exists the
         // user is at their limit, and it leaves the window first among those
         // that matter. A batch is one admission (its lines' earliest); a
@@ -266,6 +272,7 @@ pub(crate) async fn check_rate(
                                     - $4::timestamptz)::float8
              FROM (SELECT created_at AS admitted_at FROM gateway.accounting_reservation
                    WHERE end_user_id = $1 AND batch_id IS NULL AND failover_of IS NULL
+                     AND COALESCE(realtime_response, 0) = 0
                      AND created_at > $4::timestamptz - make_interval(secs => $2)
                    UNION ALL
                    SELECT min(created_at) FROM gateway.accounting_reservation
@@ -292,7 +299,7 @@ pub(crate) async fn check_rate(
         return Ok(None);
     };
     let needed = match demand {
-        RateDemand::Request { min_tokens } => min_tokens,
+        RateDemand::Request { min_tokens } | RateDemand::Continuation { min_tokens } => min_tokens,
         RateDemand::Batch => 1,
     };
     let limit = u64::from(limit);

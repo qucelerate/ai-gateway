@@ -33,4 +33,24 @@ struct gw_embedding_request {
     yyjson_mut_val *inputs;
 };
 
+struct gw_image_request {
+    yyjson_mut_doc *doc;
+};
+
+struct gw_transcription_request {
+    char *model;
+    unsigned char *data; /* the clip, at least one byte allocated */
+    size_t length;
+    char *filename;
+    char *language;
+    char *prompt;
+    char *user;
+    bool has_temperature;
+    double temperature;
+};
+
+struct gw_speech_request {
+    yyjson_mut_doc *doc;
+};
+
 #endif

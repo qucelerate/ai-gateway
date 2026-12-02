@@ -121,6 +121,22 @@ describe('playground inference calls', () => {
     expect(estimateCost(usage, null)).toBeNull();
     expect(estimateCost(null, price)).toBeNull();
   });
+
+  it('charges audio tokens at their own price, and seconds and characters by the unit (D-038)', () => {
+    const price: CatalogPrice = {
+      id: 'p', currency: 'USD', input_minor_per_token: 100, output_minor_per_token: 400, cached_input_minor_per_token: 10,
+      reasoning_minor_per_token: 0, other_minor_per_token: 0, source: 'list', source_version: '1', confidence: 'known',
+      audio_input_minor_per_token: 1000,
+    };
+    // Of the 8 uncached input tokens, 5 were audio; audio output has no
+    // price of its own, so bills as output.
+    expect(estimateCost({ ...usage, audio_input_tokens: 5, audio_output_tokens: 3 }, price)).toBe(3 * 100 + 5 * 1000 + 2 * 10 + 4 * 400);
+    // More audio than uncached input is held to it.
+    expect(estimateCost({ ...usage, audio_input_tokens: 50 }, price)).toBe(8 * 1000 + 4 * 400 + 2 * 10);
+    const units: CatalogPrice = { ...price, input_minor_per_token: 0, output_minor_per_token: 0, minor_per_second: 100, minor_per_character: 7 };
+    expect(estimateCost({ input_tokens: 0, output_tokens: 0, audio_seconds: 61 }, units)).toBe(6100);
+    expect(estimateCost({ input_tokens: 0, output_tokens: 0, characters: 13 }, units)).toBe(91);
+  });
 });
 
 describe('playground tool calls', () => {

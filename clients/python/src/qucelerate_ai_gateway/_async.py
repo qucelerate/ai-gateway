@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any, AsyncIterator, Awaitable, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union,
+)
 
 import httpx
 
 from . import _base
 from ._client import _decode
 from ._errors import TransportError
-from ._types import Batch, BatchList, ChatResponse, EmbeddingResponse, FileObject, MessageLike, StreamEvent, ToolChoice, ToolLike
+from ._types import (
+    Batch, BatchList, ChatResponse, EmbeddingResponse, FileObject, ImageGenerationResponse, MessageLike,
+    RealtimeClientSecret, SpeechResponse, StreamEvent, ToolChoice, ToolLike, TranscriptionResponse,
+)
 
 
 class AsyncClient:
@@ -80,6 +85,75 @@ class AsyncClient:
         )
         return _decode(EmbeddingResponse.from_dict, response, content)
 
+    async def image_generations(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        n: Optional[int] = None,
+        size: Optional[str] = None,
+        quality: Optional[str] = None,
+        output_format: Optional[str] = None,
+        user: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> ImageGenerationResponse:
+        body = _base.image_body(model, prompt, n, size, quality, output_format, user)
+        response, content = await self._send(
+            _base.IMAGES_PATH, body, idempotency_key, request_id, stream=False
+        )
+        return _decode(ImageGenerationResponse.from_dict, response, content)
+
+    async def audio_transcriptions(
+        self,
+        model: str,
+        file: _base.AudioFile,
+        *,
+        filename: Optional[str] = None,
+        language: Optional[str] = None,
+        prompt: Optional[str] = None,
+        temperature: Optional[float] = None,
+        user: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> TranscriptionResponse:
+        """Transcribe an audio clip (D-038): FLAC, MP3, MP4 (M4A), Ogg, WAV
+        or WebM, at most 25 MB, recognised by its bytes. `file` is the clip's
+        bytes, a path, or a binary file object; it is sent as is, as a
+        multipart form built once, so a retry resends the identical form.
+        `filename` defaults to the path's or file object's base name, else
+        ``audio``. `language` is an ISO-639-1 code such as ``en``;
+        `prompt` guides the transcript's style or vocabulary; `temperature` is
+        0 to 1; `user` names the end user (D-028). None leaves an option out."""
+        data, name = _base.read_audio(file, filename)
+        form = _base.transcription_form(model, data, name, language, prompt, temperature, user)
+        response, content = await self._send(_base.TRANSCRIPTIONS_PATH, form, idempotency_key, request_id, stream=False)
+        return _decode(TranscriptionResponse.from_dict, response, content)
+
+    async def audio_speech(
+        self,
+        model: str,
+        input: str,
+        voice: str,
+        *,
+        instructions: Optional[str] = None,
+        speed: Optional[float] = None,
+        response_format: Optional[str] = None,
+        user: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> SpeechResponse:
+        """Speak `input` (1 to 4,096 characters) in `voice` (D-038).
+        `instructions` says how to speak and `speed` is 0.25 to 4 (OpenAI
+        only); `response_format` is ``mp3`` (the default), ``opus``, ``aac``,
+        ``flac``, ``wav`` or ``pcm``. Returns the audio bytes as the gateway
+        sent them, with their Content-Type and usage from the response
+        headers. `user` names the end user (D-028)."""
+        body = _base.speech_body(model, input, voice, instructions, speed, response_format, user)
+        response, content = await self._send(_base.SPEECH_PATH, body, idempotency_key, request_id, stream=False)
+        return SpeechResponse(content, response.headers.get("content-type"), _base.speech_usage(response.headers),
+                              response.headers.get("x-request-id"))
+
     async def chat_stream(
         self,
         model: str,
@@ -98,6 +172,43 @@ class AsyncClient:
         body = _base.chat_body(model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls)
         response, _ = await self._send(_base.STREAM_PATH, body, idempotency_key, request_id, stream=True)
         return AsyncChatStream(response)
+
+    async def realtime_client_secret(
+        self,
+        model: str,
+        *,
+        expires_in: Optional[int] = None,
+        user: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> RealtimeClientSecret:
+        """Mint a single-use client secret that opens one realtime session on
+        the alias `model` (D-039), for a browser, which cannot set headers on
+        a WebSocket. `expires_in` is 10 to 600 seconds (None: the gateway's
+        60); `user` names the end user (D-028). Takes no Idempotency-Key: it
+        is retried only when the gateway refused it before doing anything,
+        and a retried mint only makes another secret. An alias with no
+        realtime route raises ProblemError ``realtime_unsupported``."""
+        response, body = await self._plain(
+            "POST", _base.REALTIME_CLIENT_SECRETS_PATH, None, request_id, write=False,
+            json=_base.realtime_secret_body(model, expires_in, user),
+        )
+        return _decode(RealtimeClientSecret.from_dict, response, body)
+
+    def realtime_url(self, model: str) -> str:
+        """The realtime session's WebSocket URL for the alias `model`: the
+        base URL with https as wss (http as ws)."""
+        return _base.realtime_url(self._settings, model)
+
+    def realtime_headers(self) -> Dict[str, str]:
+        """The headers a server opens a realtime session with: the API key as
+        ``Authorization: Bearer``. A browser uses a client secret instead."""
+        return _base.realtime_headers(self._settings)
+
+    @staticmethod
+    def realtime_subprotocols(secret: str) -> List[str]:
+        """The subprotocols that open a session with a client secret:
+        ``["realtime", "gateway-client-secret.<secret>"]``."""
+        return _base.realtime_subprotocols(secret)
 
     async def upload_batch_file(self, content: bytes, *, filename: str = "batch.jsonl", request_id: Optional[str] = None) -> FileObject:
         """Upload a batch input file: JSONL, one request per line, each
@@ -192,7 +303,7 @@ class AsyncClient:
     async def _send(
         self,
         path: str,
-        body: Mapping[str, Any],
+        body: Union[Mapping[str, Any], _base.Form],
         idempotency_key: Optional[str],
         request_id: Optional[str],
         *,

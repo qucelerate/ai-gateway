@@ -16,16 +16,21 @@
 //! ```
 //!
 //! The client is a transport wrapper: authorization, budgets, routing and
-//! settlement stay on the gateway. Every call sends an `Idempotency-Key`
-//! (generated unless you pass one) and retries automatically only when the
+//! settlement stay on the gateway. Every inference call sends an
+//! `Idempotency-Key` (generated unless you pass one) and retries automatically only when the
 //! gateway refused the request before reserving anything; see
 //! [`ClientBuilder::max_retries`].
 
 mod client;
 mod error;
+mod realtime;
 mod sse;
 mod types;
 
 pub use client::{ChatStream, Client, ClientBuilder, RequestOptions};
 pub use error::{Error, Problem};
+pub use realtime::{
+    CLIENT_SECRET_SUBPROTOCOL_PREFIX, REALTIME_SUBPROTOCOL, RealtimeClientSecret,
+    realtime_subprotocols,
+};
 pub use types::*;

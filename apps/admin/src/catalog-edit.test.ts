@@ -12,6 +12,7 @@ import {
   removeDeployment,
   removeProvider,
   takesToolsFlag,
+  takesToolsOption,
   editRoute,
   routableDeployments,
   routeEntries,
@@ -105,8 +106,25 @@ describe('catalog edits', () => {
       limits: { maxInputBytes: '4096', maxOutputTokens: '32', reservationTtlSeconds: '17' },
       price: { input: '2.5', output: '10', cachedInput: '1.25' },
       tools: false,
+      images: false,
+      audioInput: false,
+      audio: { audioInput: '', audioOutput: '', perMinute: '', perMillionCharacters: '' },
     });
     expect(operationForms(manifest(), 'gone')).toEqual([]);
+  });
+
+  it('turns images on and off for chat, leaving the flag out when off', () => {
+    const original = operationForms(manifest(), 'gpt');
+    const forms = structuredClone(original);
+    forms[0].images = true;
+    const on = applied(editDeployment('gpt', original, forms, now));
+    expect(on.deployments[0].capabilities[0]).toEqual({ ...capability('chat'), images: true });
+    expect(operationForms(on, 'gpt')[0].images).toBe(true);
+    expect(operationForms(on, 'gpt')[0].tools).toBe(false);
+    const back = structuredClone(operationForms(on, 'gpt'));
+    back[0].images = false;
+    const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
+    expect('images' in off.deployments[0].capabilities[0]).toBe(false);
   });
 
   it('turns tool calling on and off for chat, leaving the flag out when off', () => {
@@ -137,6 +155,33 @@ describe('catalog edits', () => {
     expect(on.deployments[0].capabilities.map(item => [item.operation, item.tools === true])).toEqual([['chat', false], ['chat_stream', false], ['chat_batch', true]]);
     expect(takesToolsFlag('chat_batch')).toBe(true);
     expect(takesToolsFlag('embeddings_batch')).toBe(false);
+  });
+
+  it('edits a realtime capability’s session limits and tools, leaving defaults out (D-039)', () => {
+    const base = manifest();
+    base.deployments.push({ name: 'rt', model: 'gpt-realtime', location: null, adapter_instance_key: 'openai-main', capabilities: [{ ...capability('chat'), operation: 'realtime', max_output_tokens: 4096 }] });
+    base.prices.push({ ...price('rt', 'chat', 400), operation: 'realtime', output_minor_per_token: 1600, audio_input_minor_per_token: 3200, audio_output_minor_per_token: 6400 });
+    const original = operationForms(base, 'rt');
+    expect(original[0]).toMatchObject({ operation: 'realtime', tools: false, realtime: { sessionMinutes: '', inputTokens: '' } });
+    expect(takesToolsOption('realtime')).toBe(true);
+    expect(takesToolsFlag('realtime')).toBe(false);
+    expect(operationProblem({ ...original[0], realtime: { sessionMinutes: '0', inputTokens: '' } })).toMatch(/longest session/);
+    expect(operationProblem({ ...original[0], realtime: { sessionMinutes: '', inputTokens: '2000001' } })).toMatch(/Input per response/);
+    const forms = structuredClone(original);
+    forms[0].tools = true;
+    forms[0].realtime = { sessionMinutes: '15', inputTokens: '16000' };
+    const on = editDeployment('rt', original, forms, now)(base);
+    if ('problem' in on) throw new Error(on.problem);
+    const [edited] = on.deployments.find(item => item.name === 'rt')!.capabilities;
+    expect(edited).toMatchObject({ tools: true, realtime: { max_session_seconds: 900, max_input_tokens: 16000 } });
+    expect(operationForms(on, 'rt')[0].realtime).toEqual({ sessionMinutes: '15', inputTokens: '16000' });
+    const back = structuredClone(operationForms(on, 'rt'));
+    back[0].realtime = { sessionMinutes: '', inputTokens: '' };
+    const off = editDeployment('rt', operationForms(on, 'rt'), back, now)(on);
+    if ('problem' in off) throw new Error(off.problem);
+    expect('realtime' in off.deployments.find(item => item.name === 'rt')!.capabilities[0]).toBe(false);
+    // Other operations have no limits to edit.
+    expect(operationForms(base, 'gpt')[0].realtime).toBeUndefined();
   });
 
   it('checks limits and prices', () => {
@@ -320,5 +365,141 @@ describe('routes over several deployments', () => {
     if ('problem' in changed) throw new Error(changed.problem);
     const stale = editRoute('fast', 'chat', opened, opened.map(entry => ({ ...entry, weight: '5' })), now)(changed);
     expect(stale).toEqual({ problem: 'The routing of fast changed since this dialog opened. Close it and open it again to see the change.' });
+  });
+
+  describe('image generation', () => {
+    const imageManifest = (): CatalogManifest => {
+      const base = manifest();
+      base.deployments.push({
+        name: 'dalle', model: 'dall-e-3', location: null, adapter_instance_key: 'openai-main',
+        capabilities: [{ ...capability('chat'), operation: 'image_generation', image_options: [{ size: '1024x1024', quality: 'standard' }, { size: '1024x1792', quality: 'hd' }] }],
+      });
+      base.prices.push({
+        ...price('dalle', 'chat', 5, { output_minor_per_token: 0 }), operation: 'image_generation',
+        image_prices: [{ size: '1024x1024', quality: 'standard', minor_per_image: 4_000_000 }, { size: '1024x1792', quality: 'hd', minor_per_image: 12_000_000 }],
+      });
+      base.routes.push({ alias: 'draw', operation: 'image_generation', deployment: 'dalle' });
+      return base;
+    };
+
+    it('reads the options and per-image prices into the form', () => {
+      const [form] = operationForms(imageManifest(), 'dalle');
+      expect(form.imagePricing).toBe('per_image');
+      expect(form.imageOptions).toEqual([
+        { size: '1024x1024', quality: 'standard', outputTokens: '', price: '0.04' },
+        { size: '1024x1792', quality: 'hd', outputTokens: '', price: '0.12' },
+      ]);
+    });
+
+    it('writes an edited option and price, and leaves the release untouched otherwise', () => {
+      const base = imageManifest();
+      const original = operationForms(base, 'dalle');
+      expect(editDeployment('dalle', original, original, now)(structuredClone(base))).toEqual({ problem: 'Nothing was changed.' });
+      const forms = structuredClone(original);
+      forms[0].imageOptions![1] = { size: '1792x1024', quality: 'hd', outputTokens: '', price: '0.08' };
+      const edited = editDeployment('dalle', original, forms, now)(structuredClone(base));
+      if ('problem' in edited) throw new Error(edited.problem);
+      expect(edited.deployments.at(-1)!.capabilities[0].image_options).toEqual([{ size: '1024x1024', quality: 'standard' }, { size: '1792x1024', quality: 'hd' }]);
+      const written = edited.prices.find(item => item.deployment === 'dalle')!;
+      expect(written.image_prices).toEqual([
+        { size: '1024x1024', quality: 'standard', minor_per_image: 4_000_000 },
+        { size: '1792x1024', quality: 'hd', minor_per_image: 8_000_000 },
+      ]);
+      // Token prices were not edited and stay as they were.
+      expect(written.input_minor_per_token).toBe(5);
+    });
+
+    it('switches to token pricing: bounds every option, drops the per-image prices', () => {
+      const base = imageManifest();
+      const original = operationForms(base, 'dalle');
+      const forms = structuredClone(original);
+      forms[0].imagePricing = 'tokens';
+      forms[0].imageOptions = forms[0].imageOptions!.map(option => ({ ...option, outputTokens: '4160' }));
+      // Priced by tokens, output must cost something.
+      expect(editDeployment('dalle', original, forms, now)(structuredClone(base))).toEqual({ problem: 'image_generation: Priced by tokens, the output price must be above 0.' });
+      forms[0].price.output = '40';
+      const edited = editDeployment('dalle', original, forms, now)(structuredClone(base));
+      if ('problem' in edited) throw new Error(edited.problem);
+      const written = edited.prices.find(item => item.deployment === 'dalle')!;
+      expect('image_prices' in written).toBe(false);
+      expect(written.output_minor_per_token).toBe(4000);
+      expect(edited.deployments.at(-1)!.capabilities[0].image_options).toEqual([
+        { size: '1024x1024', quality: 'standard', output_tokens: 4160 },
+        { size: '1024x1792', quality: 'hd', output_tokens: 4160 },
+      ]);
+    });
+
+    it('refuses options the catalog would refuse, before the release is sent', () => {
+      const base = imageManifest();
+      const original = operationForms(base, 'dalle');
+      const forms = structuredClone(original);
+      forms[0].imageOptions![1] = { ...forms[0].imageOptions![0] };
+      expect(operationProblem(forms[0])).toBe('Option 2: 1024x1024 at standard is listed twice.');
+      expect(editDeployment('dalle', original, forms, now)(structuredClone(base))).toEqual({ problem: 'image_generation: Option 2: 1024x1024 at standard is listed twice.' });
+    });
+  });
+
+  describe('audio (D-038)', () => {
+    const audioManifest = (): CatalogManifest => {
+      const base = manifest();
+      base.deployments.push({
+        name: 'whisper', model: 'whisper-1', location: null, adapter_instance_key: 'openai-main',
+        capabilities: [{ ...capability('chat'), operation: 'transcription' }],
+      });
+      base.prices.push({ ...price('whisper', 'chat', 0, { output_minor_per_token: 0 }), operation: 'transcription', minor_per_second: 10_000 });
+      return base;
+    };
+
+    it('turns audio input on for chat where the family hears it, and never on Anthropic', () => {
+      const original = operationForms(manifest(), 'gpt');
+      const forms = structuredClone(original);
+      forms[0].audioInput = true;
+      const on = applied(editDeployment('gpt', original, forms, now));
+      expect(on.deployments[0].capabilities[0]).toEqual({ ...capability('chat'), audio_input: true });
+      expect(operationForms(on, 'gpt')[0].audioInput).toBe(true);
+      const back = structuredClone(operationForms(on, 'gpt'));
+      back[0].audioInput = false;
+      const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
+      expect('audio_input' in off.deployments[0].capabilities[0]).toBe(false);
+
+      const claude = operationForms(manifest(), 'claude');
+      const hearing = structuredClone(claude);
+      hearing[0].audioInput = true;
+      expect(editDeployment('claude', claude, hearing, now)(manifest())).toEqual({ problem: "claude cannot take audio: its provider's API hears none." });
+    });
+
+    it('reads a per-second price as per minute, and writes an edit back per second', () => {
+      const base = audioManifest();
+      const original = operationForms(base, 'whisper');
+      expect(original[0].audio).toEqual({ audioInput: '', audioOutput: '', perMinute: '0.006', perMillionCharacters: '' });
+      const forms = structuredClone(original);
+      forms[0].audio!.perMinute = '0.012';
+      const edited = applied(() => editDeployment('whisper', original, forms, now)(structuredClone(base)));
+      const written = edited.prices.find(item => item.deployment === 'whisper')!;
+      expect(written.minor_per_second).toBe(20_000);
+      expect(written.input_minor_per_token).toBe(0);
+    });
+
+    it('prices chat audio input tokens, leaving the field out at zero', () => {
+      const original = operationForms(manifest(), 'gpt');
+      const forms = structuredClone(original);
+      forms[0].audio!.audioInput = '40';
+      const edited = applied(editDeployment('gpt', original, forms, now));
+      expect(edited.prices[0].audio_input_minor_per_token).toBe(4000);
+      const back = structuredClone(operationForms(edited, 'gpt'));
+      back[0].audio!.audioInput = '';
+      const cleared = applied(editDeployment('gpt', operationForms(edited, 'gpt'), back, now));
+      expect('audio_input_minor_per_token' in cleared.prices[0]).toBe(false);
+    });
+
+    it('refuses an unpriced transcription and a price that is not one', () => {
+      const base = audioManifest();
+      const original = operationForms(base, 'whisper');
+      const forms = structuredClone(original);
+      forms[0].audio!.perMinute = '';
+      expect(operationProblem(forms[0])).toBe('Price the transcription: per minute of audio, or by input or audio input tokens.');
+      forms[0].audio!.perMinute = 'cheap';
+      expect(operationProblem(forms[0])).toBe('Enter the price per minute of audio, like 0.006, or leave it blank.');
+    });
   });
 });

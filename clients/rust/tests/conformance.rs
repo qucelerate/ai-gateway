@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use qucelerate_ai_gateway::{ChatRequest, Client, EmbeddingRequest, Error, RequestOptions};
+use qucelerate_ai_gateway::{
+    ChatRequest, Client, EmbeddingRequest, Error, ImageGenerationRequest, RequestOptions,
+    SpeechRequest, TranscriptionRequest,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -87,6 +90,11 @@ async fn serve(responses: Vec<Value>) -> (String, Arc<Mutex<Vec<Recorded>>>) {
                     "application/json"
                 };
                 (kind.to_owned(), serde_json::to_vec(json).unwrap())
+            } else if let Some(audio) = response.get("base64") {
+                (
+                    "application/octet-stream".to_owned(),
+                    base64_decode(audio.as_str().unwrap()),
+                )
             } else if let Some(file) = response.get("sse") {
                 let path = suite().join("fixtures").join(file.as_str().unwrap());
                 ("text/event-stream".to_owned(), std::fs::read(path).unwrap())
@@ -115,6 +123,116 @@ async fn serve(responses: Vec<Value>) -> (String, Arc<Mutex<Vec<Recorded>>>) {
         }
     });
     (url, recorded)
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = ALPHABET.iter().position(|&c| c == byte).unwrap() as u32;
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A multipart form's parts: each part's head lines and its bytes.
+fn parts(body: &[u8], boundary: &str) -> Vec<(Vec<String>, Vec<u8>)> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut positions = Vec::new();
+    let mut at = 0;
+    while let Some(found) = body[at..]
+        .windows(delimiter.len())
+        .position(|window| window == delimiter.as_slice())
+    {
+        positions.push(at + found);
+        at += found + delimiter.len();
+    }
+    assert!(positions.len() >= 2, "no parts in the form");
+    assert_eq!(positions[0], 0, "the form starts with a delimiter");
+    let last = *positions.last().unwrap();
+    assert_eq!(
+        &body[last..],
+        [delimiter.as_slice(), b"--\r\n"].concat().as_slice(),
+        "the form's close"
+    );
+    positions
+        .windows(2)
+        .map(|pair| {
+            let part = &body[pair[0] + delimiter.len()..pair[1]];
+            let part = part.strip_prefix(b"\r\n").expect("CRLF after a delimiter");
+            let part = part.strip_suffix(b"\r\n").expect("CRLF before a delimiter");
+            let split = part
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("a part head");
+            let head = String::from_utf8(part[..split].to_vec()).unwrap();
+            (
+                head.split("\r\n").map(str::to_owned).collect(),
+                part[split + 4..].to_vec(),
+            )
+        })
+        .collect()
+}
+
+/// Check a recorded form against `expect_request.multipart`.
+fn check_multipart(expected: &Value, content_type: Option<&str>, body: &[u8], name: &str) {
+    let content_type = content_type.unwrap_or_default();
+    let boundary = content_type
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap_or_else(|| panic!("{name}: content-type {content_type}"));
+    let mut fields = serde_json::Map::new();
+    let mut files = Vec::new();
+    for (head, bytes) in parts(body, boundary) {
+        let disposition = head[0]
+            .strip_prefix("Content-Disposition: form-data; name=\"")
+            .unwrap_or_else(|| panic!("{name}: part head {head:?}"));
+        if let Some(filename) = disposition.strip_prefix("file\"; filename=\"") {
+            let filename = filename.strip_suffix('"').unwrap();
+            assert_eq!(
+                head.get(1).map(String::as_str),
+                Some("Content-Type: application/octet-stream"),
+                "{name}: file part type"
+            );
+            assert_eq!(head.len(), 2, "{name}: file part head {head:?}");
+            files.push(json!({"filename": filename, "base64": base64_encode(&bytes)}));
+        } else {
+            let field = disposition.strip_suffix('"').unwrap();
+            assert_eq!(head.len(), 1, "{name}: field head {head:?}");
+            let value = String::from_utf8(bytes).unwrap();
+            assert!(
+                fields.insert(field.to_owned(), json!(value)).is_none(),
+                "{name}: field {field} twice"
+            );
+        }
+    }
+    assert_eq!(Value::Object(fields), expected["fields"], "{name}: fields");
+    assert_eq!(files, vec![expected["file"].clone()], "{name}: file");
 }
 
 /// The suite's subset match: listed keys must be present and equal; arrays
@@ -224,6 +342,85 @@ async fn run(case: Value) {
                 Err(error) => check_error(&expect["error"], &error, &name),
             }
         }
+        "images" => {
+            let request: ImageGenerationRequest =
+                serde_json::from_value(call["body"].clone()).unwrap();
+            match client.image_generations_with(&request, options).await {
+                Ok(response) => {
+                    for image in &response.data {
+                        assert!(!image.bytes().unwrap().is_empty(), "{name}: image bytes");
+                    }
+                    subset(
+                        &expect["result"],
+                        &serde_json::to_value(&response).unwrap(),
+                        &name,
+                    )
+                }
+                Err(error) => check_error(&expect["error"], &error, &name),
+            }
+        }
+        "audio_transcriptions" => {
+            let body = &call["body"];
+            let file = &call["file"];
+            let mut request = TranscriptionRequest::new(
+                body["model"].as_str().unwrap(),
+                base64_decode(file["base64"].as_str().unwrap()),
+                file["name"].as_str().unwrap(),
+            );
+            if let Some(language) = body["language"].as_str() {
+                request = request.language(language);
+            }
+            if let Some(prompt) = body["prompt"].as_str() {
+                request = request.prompt(prompt);
+            }
+            if let Some(temperature) = body["temperature"].as_f64() {
+                request = request.temperature(temperature);
+            }
+            if let Some(user) = body["user"].as_str() {
+                request = request.user(user);
+            }
+            match client.audio_transcriptions_with(&request, options).await {
+                Ok(response) => subset(
+                    &expect["result"],
+                    &serde_json::to_value(&response).unwrap(),
+                    &name,
+                ),
+                Err(error) => check_error(&expect["error"], &error, &name),
+            }
+        }
+        "realtime_client_secret" => {
+            let body = &call["body"];
+            let result = client
+                .realtime_client_secret(
+                    body["model"].as_str().unwrap(),
+                    body["expires_in"].as_u64().map(|value| value as u32),
+                    body["user"].as_str(),
+                )
+                .await;
+            match result {
+                Ok(secret) => subset(
+                    &expect["result"],
+                    &serde_json::to_value(&secret).unwrap(),
+                    &name,
+                ),
+                Err(error) => check_error(&expect["error"], &error, &name),
+            }
+        }
+        "audio_speech" => {
+            let request: SpeechRequest = serde_json::from_value(call["body"].clone()).unwrap();
+            match client.audio_speech_with(&request, options).await {
+                Ok(response) => {
+                    let result = json!({
+                        "request_id": response.request_id,
+                        "content_type": response.content_type,
+                        "audio": base64_encode(&response.audio),
+                        "usage": response.usage,
+                    });
+                    subset(&expect["result"], &result, &name)
+                }
+                Err(error) => check_error(&expect["error"], &error, &name),
+            }
+        }
         "chat_stream" => {
             let request: ChatRequest = serde_json::from_value(call["body"].clone()).unwrap();
             let mut events = Vec::new();
@@ -273,11 +470,13 @@ async fn run(case: Value) {
             "{name}"
         );
         assert_eq!(attempt.path, request["path"].as_str().unwrap(), "{name}");
-        assert_eq!(
-            attempt.header("content-type"),
-            Some("application/json"),
-            "{name}"
-        );
+        if request.get("multipart").is_none() {
+            assert_eq!(
+                attempt.header("content-type"),
+                Some("application/json"),
+                "{name}"
+            );
+        }
         for (header, value) in request["headers"].as_object().unwrap() {
             assert_eq!(
                 attempt.header(header),
@@ -298,8 +497,17 @@ async fn run(case: Value) {
                 "{name}: key {key}"
             );
         }
-        let body: Value = serde_json::from_slice(&attempt.body).unwrap();
-        assert_eq!(body, request["body"], "{name}: body");
+        if let Some(multipart) = request.get("multipart") {
+            check_multipart(
+                multipart,
+                attempt.header("content-type"),
+                &attempt.body,
+                &name,
+            );
+        } else {
+            let body: Value = serde_json::from_slice(&attempt.body).unwrap();
+            assert_eq!(body, request["body"], "{name}: body");
+        }
     }
     let keys: Vec<_> = recorded
         .iter()

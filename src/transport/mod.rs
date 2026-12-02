@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod onboarding;
 pub mod price_adoption;
 pub mod rate_limits;
+pub mod realtime;
 pub mod reporting;
 pub mod retention;
 pub mod routing_policy;

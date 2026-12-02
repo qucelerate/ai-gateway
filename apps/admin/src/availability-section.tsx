@@ -312,7 +312,7 @@ function Blocked({ organizationId, account, family, place, ...signIn }: SignIn &
 }
 
 type Operation = '' | 'chat' | 'embeddings';
-const operationNames = { chat: 'Chat', chat_stream: 'Chat', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' } as const;
+const operationNames = { chat: 'Chat', chat_stream: 'Chat', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' } as const;
 const filterOperations = ['chat', 'embeddings'] as const;
 
 function AzureDeployable({ organizationId, account, ...signIn }: SignIn & { organizationId: string; account: ProviderAccount }) {

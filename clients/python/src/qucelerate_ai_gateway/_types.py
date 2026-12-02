@@ -6,6 +6,7 @@ Parsing ignores fields this version does not know, as contract 1.x requires;
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Union
@@ -56,19 +57,95 @@ ToolCallLike = Union[ToolCall, Mapping[str, Any]]
 
 
 @dataclass
+class TextContentPart(_Wire):
+    """Text in a user message's content parts (D-036). Text parts are joined
+    with newlines."""
+
+    text: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"type": "text", "text": self.text}
+
+
+@dataclass
+class ImageContentPart(_Wire):
+    """An image in a user message's content parts (D-036). `url` is a base64
+    ``data:`` URL (PNG, JPEG, GIF or WebP, at most 3.75 MB decoded and 8,000
+    pixels a side, at most 20 per request); the gateway never fetches URLs.
+    `detail` is ``"auto"``, ``"low"`` or ``"high"``, read by OpenAI-family
+    providers only. Build one from bytes with `from_bytes`."""
+
+    url: str
+    detail: Optional[str] = None
+
+    @classmethod
+    def from_bytes(cls, data: bytes, media_type: str, detail: Optional[str] = None) -> "ImageContentPart":
+        """An image from its bytes and media type (``image/png``,
+        ``image/jpeg``, ``image/gif`` or ``image/webp``), as a base64
+        ``data:`` URL."""
+        return cls(image_data_url(data, media_type), detail)
+
+    def to_dict(self) -> Dict[str, Any]:
+        image_url: Dict[str, Any] = {"url": self.url}
+        if self.detail is not None:
+            image_url["detail"] = self.detail
+        return {"type": "image_url", "image_url": image_url}
+
+
+def image_data_url(data: bytes, media_type: str) -> str:
+    """``data:<media_type>;base64,<data>``, the form an image part's URL takes."""
+    return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+@dataclass
+class InputAudioContentPart(_Wire):
+    """An audio clip in a user message's content parts (D-038). `data` is the
+    clip in standard base64 (no ``data:`` prefix), `format` is ``"wav"`` or
+    ``"mp3"`` and must match the clip's bytes; at most 25 MB decoded and 4
+    clips per request. Build one from bytes with `from_bytes`. A model alias
+    whose deployments do not take audio refuses it with
+    ``audio_input_unsupported``."""
+
+    data: str
+    format: str
+
+    @classmethod
+    def from_bytes(cls, data: bytes, format: str) -> "InputAudioContentPart":
+        """A clip from its bytes and format (``wav`` or ``mp3``), base64-encoded."""
+        return cls(base64.b64encode(data).decode("ascii"), format)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"type": "input_audio", "input_audio": {"data": self.data, "format": self.format}}
+
+
+ContentPartLike = Union[TextContentPart, ImageContentPart, InputAudioContentPart, Mapping[str, Any]]
+
+
+def content_wire(content: Any) -> Any:
+    """A message's content in wire form: a string or None as is, a list of
+    content parts as a list of part objects."""
+    if isinstance(content, (list, tuple)):
+        return [_wire(part) if dataclasses.is_dataclass(part) else dict(part) for part in content]
+    return content
+
+
+@dataclass
 class Message(_Wire):
     """One message of the request. `role` is system, developer, user,
     assistant or tool. An assistant message that called tools carries its
     `tool_calls` (its `content` may then be None); a tool message answers one
-    of them by `tool_call_id`."""
+    of them by `tool_call_id`. A user message's `content` may be a list of
+    content parts, text, images and audio (`TextContentPart`,
+    `ImageContentPart`, D-036; `InputAudioContentPart`, D-038), instead of a
+    string."""
 
     role: str
-    content: Optional[str] = None
+    content: Optional[Union[str, List[ContentPartLike]]] = None
     tool_calls: Optional[List[ToolCallLike]] = None
     tool_call_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        wire: Dict[str, Any] = {"role": self.role, "content": self.content}
+        wire: Dict[str, Any] = {"role": self.role, "content": content_wire(self.content)}
         if self.tool_calls:
             wire["tool_calls"] = [_wire(call) for call in self.tool_calls]
         elif self.content is None:
@@ -111,7 +188,16 @@ class Usage(_Wire):
     `reasoning_tokens` is counted apart from `output_tokens`; None means the
     provider does not report reasoning, which is then inside `output_tokens`.
     `quality` is exact, estimated or unknown; `completeness` is complete,
-    partial or unavailable.
+    partial or unavailable. `images` is the images returned, on image
+    generation only (D-037); None, and absent from `to_dict()`, elsewhere.
+
+    Audio (D-038), each None and absent from `to_dict()` where not counted:
+    `audio_input_tokens` and `audio_output_tokens` are the part of
+    `input_tokens` and `output_tokens` that was audio; `audio_seconds` is the
+    seconds of audio a transcription heard, rounded up; `characters` is the
+    characters of input a speech call spoke. A speech call's usage comes from
+    response headers, so its `quality` or `completeness` is None when the
+    gateway did not send that header.
     """
 
     input_tokens: Optional[int]
@@ -119,8 +205,15 @@ class Usage(_Wire):
     cached_input_tokens: Optional[int]
     reasoning_tokens: Optional[int]
     other_tokens: Optional[int]
-    quality: str
-    completeness: str
+    quality: Optional[str]
+    completeness: Optional[str]
+    images: Optional[int] = None
+    audio_input_tokens: Optional[int] = None
+    audio_output_tokens: Optional[int] = None
+    audio_seconds: Optional[int] = None
+    characters: Optional[int] = None
+
+    _OPTIONAL: ClassVar[tuple] = ("images", "audio_input_tokens", "audio_output_tokens", "audio_seconds", "characters")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Usage":
@@ -132,7 +225,19 @@ class Usage(_Wire):
             other_tokens=data.get("other_tokens"),
             quality=data["quality"],
             completeness=data["completeness"],
+            images=data.get("images"),
+            audio_input_tokens=data.get("audio_input_tokens"),
+            audio_output_tokens=data.get("audio_output_tokens"),
+            audio_seconds=data.get("audio_seconds"),
+            characters=data.get("characters"),
         )
+
+    def to_dict(self) -> Dict[str, Any]:
+        wire = super().to_dict()
+        for name in self._OPTIONAL:
+            if wire[name] is None:
+                del wire[name]
+        return wire
 
 
 def _usage(data: Any) -> Optional[Usage]:
@@ -240,6 +345,129 @@ class EmbeddingResponse(_Wire):
     def vectors(self) -> List[List[float]]:
         """The vectors in input order."""
         return [item.embedding for item in sorted(self.data, key=lambda item: item.index)]
+
+
+@dataclass
+class GeneratedImage(_Wire):
+    """One generated image. `b64_json` is the image in standard base64 (PNG
+    unless the request asked for another `output_format`); `bytes()` decodes
+    it. `revised_prompt` is the prompt the model drew from where it rewrote
+    the request's (DALL·E 3), else None."""
+
+    b64_json: str
+    revised_prompt: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "GeneratedImage":
+        b64_json, revised_prompt = data["b64_json"], data.get("revised_prompt")
+        if not isinstance(b64_json, str) or not isinstance(revised_prompt, (str, type(None))):
+            raise TypeError("b64_json and revised_prompt are strings")
+        return cls(b64_json, revised_prompt)
+
+    def bytes(self) -> bytes:
+        """The image's bytes, decoded from `b64_json`. Raises
+        ``binascii.Error`` (a ``ValueError``) when it is not valid base64."""
+        return base64.b64decode(self.b64_json, validate=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        wire: Dict[str, Any] = {"b64_json": self.b64_json}
+        if self.revised_prompt is not None:
+            wire["revised_prompt"] = self.revised_prompt
+        return wire
+
+
+@dataclass
+class ImageGenerationResponse(_Wire):
+    """Images generated from a prompt (D-037), base64 only, never URLs.
+    `created` is when they were made, in Unix seconds. `usage.images` is the
+    images returned."""
+
+    created: int
+    model: str
+    data: List[GeneratedImage]
+    usage: Optional[Usage]
+    request_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], request_id: Optional[str] = None) -> "ImageGenerationResponse":
+        return cls(
+            created=data["created"],
+            model=data["model"],
+            data=[GeneratedImage.from_dict(item) for item in data["data"]],
+            usage=_usage(data.get("usage")),
+            request_id=request_id,
+        )
+
+    @property
+    def images(self) -> List[bytes]:
+        """Every image's decoded bytes, in response order."""
+        return [item.bytes() for item in self.data]
+
+
+@dataclass
+class TranscriptionResponse(_Wire):
+    """A transcript (D-038). `usage.audio_seconds` is the seconds of audio
+    heard (a model priced by the minute); a model priced by tokens reports
+    `input_tokens`, `output_tokens` and `audio_input_tokens` instead."""
+
+    text: str
+    usage: Optional[Usage]
+    request_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], request_id: Optional[str] = None) -> "TranscriptionResponse":
+        text = data["text"]
+        if not isinstance(text, str):
+            raise TypeError("text is a string")
+        return cls(text=text, usage=_usage(data.get("usage")), request_id=request_id)
+
+
+@dataclass
+class SpeechResponse(_Wire):
+    """Speech (D-038): `audio` is the body's bytes as the gateway sent them,
+    in the requested `response_format`; `content_type` is the response's
+    Content-Type (``audio/mpeg``, ``audio/ogg`` for opus, ``audio/aac``,
+    ``audio/flac``, ``audio/wav`` or ``audio/pcm``). `usage` is read from the
+    ``X-Gateway-Usage-*`` response headers: None when none was sent, else a
+    `Usage` with only the sent counts set (`characters`, or `input_tokens`,
+    `output_tokens` and `audio_output_tokens`). `to_dict()` gives `audio` as
+    base64."""
+
+    audio: bytes
+    content_type: Optional[str]
+    usage: Optional[Usage]
+    request_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "content_type": self.content_type,
+            "audio": base64.b64encode(self.audio).decode("ascii"),
+            "usage": None if self.usage is None else self.usage.to_dict(),
+        }
+
+
+@dataclass
+class RealtimeClientSecret(_Wire):
+    """A single-use secret that opens one realtime session (D-039), from
+    `Client.realtime_client_secret`. Hand `value` to the browser, which offers
+    `realtime_subprotocols(value)` when it opens the socket. `expires_at` is
+    when it expires unused, in Unix seconds; `model` the alias it is bound
+    to. Its repr never shows the secret."""
+
+    value: str = field(repr=False)
+    expires_at: int
+    model: str
+    request_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], request_id: Optional[str] = None) -> "RealtimeClientSecret":
+        value, expires_at, model = data["value"], data["expires_at"], data["model"]
+        if not isinstance(value, str) or not isinstance(model, str):
+            raise TypeError("value and model must be strings")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            raise TypeError("expires_at must be an integer")
+        return cls(value=value, expires_at=expires_at, model=model, request_id=request_id)
 
 
 class StreamEvent(_Wire):

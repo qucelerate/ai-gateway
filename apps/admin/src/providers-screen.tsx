@@ -32,6 +32,9 @@ import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feed
 import { everyPage, useCollection } from './use-collection';
 import { DataTable, type Column } from './data-table';
 import { AppLink, Badge, Button, CopyButton, DataCell, Dialog, EmptyState, FormField, LoadMore, NoCatalog, TextInput, formatDate, navigateTo, useRouteTab, RadioOption, Message } from './ui';
+import { imageOptionsText } from './image-options';
+import { audioPricesText, hasAudioPrices } from './audio-prices';
+import { realtimeLimitsText } from './realtime-limits';
 import { DataGrid, TableBody, TableHead, TableHeader, TableRow } from './ui';
 import { offersChanges } from './write-access';
 
@@ -63,7 +66,7 @@ export const familyLabels: Record<ProviderFamily, string> = {
   'openai-compatible': 'OpenAI-compatible',
 };
 
-const operationLabels = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' } as const;
+const operationLabels = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' } as const;
 
 /** A per-token price per million tokens, as providers quote it. */
 /** A reasoning price as charged: zero bills reasoning tokens at the
@@ -445,7 +448,7 @@ export function aliasRows(routes: CatalogRoute[]): AliasRow[] {
   const perAlias = new Map<string, number>();
   for (const row of rows.values()) perAlias.set(row.alias, (perAlias.get(row.alias) ?? 0) + 1);
   for (const row of rows.values()) row.deployments = perAlias.get(row.alias) ?? 1;
-  const order: CatalogOperation[] = ['chat', 'embeddings', 'chat_batch', 'embeddings_batch'];
+  const order: CatalogOperation[] = ['chat', 'embeddings', 'chat_batch', 'embeddings_batch', 'image_generation', 'transcription', 'speech', 'realtime'];
   for (const row of rows.values()) row.operations.sort((a, b) => order.indexOf(a) - order.indexOf(b));
   return Array.from(rows.values());
 }
@@ -506,6 +509,45 @@ function DeploymentDetail({ deployment, routes }: { deployment: CatalogDeploymen
           ))}
         </TableBody>
       </DataGrid>
+      {shownOperations(deployment.operations).filter(op => op.capability?.image_options?.length).map(op => (
+        <dl key={`${op.operation}-images`} className="detail-list">
+          <dt>Image sizes and qualities</dt>
+          <dd>
+            <ul className="plain-list" aria-label="Image sizes and qualities">
+              {imageOptionsText(op.capability!.image_options, op.price?.image_prices, op.price?.currency ?? null).map(text => <li key={text}>{text}</li>)}
+            </ul>
+          </dd>
+          <dt>Image pricing</dt>
+          <dd>{op.price?.image_prices?.length ? 'Per image, by size and quality' : 'By tokens: the output price above, up to each option’s output tokens'}</dd>
+        </dl>
+      ))}
+      {shownOperations(deployment.operations).filter(op => op.operation === 'realtime' && op.capability).map(op => (
+        <dl key={`${op.operation}-realtime`} className="detail-list">
+          <dt>Realtime sessions</dt>
+          <dd>
+            <ul className="plain-list" aria-label="Realtime session limits">
+              {realtimeLimitsText(op.capability!.realtime).map(text => <li key={text}>{text}</li>)}
+              <li>{`Responses up to ${op.capability!.max_output_tokens.toLocaleString()} tokens`}</li>
+              <li>{op.capability!.tools ? 'Takes function tools' : 'No function tools'}</li>
+            </ul>
+          </dd>
+        </dl>
+      ))}
+      {shownOperations(deployment.operations).filter(op => op.capability?.audio_input || hasAudioPrices(op.price)).map(op => (
+        <dl key={`${op.operation}-audio`} className="detail-list">
+          {op.capability?.audio_input && <><dt>{operationLabels[op.operation]}: audio</dt><dd>Hears audio clips sent in chat messages</dd></>}
+          {op.price && hasAudioPrices(op.price) && (
+            <>
+              <dt>{operationLabels[op.operation]}: audio prices</dt>
+              <dd>
+                <ul className="plain-list" aria-label={`${operationLabels[op.operation]} audio prices`}>
+                  {audioPricesText(op.price, op.price.currency).map(text => <li key={text}>{text}</li>)}
+                </ul>
+              </dd>
+            </>
+          )}
+        </dl>
+      ))}
     </div>
   );
 }

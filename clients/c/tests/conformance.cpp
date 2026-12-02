@@ -143,6 +143,17 @@ struct Builder {
         put(out, "other_tokens", num(u.other_tokens));
         put(out, "quality", text(u.quality));
         put(out, "completeness", text(u.completeness));
+        const std::pair<const char *, const std::optional<std::int64_t> &> optional[] = {
+            {"images", u.images},
+            {"audio_input_tokens", u.audio_input_tokens},
+            {"audio_output_tokens", u.audio_output_tokens},
+            {"audio_seconds", u.audio_seconds},
+            {"characters", u.characters}};
+        for (const auto &[key, value] : optional) {
+            if (value) {
+                put(out, key, num(*value));
+            }
+        }
         return out;
     }
     yyjson_mut_val *usage(const std::optional<gateway::Usage> &u) { return u ? usage(*u) : yyjson_mut_null(doc); }
@@ -155,6 +166,42 @@ struct Builder {
         return result;
     }
 };
+
+const std::string base64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const std::string &bytes) {
+    std::string encoded;
+    for (size_t at = 0; at < bytes.size(); at += 3) {
+        size_t left = bytes.size() - at;
+        auto byte = [&](size_t k) { return k < left ? static_cast<unsigned char>(bytes[at + k]) : 0u; };
+        unsigned n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        encoded += base64_alphabet[(n >> 18) & 63];
+        encoded += base64_alphabet[(n >> 12) & 63];
+        encoded += left > 1 ? base64_alphabet[(n >> 6) & 63] : '=';
+        encoded += left > 2 ? base64_alphabet[n & 63] : '=';
+    }
+    return encoded;
+}
+
+/** Standard base64 (the cases' own, so well formed) to bytes. */
+std::string base64_decode(const std::string &text) {
+    std::string bytes;
+    unsigned group = 0;
+    int bits = 0;
+    for (char c : text) {
+        size_t value = base64_alphabet.find(c);
+        if (value == std::string::npos) {
+            continue; /* padding */
+        }
+        group = (group << 6) | static_cast<unsigned>(value);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes += static_cast<char>((group >> bits) & 0xff);
+        }
+    }
+    return bytes;
+}
 
 std::string chat_result(const gateway::ChatResponse &r) {
     Builder b;
@@ -211,6 +258,55 @@ std::string embedding_result(const gateway::EmbeddingResponse &r) {
     }
     b.put(root, "data", data);
     b.put(root, "usage", b.usage(r.usage));
+    return b.write(root);
+}
+
+std::string image_result(const gateway::ImageResponse &r) {
+    Builder b;
+    yyjson_mut_val *root = b.obj();
+    b.put(root, "request_id", b.text(r.request_id));
+    b.put(root, "created", b.num(r.created));
+    b.put(root, "model", b.text(r.model));
+    yyjson_mut_val *data = yyjson_mut_arr(b.doc);
+    for (const auto &image : r.data) {
+        yyjson_mut_val *item = b.obj();
+        b.put(item, "b64_json", b.text(image.b64_json));
+        if (image.revised_prompt) {
+            b.put(item, "revised_prompt", b.text(image.revised_prompt));
+        }
+        yyjson_mut_arr_append(data, item);
+    }
+    b.put(root, "data", data);
+    b.put(root, "usage", b.usage(r.usage));
+    return b.write(root);
+}
+
+std::string transcription_result(const gateway::TranscriptionResponse &r) {
+    Builder b;
+    yyjson_mut_val *root = b.obj();
+    b.put(root, "request_id", b.text(r.request_id));
+    b.put(root, "text", b.text(r.text));
+    b.put(root, "usage", b.usage(r.usage));
+    return b.write(root);
+}
+
+std::string speech_result(const gateway::SpeechResponse &r) {
+    Builder b;
+    yyjson_mut_val *root = b.obj();
+    b.put(root, "request_id", b.text(r.request_id));
+    b.put(root, "content_type", b.text(r.content_type));
+    b.put(root, "audio", b.text(base64_encode(r.audio)));
+    b.put(root, "usage", b.usage(r.usage));
+    return b.write(root);
+}
+
+std::string realtime_secret_result(const gateway::RealtimeSecret &r) {
+    Builder b;
+    yyjson_mut_val *root = b.obj();
+    b.put(root, "request_id", b.text(r.request_id));
+    b.put(root, "value", b.text(r.value));
+    b.put(root, "expires_at", b.num(r.expires_at));
+    b.put(root, "model", b.text(r.model));
     return b.write(root);
 }
 
@@ -389,6 +485,8 @@ std::string render(yyjson_val *response, const std::string &fixtures, std::strin
     } else if (yyjson_val *sse = yyjson_obj_get(response, "sse")) {
         body = read_file(fixtures + "/" + str(sse));
         headers["content-type"] = "text/event-stream";
+    } else if (yyjson_val *bytes = yyjson_obj_get(response, "base64")) {
+        body = base64_decode(str(bytes));
     } else {
         body = str(yyjson_obj_get(response, "text"));
     }
@@ -418,6 +516,108 @@ void require(bool condition, const std::string &message) {
     }
 }
 
+/** The decoded bytes of every image must be its base64 decoded. */
+void check_image_bytes(const gateway::ImageResponse &r) {
+    for (const auto &image : r.data) {
+        require(base64_encode(image.bytes) == image.b64_json, "image bytes do not re-encode to b64_json");
+    }
+}
+
+/** One part of a multipart form: its Content-Disposition name and filename (raw), Content-Type and bytes. */
+struct FormPart {
+    std::string name;
+    std::optional<std::string> filename;
+    std::string content_type;
+    std::string data;
+};
+
+/** A quoted Content-Disposition parameter, raw (as sent between the quotes). */
+std::optional<std::string> disposition_param(const std::string &line, const std::string &param) {
+    std::string marker = "; " + param + "=\"";
+    size_t at = line.find(marker);
+    if (at == std::string::npos) {
+        return std::nullopt;
+    }
+    at += marker.size();
+    size_t end = line.find('"', at);
+    require(end != std::string::npos, "unterminated " + param + " in " + line);
+    return line.substr(at, end - at);
+}
+
+/** Parse a multipart/form-data body with `boundary`, strictly: CRLF delimiters, a closing delimiter. */
+std::vector<FormPart> parse_form(const std::string &body, const std::string &boundary) {
+    const std::string delimiter = "--" + boundary;
+    require(body.compare(0, delimiter.size(), delimiter) == 0, "the form does not start with its boundary");
+    std::vector<FormPart> parts;
+    size_t at = delimiter.size();
+    for (;;) {
+        if (body.compare(at, 4, "--\r\n") == 0 && at + 4 == body.size()) {
+            return parts;
+        }
+        require(body.compare(at, 2, "\r\n") == 0, "a boundary is not followed by CRLF");
+        at += 2;
+        size_t head_end = body.find("\r\n\r\n", at);
+        require(head_end != std::string::npos, "a part has no header end");
+        FormPart part;
+        std::istringstream head(body.substr(at, head_end - at + 2));
+        std::string line;
+        while (std::getline(head, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            std::string name = lower(line.substr(0, line.find(':')));
+            if (name == "content-disposition") {
+                require(line.find(": form-data; name=\"") != std::string::npos, "disposition: " + line);
+                part.name = disposition_param(line, "name").value_or("");
+                part.filename = disposition_param(line, "filename");
+            } else if (name == "content-type") {
+                part.content_type = line.substr(line.find(':') + 2);
+            }
+        }
+        size_t data_start = head_end + 4;
+        size_t next = body.find("\r\n" + delimiter, data_start);
+        require(next != std::string::npos, "a part has no closing boundary");
+        part.data = body.substr(data_start, next - data_start);
+        parts.push_back(std::move(part));
+        at = next + 2 + delimiter.size();
+    }
+}
+
+void check_multipart(yyjson_val *want, const Request &request) {
+    auto type = request.headers.find("content-type");
+    const std::string prefix = "multipart/form-data; boundary=";
+    require(type != request.headers.end() && type->second.compare(0, prefix.size(), prefix) == 0,
+            "content-type: got " + (type == request.headers.end() ? std::string("<none>") : type->second));
+    std::string boundary = type->second.substr(prefix.size());
+    require(!boundary.empty(), "an empty boundary");
+    std::vector<FormPart> parts = parse_form(request.body, boundary);
+    yyjson_val *fields = yyjson_obj_get(want, "fields");
+    yyjson_val *file = yyjson_obj_get(want, "file");
+    std::map<std::string, std::string> seen;
+    size_t files = 0;
+    for (const auto &part : parts) {
+        if (part.filename) {
+            files++;
+            require(part.name == "file", "a file part named " + part.name);
+            require(*part.filename == str(yyjson_obj_get(file, "filename")), "filename: got " + *part.filename);
+            require(part.content_type == "application/octet-stream", "file content-type: got " + part.content_type);
+            require(part.data == base64_decode(str(yyjson_obj_get(file, "base64"))), "the clip's bytes changed");
+            continue;
+        }
+        require(!seen.count(part.name), "field " + part.name + " sent twice");
+        seen[part.name] = part.data;
+    }
+    require(files == 1, "file parts: got " + std::to_string(files));
+    require(seen.size() == yyjson_obj_size(fields), "fields: got " + std::to_string(seen.size()));
+    size_t i, n;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(fields, i, n, key, value) {
+        auto found = seen.find(str(key));
+        require(found != seen.end() && found->second == str(value),
+                "field " + str(key) + ": got " + (found == seen.end() ? std::string("<none>") : found->second));
+    }
+}
+
 void check_subset(yyjson_val *expected, const std::string &actual_json, const std::string &what) {
     Doc actual(actual_json);
     std::string path = what;
@@ -432,6 +632,25 @@ gateway::ChatRequest chat_request(yyjson_val *body) {
     yyjson_val *message;
     yyjson_arr_foreach(yyjson_obj_get(body, "messages"), i, n, message) {
         gateway::Message m{str(yyjson_obj_get(message, "role")), str(yyjson_obj_get(message, "content"))};
+        size_t p, part_count;
+        yyjson_val *part;
+        yyjson_arr_foreach(yyjson_obj_get(message, "content"), p, part_count, part) {
+            if (str(yyjson_obj_get(part, "type")) == "text") {
+                m.parts.push_back(gateway::ContentPart::from_text(str(yyjson_obj_get(part, "text"))));
+                continue;
+            }
+            if (yyjson_val *audio = yyjson_obj_get(part, "input_audio")) {
+                m.parts.push_back(gateway::ContentPart::from_audio(base64_decode(str(yyjson_obj_get(audio, "data"))),
+                                                                   str(yyjson_obj_get(audio, "format"))));
+                continue;
+            }
+            yyjson_val *image = yyjson_obj_get(part, "image_url");
+            std::optional<std::string> detail;
+            if (yyjson_val *value = yyjson_obj_get(image, "detail")) {
+                detail = str(value);
+            }
+            m.parts.push_back(gateway::ContentPart::from_url(str(yyjson_obj_get(image, "url")), detail));
+        }
         size_t k, count;
         yyjson_val *call;
         yyjson_arr_foreach(yyjson_obj_get(message, "tool_calls"), k, count, call) {
@@ -523,7 +742,6 @@ void check_requests(yyjson_val *c, const std::vector<Request> &requests) {
         yyjson_obj_foreach(yyjson_obj_get(want, "headers"), i, n, key, value) {
             require(header(str(key)) == str(value), "header " + str(key) + ": got " + header(str(key)).value_or("<none>"));
         }
-        require(header("content-type") == std::string("application/json"), "content-type");
         yyjson_arr_foreach(yyjson_obj_get(want, "absent_headers"), i, n, value) {
             require(!header(str(value)), "header " + str(value) + " must be absent");
         }
@@ -531,6 +749,11 @@ void check_requests(yyjson_val *c, const std::vector<Request> &requests) {
             auto key_value = header("idempotency-key");
             require(key_value && !key_value->empty() && key_value->size() <= 255, "generated Idempotency-Key");
         }
+        if (yyjson_val *multipart = yyjson_obj_get(want, "multipart")) {
+            check_multipart(multipart, request);
+            continue;
+        }
+        require(header("content-type") == std::string("application/json"), "content-type");
         Doc body(request.body);
         std::string path = "body";
         require(body.root() && subset(yyjson_obj_get(want, "body"), body.root(), true, path),
@@ -593,7 +816,74 @@ void run_case(yyjson_val *c, const std::string &fixtures) {
             yyjson_arr_foreach(yyjson_obj_get(body, "input"), i, n, input) { request.input.push_back(str(input)); }
             check_subset(yyjson_obj_get(expect, "result"), embedding_result(client.embeddings(request, call_options)),
                          "result");
-        } else {
+        } else if (operation == "images") {
+            gateway::ImageRequest request{str(yyjson_obj_get(body, "model")), str(yyjson_obj_get(body, "prompt"))};
+            if (yyjson_val *count = yyjson_obj_get(body, "n")) {
+                request.n = static_cast<int>(yyjson_get_sint(count));
+            }
+            if (yyjson_val *size = yyjson_obj_get(body, "size")) {
+                request.size = str(size);
+            }
+            if (yyjson_val *quality = yyjson_obj_get(body, "quality")) {
+                request.quality = str(quality);
+            }
+            if (yyjson_val *format = yyjson_obj_get(body, "output_format")) {
+                request.output_format = str(format);
+            }
+            if (yyjson_val *user = yyjson_obj_get(body, "user")) {
+                request.user = str(user);
+            }
+            gateway::ImageResponse images = client.image_generations(request, call_options);
+            check_image_bytes(images);
+            check_subset(yyjson_obj_get(expect, "result"), image_result(images), "result");
+        } else if (operation == "audio_transcriptions") {
+            yyjson_val *file = yyjson_obj_get(call, "file");
+            gateway::TranscriptionRequest request{str(yyjson_obj_get(body, "model")),
+                                                  base64_decode(str(yyjson_obj_get(file, "base64"))),
+                                                  str(yyjson_obj_get(file, "name"))};
+            if (yyjson_val *language = yyjson_obj_get(body, "language")) {
+                request.language = str(language);
+            }
+            if (yyjson_val *prompt = yyjson_obj_get(body, "prompt")) {
+                request.prompt = str(prompt);
+            }
+            if (yyjson_val *temperature = yyjson_obj_get(body, "temperature")) {
+                request.temperature = yyjson_get_num(temperature);
+            }
+            if (yyjson_val *user = yyjson_obj_get(body, "user")) {
+                request.user = str(user);
+            }
+            check_subset(yyjson_obj_get(expect, "result"),
+                         transcription_result(client.audio_transcriptions(request, call_options)), "result");
+        } else if (operation == "audio_speech") {
+            gateway::SpeechRequest request{str(yyjson_obj_get(body, "model")), str(yyjson_obj_get(body, "input")),
+                                           str(yyjson_obj_get(body, "voice"))};
+            if (yyjson_val *instructions = yyjson_obj_get(body, "instructions")) {
+                request.instructions = str(instructions);
+            }
+            if (yyjson_val *speed = yyjson_obj_get(body, "speed")) {
+                request.speed = yyjson_get_num(speed);
+            }
+            if (yyjson_val *format = yyjson_obj_get(body, "response_format")) {
+                request.response_format = str(format);
+            }
+            if (yyjson_val *user = yyjson_obj_get(body, "user")) {
+                request.user = str(user);
+            }
+            gateway::SpeechResponse speech = client.audio_speech(request, call_options);
+            check_subset(yyjson_obj_get(expect, "result"), speech_result(speech), "result");
+        } else if (operation == "realtime_client_secret") {
+            std::optional<int> expires_in;
+            std::optional<std::string> user;
+            if (yyjson_val *seconds = yyjson_obj_get(body, "expires_in")) {
+                expires_in = static_cast<int>(yyjson_get_sint(seconds));
+            }
+            if (yyjson_val *value = yyjson_obj_get(body, "user")) {
+                user = str(value);
+            }
+            auto secret = client.realtime_client_secret(str(yyjson_obj_get(body, "model")), expires_in, user, call_options);
+            check_subset(yyjson_obj_get(expect, "result"), realtime_secret_result(secret), "result");
+        } else if (operation == "chat_stream") {
             gateway::Stream stream = client.chat_stream(chat_request(body), call_options);
             require(stream.request_id() == served_ids.at(0), "stream request_id: got " + stream.request_id());
             while (auto event = stream.next()) {
@@ -605,6 +895,8 @@ void run_case(yyjson_val *c, const std::string &fixtures) {
                 check_subset(yyjson_obj_get(want, "data"), event_data(*event), "events[" + std::to_string(events_seen) + "]");
                 events_seen++;
             }
+        } else {
+            throw Failure("unknown operation " + operation);
         }
         require(!expected_error, "expected an error, the call succeeded");
     } catch (const gateway::Error &error) {
@@ -648,6 +940,76 @@ void wrapper_keeps_nul_bytes() {
             "tool result lost its NUL byte");
 }
 
+/** Image parts from bytes go out base64-encoded, after the content as the first text part. */
+void wrapper_sends_image_parts() {
+    const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
+                             "\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+    Server server({"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body});
+    gateway::Client client({server.url(), "gw_conformance_key"});
+    gateway::Message question = gateway::Message::user("What is this?");
+    question.parts.push_back(gateway::ContentPart::from_bytes(std::string("\x89PNG", 4), "image/png", "low"));
+    client.chat({"m",
+                 {question, gateway::Message::user_parts({gateway::ContentPart::from_text(std::string("a\0b", 3)),
+                                                          gateway::ContentPart::from_url("data:image/gif;base64,R0lG")})}});
+    auto requests = server.requests();
+    require(requests.size() == 1 &&
+                requests[0].body.find("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is this?\"},"
+                                      "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw==\","
+                                      "\"detail\":\"low\"}}]}") != std::string::npos,
+            "image from bytes: " + (requests.empty() ? std::string() : requests[0].body));
+    require(requests[0].body.find("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\\u0000b\"},"
+                                  "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/gif;base64,R0lG\"}}]}") !=
+                std::string::npos,
+            "parts message: " + requests[0].body);
+}
+
+/** Audio parts go out base64-encoded as input_audio, after the content as the first text part. */
+void wrapper_sends_audio_parts() {
+    const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
+                             "\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+    Server server({"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body});
+    gateway::Client client({server.url(), "gw_conformance_key"});
+    client.chat({"m",
+                 {gateway::Message::user_audio("What is said?", std::string("RIFF\0\xff", 6), "wav"),
+                  gateway::Message::user_parts({gateway::ContentPart::from_audio("ID3", "mp3")})}});
+    auto requests = server.requests();
+    require(requests.size() == 1 &&
+                requests[0].body.find("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is said?\"},"
+                                      "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"UklGRgD/\",\"format\":\"wav\"}}]}") !=
+                    std::string::npos,
+            "audio with text: " + (requests.empty() ? std::string() : requests[0].body));
+    require(requests[0].body.find("{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":"
+                                  "{\"data\":\"SUQz\",\"format\":\"mp3\"}}]}") != std::string::npos,
+            "audio alone: " + requests[0].body);
+}
+
+/** The realtime URL and subprotocols the wrapper builds, and a mint's arguments it refuses. */
+void wrapper_builds_realtime_connections() {
+    gateway::Client secure({"https://gateway.example.com/", "gw_conformance_key"});
+    require(secure.realtime_url("voice") == "wss://gateway.example.com/api/inference/v1/realtime?model=voice",
+            "wss URL: " + secure.realtime_url("voice"));
+    require(secure.realtime_url("a b/c") == "wss://gateway.example.com/api/inference/v1/realtime?model=a%20b%2Fc",
+            "encoded URL: " + secure.realtime_url("a b/c"));
+    gateway::Client plain({"http://127.0.0.1:8080", "gw_conformance_key"});
+    require(plain.realtime_url("voice") == "ws://127.0.0.1:8080/api/inference/v1/realtime?model=voice", "ws URL");
+    auto protocols = gateway::Client::realtime_subprotocols("gwrt_abc");
+    require(protocols == std::vector<std::string>{"realtime", "gateway-client-secret.gwrt_abc"}, "subprotocols");
+    auto refused = [](auto call) {
+        try {
+            call();
+        } catch (const gateway::ConfigError &) {
+            return true;
+        }
+        return false;
+    };
+    require(refused([&] { secure.realtime_url(""); }), "an empty model must be refused");
+    require(refused([] { gateway::Client::realtime_subprotocols("a b"); }), "a secret with a space must be refused");
+    require(refused([] { gateway::Client::realtime_subprotocols(""); }), "an empty secret must be refused");
+    require(refused([&] { secure.realtime_client_secret("voice", 0); }), "expires_in 0 must be refused");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -679,6 +1041,27 @@ int main(int argc, char **argv) {
         failed++;
         std::cout << "FAIL wrapper keeps NUL bytes: " << error.what() << "\n";
     }
+    try {
+        wrapper_sends_image_parts();
+        std::cout << "ok   wrapper sends image parts\n";
+    } catch (const std::exception &error) {
+        failed++;
+        std::cout << "FAIL wrapper sends image parts: " << error.what() << "\n";
+    }
+    try {
+        wrapper_sends_audio_parts();
+        std::cout << "ok   wrapper sends audio parts\n";
+    } catch (const std::exception &error) {
+        failed++;
+        std::cout << "FAIL wrapper sends audio parts: " << error.what() << "\n";
+    }
+    try {
+        wrapper_builds_realtime_connections();
+        std::cout << "ok   wrapper builds realtime connections\n";
+    } catch (const std::exception &error) {
+        failed++;
+        std::cout << "FAIL wrapper builds realtime connections: " << error.what() << "\n";
+    }
     for (const auto &name : names) {
         Doc c(read_file(root + "/cases/" + name));
         try {
@@ -692,7 +1075,7 @@ int main(int argc, char **argv) {
             std::cout << "FAIL " << name << ": " << error.what() << "\n";
         }
     }
-    std::cout << (failed ? "FAILED: " : "") << names.size() << " cases and the wrapper check, " << failed
+    std::cout << (failed ? "FAILED: " : "") << names.size() << " cases and the wrapper checks, " << failed
               << " failed\n";
     gw_global_cleanup();
     return failed ? 1 : 0;

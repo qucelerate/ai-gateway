@@ -38,6 +38,8 @@ pub(crate) struct OpenAiAdapter {
     base_url: Url,
     api_key: String,
     max_response_bytes: usize,
+    /// Bounds a realtime handshake (D-039).
+    handshake_timeout: Duration,
 }
 
 impl fmt::Debug for OpenAiAdapter {
@@ -68,6 +70,7 @@ impl OpenAiAdapter {
             base_url,
             api_key: config.api_key.clone(),
             max_response_bytes: config.max_response_bytes,
+            handshake_timeout: config.connect_timeout + config.request_timeout,
         })
     }
 
@@ -239,6 +242,136 @@ impl InferenceProviderAdapter for OpenAiAdapter {
             .map_err(|error| preserve_request_id(error, request_id.as_deref()))
     }
 
+    /// `images/generations` (D-037), the images as base64 only.
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        super::images::openai_body(context.deployment.model(), request).map(drop)
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        let model = context.deployment.model().to_owned();
+        let body = super::images::openai_body(&model, &request)?;
+        let response = self
+            .request("images/generations", &context)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let value = read_json_bounded(
+            response,
+            super::images::response_limit(self.max_response_bytes),
+        )
+        .await
+        .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        super::images::parse_openai(value, request_id.clone(), &model, request.n)
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        use super::audio;
+        let model = context.deployment.model().to_owned();
+        let form = audio::transcription_form(Some(&model), &request)?;
+        let http = audio::form_request(self.request("audio/transcriptions", &context)?, form)?;
+        let response = self.client.execute(http).await.map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let value = read_json_bounded(response, self.max_response_bytes)
+            .await
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        audio::parse_transcription(value, request_id.clone(), &model)
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        use super::audio;
+        let model = context.deployment.model().to_owned();
+        let body = audio::speech_body(
+            &model,
+            &request,
+            audio::speech_streams(&model) && !request.priced_by_character,
+        );
+        let response = self
+            .request("audio/speech", &context)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.response_error(response).await);
+        }
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let events = audio::is_event_stream(response.headers());
+        let bytes = read_bounded(response, audio::response_limit(self.max_response_bytes))
+            .await
+            .map_err(|error| preserve_request_id(error, request_id.as_deref()))?;
+        audio::parse_speech(
+            bytes,
+            events,
+            request_id.clone(),
+            &model,
+            request.response_format,
+        )
+        .map_err(|error| preserve_request_id(error, request_id.as_deref()))
+    }
+
+    /// `wss://…/v1/realtime?model=…` with the account's key (D-039).
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<super::realtime::RealtimeConnection, ProviderError> {
+        let mut url = super::realtime::websocket_url(&self.base_url, "realtime")?;
+        url.query_pairs_mut()
+            .append_pair("model", context.deployment.model());
+        super::realtime::connect(
+            PROVIDER,
+            url,
+            vec![
+                (header::AUTHORIZATION, self.authorization_header()?),
+                (
+                    header::HeaderName::from_static("x-client-request-id"),
+                    header::HeaderValue::from_str(&context.correlation_id.0.to_string())
+                        .map_err(|_| ProviderError::new(ProviderErrorCategory::Internal))?,
+                ),
+            ],
+            self.handshake_timeout,
+            crate::domain::realtime::Dialect::Ga,
+        )
+        .await
+    }
+
     /// `GET models` returns every model in one page.
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         let response = self.get("models")?.send().await.map_err(request_error)?;
@@ -279,8 +412,9 @@ struct ChatWireRequest {
 #[derive(Serialize)]
 struct WireMessage {
     role: &'static str,
-    /// Null on an assistant message that only calls tools.
-    content: Option<String>,
+    /// Text, or parts where the message carries images (D-036); null on an
+    /// assistant message that only calls tools.
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -413,6 +547,7 @@ fn parse_choice(value: &Value) -> Result<ChatChoice, ProviderError> {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason,
         tool_calls,
@@ -550,6 +685,25 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
         .and_then(|v| v.get("cached_tokens"))
         .and_then(Value::as_u64)
         .map(crate::domain::inference::TokenCounter::exact);
+    // Audio heard and spoken (D-038), within the totals.
+    let audio = |details: &str| {
+        value
+            .get(details)
+            .and_then(|v| v.get("audio_tokens"))
+            .and_then(Value::as_u64)
+            .filter(|tokens| *tokens > 0)
+            .map(crate::domain::inference::TokenCounter::exact)
+    };
+    let audio = crate::domain::inference::AudioCounters {
+        input_tokens: audio("prompt_tokens_details"),
+        output_tokens: audio("completion_tokens_details"),
+        ..Default::default()
+    };
+    if audio.input_tokens.and_then(|c| c.value()) > Some(input)
+        || audio.output_tokens.and_then(|c| c.value()) > Some(output)
+    {
+        return Err(protocol_error());
+    }
     let (output, reasoning) = super::split_reasoning(value, input, output);
     Usage::complete(
         crate::domain::inference::TokenCounter::exact(input),
@@ -558,7 +712,7 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
         reasoning,
         None,
     )
-    .map(Some)
+    .map(|usage| Some(usage.with_audio(audio)))
     .map_err(|_| protocol_error())
 }
 
@@ -1111,6 +1265,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),

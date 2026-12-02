@@ -12,10 +12,21 @@ import { CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 /** A call the model made (D-032), as a response returns it. */
 export type ToolCall = { id: string; type: 'function'; function: { name: string; arguments: string } };
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+/** An image attached to a user message (D-036), sent as a base64 `data:` URL. */
+export type ChatImage = { name: string; mediaType: ImageMediaType; bytes: number; dataUrl: string; width?: number; height?: number };
+/** The audio formats a chat message may carry (D-038). */
+export type ChatAudioFormat = 'wav' | 'mp3';
+/** An audio clip attached to a user message (D-038), held as a base64
+ * `data:` URL to play; sent as an `input_audio` part of its base64 and
+ * format. */
+export type ChatAudio = { name: string; format: ChatAudioFormat; mediaType: 'audio/wav' | 'audio/mpeg'; bytes: number; dataUrl: string; durationMs?: number };
 /** A message. An assistant message that called tools carries its
  * `tool_calls` (an empty `content` is then sent as null); a `tool` message
- * answers one of them by `tool_call_id`. */
-export type ChatMessage = { role: ChatRole; content: string; tool_calls?: ToolCall[]; tool_call_id?: string };
+ * answers one of them by `tool_call_id`. A user message with `images` or
+ * `audio` is sent as content parts: its text, then each image, then each
+ * clip. */
+export type ChatMessage = { role: ChatRole; content: string; tool_calls?: ToolCall[]; tool_call_id?: string; images?: ChatImage[]; audio?: ChatAudio[] };
 /** A function the model may call; `parameters` is a JSON Schema object. */
 export type PlaygroundTool = { type: 'function'; function: { name: string; description?: string; parameters?: Record<string, unknown> } };
 export type ToolChoice = 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -65,9 +76,18 @@ export function hasClient(language: Language): boolean {
   return language !== 'curl' && language !== 'javascript';
 }
 
-/** The JSON body the gateway receives, fields in the contract's order. */
-export function requestBody(request: PlaygroundRequest): Record<string, unknown> {
-  const body: Record<string, unknown> = { model: request.model, messages: request.messages.map(wireMessage) };
+/** A clip's base64, as an `input_audio` part sends it. */
+export const clipBase64 = (clip: ChatAudio) => clip.dataUrl.slice(clip.dataUrl.indexOf(',') + 1);
+
+/** Stand-ins for each image's URL and each clip's base64 in a body. */
+type MediaValues = { url: (image: ChatImage) => unknown; data: (clip: ChatAudio) => unknown };
+const realMedia: MediaValues = { url: image => image.dataUrl, data: clipBase64 };
+
+/** The JSON body the gateway receives, fields in the contract's order. An
+ * image's URL is `url(image)`: its data URL, unless code stands in for it;
+ * a clip's data is `data(clip)`, its base64 unless code stands in. */
+export function requestBody(request: PlaygroundRequest, url: (image: ChatImage) => unknown = realMedia.url, data: (clip: ChatAudio) => unknown = realMedia.data): Record<string, unknown> {
+  const body: Record<string, unknown> = { model: request.model, messages: request.messages.map(message => wireMessage(message, { url, data })) };
   if (request.temperature !== undefined) body.temperature = request.temperature;
   if (request.max_tokens !== undefined) body.max_tokens = request.max_tokens;
   if (request.tools?.length) body.tools = request.tools.map(wireTool);
@@ -76,12 +96,25 @@ export function requestBody(request: PlaygroundRequest): Record<string, unknown>
   return body;
 }
 
+/** A message's content parts (D-036, D-038): its text, if any, then its
+ * images, then its audio clips. */
+function contentParts(message: ChatMessage, { url, data }: MediaValues): Record<string, unknown>[] {
+  return [
+    ...(message.content ? [{ type: 'text', text: message.content }] : []),
+    ...(message.images ?? []).map(image => ({ type: 'image_url', image_url: { url: url(image) } })),
+    ...(message.audio ?? []).map(clip => ({ type: 'input_audio', input_audio: { data: data(clip), format: clip.format } })),
+  ];
+}
+
+/** Whether a message is sent as content parts. */
+const hasParts = (message: ChatMessage) => Boolean(message.images?.length || message.audio?.length);
+
 /** A message as the contract has it: only the fields it uses. */
-function wireMessage(message: ChatMessage): Record<string, unknown> {
+function wireMessage(message: ChatMessage, media: MediaValues = realMedia): Record<string, unknown> {
   const calls = message.tool_calls?.length ? message.tool_calls : undefined;
   return {
     role: message.role,
-    content: calls && message.content === '' ? null : message.content,
+    content: hasParts(message) ? contentParts(message, media) : calls && message.content === '' ? null : message.content,
     ...(calls ? { tool_calls: calls.map(call => ({ id: call.id, type: 'function', function: { name: call.function.name, arguments: call.function.arguments } })) } : {}),
     ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
   };
@@ -96,6 +129,85 @@ function wireTool(tool: PlaygroundTool): Record<string, unknown> {
 }
 
 const hasTools = (request: PlaygroundRequest) => Boolean(request.tools?.length);
+const hasImages = (request: PlaygroundRequest) => request.messages.some(message => message.images?.length);
+const hasAudio = (request: PlaygroundRequest) => request.messages.some(message => message.audio?.length);
+/** Whether the request carries files the code reads: images or clips. */
+const hasMedia = (request: PlaygroundRequest) => hasImages(request) || hasAudio(request);
+
+/** One image of a request as code reads it: from a file, `photo.png` for
+ * one, `photo-1.png`, `photo-2.jpg`… for several, so the code stays short
+ * and runnable instead of holding megabytes of base64. */
+export type ImageFile = { image: ChatImage; file: string; number: number };
+
+const extensions: Record<ImageMediaType, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+
+/** The files a request's images are read from, in the order sent. */
+export function imageFiles(request: PlaygroundRequest): ImageFile[] {
+  const images = request.messages.flatMap(message => message.images ?? []);
+  return images.map((image, index) => ({
+    image,
+    number: index + 1,
+    file: `${images.length === 1 ? 'photo' : `photo-${index + 1}`}.${extensions[image.mediaType]}`,
+  }));
+}
+
+/** An image or clip of a request as code reads it, in the order the body
+ * holds them: `variable` and `camel` name the value code reads it into (a
+ * data URL for an image, base64 for a clip). Clips are read from
+ * `clip.wav`, or `clip-1.wav`, `clip-2.mp3`… for several. */
+export type MediaFile = { media: ChatImage | ChatAudio; audio: boolean; file: string; number: number; variable: string; camel: string };
+
+/** The files a request's images and clips are read from, in body order:
+ * each message's images, then its clips. */
+export function mediaFiles(request: PlaygroundRequest): MediaFile[] {
+  const images = imageFiles(request);
+  const clips = request.messages.flatMap(message => message.audio ?? []);
+  const files: MediaFile[] = [];
+  for (const message of request.messages) {
+    for (const image of message.images ?? []) {
+      const file = images.find(item => item.image === image)!;
+      files.push({ media: image, audio: false, file: file.file, number: file.number, variable: `image_${file.number}`, camel: `image${file.number}` });
+    }
+    for (const clip of message.audio ?? []) {
+      const number = clips.indexOf(clip) + 1;
+      files.push({ media: clip, audio: true, file: `${clips.length === 1 ? 'clip' : `clip-${number}`}.${clip.format}`, number, variable: `audio_${number}`, camel: `audio${number}` });
+    }
+  }
+  return files;
+}
+
+/** The file of `media` among `files`. */
+const fileOf = (files: MediaFile[], media: ChatImage | ChatAudio) => files.find(file => file.media === media)!;
+
+/** Marks that stand in a body's text for each image's URL and each clip's
+ * data, unlike anything else in it, so code can put an expression in their
+ * place. */
+function mediaMarks(request: PlaygroundRequest, files: MediaFile[]): Map<ChatImage | ChatAudio, string> {
+  const plain = JSON.stringify(requestBody(request, () => '', () => ''));
+  let base = 'GATEWAY_IMAGE';
+  while (plain.includes(base)) base += '_X';
+  return new Map(files.map((file, index) => [file.media, `${base}_${index + 1}_`]));
+}
+
+/** Code in a literal: written as it is, not as a string. */
+class Code {
+  constructor(readonly text: string) {}
+}
+
+/** Code standing in for each image's URL and clip's data: its variable. */
+const mediaVariables = (files: MediaFile[], name: (file: MediaFile) => string): MediaValues => ({
+  url: image => new Code(name(fileOf(files, image))),
+  data: clip => new Code(name(fileOf(files, clip))),
+});
+
+/** The setup line about the image and audio files, when there are any. */
+function imageSetup(request: PlaygroundRequest): string {
+  const files = mediaFiles(request);
+  if (!files.length) return '';
+  const names = files.map(file => file.file);
+  const kind = files.every(file => !file.audio) ? ['image', 'images'] : files.every(file => file.audio) ? ['audio clip', 'audio clips'] : ['file', 'files'];
+  return ` Save the attached ${names.length === 1 ? `${kind[0]} as ${names[0]}` : `${kind[1]} as ${names.slice(0, -1).join(', ')} and ${names.at(-1)}`} in the folder you run it from.`;
+}
 /** The function a `tool_choice` names, when it names one. */
 const choiceName = (choice: ToolChoice | undefined) => (typeof choice === 'object' ? choice.function.name : null);
 
@@ -104,6 +216,7 @@ const choiceName = (choice: ToolChoice | undefined) => (typeof choice === 'objec
  * null. Objects and arrays go on one line, `{ … }` spaced when `spaced`. */
 function literal(value: unknown, string: (text: string) => string, keyword: (word: 'true' | 'false' | 'null') => string, spaced = false): string {
   const self = (inner: unknown) => literal(inner, string, keyword, spaced);
+  if (value instanceof Code) return value.text;
   if (value === null || value === undefined) return keyword('null');
   if (typeof value === 'boolean') return keyword(value ? 'true' : 'false');
   if (typeof value === 'number') return String(value);
@@ -123,7 +236,21 @@ export function snippet(language: Language, style: CodeStyle, request: Playgroun
       : 'curl is raw HTTP; choose another language for a client.'
     : undefined;
   const make = generators[language][shown];
-  const { setup, code } = make(request, baseUrl, options.stream);
+  // The code finds each image's file by the image object: the same image
+  // sent twice is two files, so each occurrence is its own object.
+  const distinct = hasMedia(request)
+    ? {
+        ...request,
+        messages: request.messages.map(message => (message.images || message.audio
+          ? {
+              ...message,
+              ...(message.images ? { images: message.images.map(image => ({ ...image })) } : {}),
+              ...(message.audio ? { audio: message.audio.map(clip => ({ ...clip })) } : {}),
+            }
+          : message)),
+      }
+    : request;
+  const { setup, code } = make(distinct, baseUrl, options.stream);
   return { language, style: shown, syntax: syntaxOf[language], setup, code, ...(note ? { note } : {}) };
 }
 
@@ -174,17 +301,72 @@ const shellQuoted = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 const float = (value: number) => (Number.isInteger(value) ? value.toFixed(1) : String(value));
 
 /** The body as JSON, with U+2028 and U+2029 escaped so no source shows
- * them raw. */
-function json(request: PlaygroundRequest, indent = 0): string {
-  return JSON.stringify(requestBody(request), null, indent || undefined)
+ * them raw. Each image's URL is `url(image)`, each clip's data `data(clip)`. */
+function json(request: PlaygroundRequest, indent = 0, url?: (image: ChatImage) => unknown, data?: (clip: ChatAudio) => unknown): string {
+  return JSON.stringify(requestBody(request, url, data), null, indent || undefined)
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
 }
 
+/** The body's JSON in pieces around each image's URL and each clip's
+ * data: `pieces[0]`, the first file's value, `pieces[1]`, and so on. With
+ * `prefix` an image URL's `data:<type>;base64,` stays in the text and only
+ * the base64 goes between. */
+function jsonPieces(request: PlaygroundRequest, indent = 0, prefix = false): { pieces: string[]; files: MediaFile[] } {
+  const files = mediaFiles(request);
+  const marks = mediaMarks(request, files);
+  const text = json(request, indent, image => `${prefix ? `data:${image.mediaType};base64,` : ''}${marks.get(image)}`, clip => marks.get(clip));
+  const pieces: string[] = [];
+  let rest = text;
+  for (const file of files) {
+    const at = rest.indexOf(marks.get(file.media)!);
+    pieces.push(rest.slice(0, at));
+    rest = rest.slice(at + marks.get(file.media)!.length);
+  }
+  pieces.push(rest);
+  return { pieces, files };
+}
+
+/** The body's JSON with each image's URL and clip's data, a string,
+ * replaced by `variable(file)`: JSON that is code in a language whose
+ * object literals are JSON's. */
+function jsonWithVariables(request: PlaygroundRequest, indent: number, variable: (file: MediaFile) => string): string {
+  const { pieces, files } = jsonPieces(request, indent);
+  // Each piece but the last ends with the URL's opening quote, and each
+  // but the first starts with its closing one.
+  return pieces.map((piece, index) => {
+    const start = index === 0 ? piece : piece.slice(1);
+    return index < files.length ? `${start.slice(0, -1)}${variable(files[index])}` : start;
+  }).join('');
+}
+
 // ----------------------------------------------------------------- curl
 
+/** A request with images or clips, in shell: `printf` (a shell builtin, so
+ * no file goes on a command line) writes the body to request.json with each
+ * file's base64 between the pieces of JSON, and curl sends that file. */
+function curlWithImages(request: PlaygroundRequest, baseUrl: string, stream: boolean): { setup: string; code: string } {
+  const { pieces, files } = jsonPieces(request, 2, true);
+  const words = pieces.flatMap((piece, index) => [
+    shellQuoted(piece),
+    ...(index < files.length ? [`"$(base64 < ${shellQuoted(files[index].file)} | tr -d '\\n')"`] : []),
+  ]);
+  return {
+    setup: `Needs curl, base64 and uuidgen. Set GATEWAY_API_KEY to an API key with the Inference scope.${imageSetup(request)}`,
+    code: [
+      "printf '%s' \\",
+      ...words.map((word, index) => `  ${word}${index < words.length - 1 ? ' \\' : ' > request.json'}`),
+      `curl ${stream ? '-N ' : ''}${shellQuoted(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)} \\`,
+      '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
+      '  -H "Content-Type: application/json" \\',
+      '  -H "Idempotency-Key: $(uuidgen)" \\',
+      '  --data-binary @request.json',
+    ].join('\n'),
+  };
+}
+
 const curl: Record<CodeStyle, Generator> = {
-  raw: (request, baseUrl, stream) => ({
+  raw: (request, baseUrl, stream) => hasMedia(request) ? curlWithImages(request, baseUrl, stream) : ({
     setup: 'Needs curl and uuidgen. Set GATEWAY_API_KEY to an API key with the Inference scope.',
     code: [
       `curl ${stream ? '-N ' : ''}${shellQuoted(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)} \\`,
@@ -203,7 +385,45 @@ const pyKeywords = { true: 'True', false: 'False', null: 'None' } as const;
 /** A JSON value as a Python literal. */
 const pyLiteral = (value: unknown) => literal(value, jsonString, word => pyKeywords[word]);
 const pyList = (items: unknown[]) => `[\n${items.map(item => `    ${pyLiteral(item)},`).join('\n')}\n]`;
-const pyMessages = (request: PlaygroundRequest) => pyList(request.messages.map(wireMessage));
+/** The messages as a Python list. A message with images or clips: the
+ * client's content parts, reading each file, or (raw) parts whose URL or
+ * data is the file's variable. */
+function pyMessages(request: PlaygroundRequest, client = false): string {
+  const files = mediaFiles(request);
+  const variables = mediaVariables(files, file => file.variable);
+  return pyList(request.messages.map(message => {
+    if (!client || !hasParts(message)) return wireMessage(message, variables);
+    return {
+      role: message.role,
+      content: [
+        ...(message.content ? [new Code(`TextContentPart(${jsonString(message.content)})`)] : []),
+        ...(message.images ?? []).map(image => new Code(`ImageContentPart.from_bytes(Path(${jsonString(fileOf(files, image).file)}).read_bytes(), ${jsonString(image.mediaType)})`)),
+        ...(message.audio ?? []).map(clip => new Code(`InputAudioContentPart.from_bytes(Path(${jsonString(fileOf(files, clip).file)}).read_bytes(), ${jsonString(clip.format)})`)),
+      ],
+    };
+  }));
+}
+
+/** Python that reads each image file into a data URL and each clip into
+ * base64, for raw HTTP. */
+function pyImageUrls(request: PlaygroundRequest): string[] {
+  const files = mediaFiles(request);
+  if (!files.length) return [];
+  return [
+    ...(hasImages(request)
+      ? [
+          'def image_url(path, media_type):',
+          '    # The image file at `path` as a base64 data: URL.',
+          '    return "data:" + media_type + ";base64," + base64.b64encode(Path(path).read_bytes()).decode()',
+          '',
+          '',
+        ]
+      : []),
+    ...files.map(file => (file.audio
+      ? `${file.variable} = base64.b64encode(Path(${jsonString(file.file)}).read_bytes()).decode()`
+      : `${file.variable} = image_url(${jsonString(file.file)}, ${jsonString(file.media.mediaType)})`)),
+  ];
+}
 const pyTools = (request: PlaygroundRequest) => pyList((request.tools ?? []).map(wireTool));
 
 function pyKwargs(request: PlaygroundRequest): string {
@@ -218,15 +438,22 @@ function pyKwargs(request: PlaygroundRequest): string {
 
 const python: Record<CodeStyle, Generator> = {
   client: (request, baseUrl, stream) => ({
-    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+`,
+    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+${imageSetup(request)}`,
     code: [
       'import os',
+      ...(hasMedia(request) ? ['from pathlib import Path'] : []),
       '',
-      stream
-        ? `from qucelerate_ai_gateway import ChoiceDelta, Client, ResponseCompleted${hasTools(request) ? ', ToolCallDelta' : ''}`
-        : 'from qucelerate_ai_gateway import Client',
+      `from qucelerate_ai_gateway import ${[
+        ...(stream ? ['ChoiceDelta'] : []),
+        'Client',
+        ...(hasImages(request) ? ['ImageContentPart'] : []),
+        ...(hasAudio(request) ? ['InputAudioContentPart'] : []),
+        ...(stream ? ['ResponseCompleted'] : []),
+        ...(hasMedia(request) ? ['TextContentPart'] : []),
+        ...(stream && hasTools(request) ? ['ToolCallDelta'] : []),
+      ].join(', ')}`,
       '',
-      `messages = ${pyMessages(request)}`,
+      `messages = ${pyMessages(request, true)}`,
       ...(hasTools(request) ? [`tools = ${pyTools(request)}`] : []),
       '',
       `with Client(${jsonString(baseUrl)}, os.environ["GATEWAY_API_KEY"]) as client:`,
@@ -262,13 +489,17 @@ const python: Record<CodeStyle, Generator> = {
     ].join('\n'),
   }),
   raw: (request, baseUrl, stream) => ({
-    setup: 'Standard library only (Python 3.8+).',
+    setup: `Standard library only (Python 3.8+).${imageSetup(request)}`,
     code: [
+      ...(hasMedia(request) ? ['import base64'] : []),
       'import json',
       'import os',
       'import urllib.request',
       'import uuid',
+      ...(hasMedia(request) ? ['from pathlib import Path'] : []),
       '',
+      ...pyImageUrls(request),
+      ...(hasMedia(request) ? [''] : []),
       `body = ${pyBody(request)}`,
       'request = urllib.request.Request(',
       `    ${jsonString(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)},`,
@@ -331,8 +562,9 @@ function pyBody(request: PlaygroundRequest): string {
 
 const javascript: Record<CodeStyle, Generator> = {
   raw: (request, baseUrl, stream) => ({
-    setup: 'Node.js 18 or later, no dependencies: save as chat.mjs and run GATEWAY_API_KEY=… node chat.mjs. (In a browser, never ship a key to the page; call the gateway from your server.)',
+    setup: `Node.js 18 or later, no dependencies: save as chat.mjs and run GATEWAY_API_KEY=… node chat.mjs.${imageSetup(request)} (In a browser, never ship a key to the page; call the gateway from your server.)`,
     code: [
+      ...jsImageUrls(request),
       `const response = await fetch(${jsonString(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)}, {`,
       '  method: "POST",',
       '  headers: {',
@@ -382,7 +614,29 @@ const javascript: Record<CodeStyle, Generator> = {
 };
 
 function jsBody(request: PlaygroundRequest): string {
-  return json(request, 2).replace(/\n/g, '\n  ');
+  const body = hasMedia(request) ? jsonWithVariables(request, 2, file => file.camel) : json(request, 2);
+  return body.replace(/\n/g, '\n  ');
+}
+
+/** JavaScript that reads each image file into a data URL and each clip
+ * into base64. */
+function jsImageUrls(request: PlaygroundRequest): string[] {
+  const files = mediaFiles(request);
+  if (!files.length) return [];
+  return [
+    'import { readFile } from "node:fs/promises";',
+    '',
+    ...(hasImages(request)
+      ? [
+          '// The image file at `path` as a base64 data: URL.',
+          'const imageUrl = async (path, mediaType) => `data:${mediaType};base64,${(await readFile(path)).toString("base64")}`;',
+        ]
+      : []),
+    ...files.map(file => (file.audio
+      ? `const ${file.camel} = (await readFile(${jsonString(file.file)})).toString("base64");`
+      : `const ${file.camel} = await imageUrl(${jsonString(file.file)}, ${jsonString(file.media.mediaType)});`)),
+    '',
+  ];
 }
 
 // ----------------------------------------------------------------- Rust
@@ -390,7 +644,15 @@ function jsBody(request: PlaygroundRequest): string {
 /** A JSON value as a `serde_json::json!` literal. */
 const rustLiteral = (value: unknown) => literal(value, rustString, word => word, true);
 
-function rustMessage(m: ChatMessage): string {
+function rustMessage(m: ChatMessage, files: MediaFile[] = []): string {
+  if (hasParts(m)) {
+    const parts = [
+      ...(m.content ? [`ContentPart::text(${rustString(m.content)})`] : []),
+      ...(m.images ?? []).map(image => `ContentPart::image(${rustString(image.mediaType)}, &${fileOf(files, image).variable})`),
+      ...(m.audio ?? []).map(clip => `ContentPart::audio(AudioFormat::${clip.format === 'wav' ? 'Wav' : 'Mp3'}, &${fileOf(files, clip).variable})`),
+    ];
+    return `Message::user_parts(vec![${parts.join(', ')}])`;
+  }
   if (m.role === 'tool') return `Message::tool(${rustString(m.tool_call_id ?? '')}, ${rustString(m.content)})`;
   if (m.tool_calls?.length) {
     const calls = m.tool_calls.map(call => `ToolCall::new(${rustString(call.id)}, ${rustString(call.function.name)}, ${rustString(call.function.arguments)})`);
@@ -415,7 +677,7 @@ function rustChoice(choice: ToolChoice): string {
 
 /** The client's names a Rust snippet uses. */
 function rustImports(request: PlaygroundRequest, stream: boolean): string {
-  const names = ['ChatRequest', 'Client', 'Message'];
+  const names = [...(hasAudio(request) ? ['AudioFormat'] : []), 'ChatRequest', 'Client', ...(hasMedia(request) ? ['ContentPart'] : []), 'Message'];
   if (stream) names.push('StreamEvent');
   if (hasTools(request)) names.push('Tool');
   if (request.messages.some(m => m.role !== 'tool' && m.tool_calls?.length)) names.push('ToolCall');
@@ -429,7 +691,7 @@ const rust: Record<CodeStyle, Generator> = {
       `ChatRequest::new(`,
       `        ${rustString(request.model)},`,
       `        vec![`,
-      ...request.messages.map(m => `            ${rustMessage(m)},`),
+      ...request.messages.map(m => `            ${rustMessage(m, mediaFiles(request))},`),
       `        ],`,
       `    )`,
       ...(request.temperature !== undefined ? [`    .temperature(${float(request.temperature)})`] : []),
@@ -446,6 +708,7 @@ const rust: Record<CodeStyle, Generator> = {
         'tokio = { version = "1", features = ["macros", "rt-multi-thread"] }',
         ...(stream ? ['futures-util = "0.3"'] : []),
         ...(request.tools?.some(tool => tool.function.parameters !== undefined) ? ['serde_json = "1"'] : []),
+        ...(hasMedia(request) ? [`#${imageSetup(request)}`] : []),
       ].join('\n'),
       code: [
         ...(stream ? ['use futures_util::StreamExt;'] : []),
@@ -453,6 +716,7 @@ const rust: Record<CodeStyle, Generator> = {
         '',
         '#[tokio::main]',
         'async fn main() -> Result<(), Box<dyn std::error::Error>> {',
+        ...mediaFiles(request).map(file => `    let ${file.variable} = std::fs::read(${rustString(file.file)})?;`),
         `    let client = Client::builder(${rustString(baseUrl)})`,
         '        .api_key(std::env::var("GATEWAY_API_KEY")?)',
         '        .build()?;',
@@ -504,6 +768,7 @@ const rust: Record<CodeStyle, Generator> = {
       '[dependencies]',
       'reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }',
       'serde_json = "1"',
+      ...(hasMedia(request) ? [`#${imageSetup(request)}`] : []),
     ].join('\n'),
     code: [
       ...(stream ? ['use std::io::{BufRead, BufReader, Write};'] : []),
@@ -516,6 +781,9 @@ const rust: Record<CodeStyle, Generator> = {
       '    // RandomState is seeded from the operating system per process.',
       '    let random = RandomState::new().build_hasher().finish();',
       '    let idempotency_key = format!("{:016x}{:x}", random, SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());',
+      ...mediaFiles(request).map(file => (file.audio
+        ? `    let ${file.variable} = file_base64(${rustString(file.file)})?;`
+        : `    let ${file.variable} = image_url(${rustString(file.file)}, ${rustString(file.media.mediaType)})?;`)),
       `    let body = serde_json::json!(${rustJson(request)});`,
       '    let response = reqwest::blocking::Client::new()',
       `        .post(${rustString(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)})`,
@@ -565,6 +833,34 @@ const rust: Record<CodeStyle, Generator> = {
           ]),
       '    Ok(())',
       '}',
+      ...(hasImages(request)
+        ? [
+            '',
+            '/// The image file at `path` as a base64 `data:` URL.',
+            'fn image_url(path: &str, media_type: &str) -> std::io::Result<String> {',
+            '    Ok(format!("data:{media_type};base64,{}", file_base64(path)?))',
+            '}',
+          ]
+        : []),
+      ...(hasMedia(request)
+        ? [
+            '',
+            '/// The file at `path` in standard base64.',
+            'fn file_base64(path: &str) -> std::io::Result<String> {',
+            '    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";',
+            '    let bytes = std::fs::read(path)?;',
+            '    let mut text = String::with_capacity((bytes.len() + 2) / 3 * 4);',
+            '    for chunk in bytes.chunks(3) {',
+            '        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];',
+            '        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);',
+            '        for i in 0..4 {',
+            "            text.push(if i <= chunk.len() { ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });",
+            '        }',
+            '    }',
+            '    Ok(text)',
+            '}',
+          ]
+        : []),
     ].join('\n'),
   }),
 };
@@ -575,7 +871,7 @@ function rustJson(request: PlaygroundRequest): string {
     '{',
     `        "model": ${rustString(request.model)},`,
     '        "messages": [',
-    ...request.messages.map(m => `            ${rustLiteral(wireMessage(m))},`),
+    ...request.messages.map(m => `            ${rustLiteral(wireMessage(m, mediaVariables(mediaFiles(request), file => file.variable)))},`),
     '        ],',
     ...(request.temperature !== undefined ? [`        "temperature": ${float(request.temperature)},`] : []),
     ...(request.max_tokens !== undefined ? [`        "max_tokens": ${request.max_tokens},`] : []),
@@ -591,7 +887,15 @@ function rustJson(request: PlaygroundRequest): string {
 
 const goRole: Record<ChatRole, string> = { system: 'RoleSystem', developer: 'RoleDeveloper', user: 'RoleUser', assistant: 'RoleAssistant', tool: 'RoleTool' };
 
-function goMessage(m: ChatMessage): string {
+function goMessage(m: ChatMessage, files: MediaFile[] = []): string {
+  if (hasParts(m)) {
+    const parts = [
+      ...(m.content ? [`gateway.TextPart(${jsonString(m.content)})`] : []),
+      ...(m.images ?? []).map(image => `gateway.ImagePart(${jsonString(image.mediaType)}, ${fileOf(files, image).camel}, "")`),
+      ...(m.audio ?? []).map(clip => `gateway.InputAudioPart(${fileOf(files, clip).camel}, gateway.AudioFormat${clip.format.toUpperCase()})`),
+    ];
+    return `gateway.UserParts(${parts.join(', ')})`;
+  }
   const fields = [`Role: gateway.${goRole[m.role]}`, `Content: ${jsonString(m.content)}`];
   if (m.tool_calls?.length) {
     const calls = m.tool_calls.map(call => `{ID: ${jsonString(call.id)}, Type: "function", Function: gateway.FunctionCall{Name: ${jsonString(call.function.name)}, Arguments: ${jsonString(call.function.arguments)}}}`);
@@ -616,7 +920,7 @@ function goChoice(choice: ToolChoice): string {
 
 const go: Record<CodeStyle, Generator> = {
   client: (request, baseUrl, stream) => ({
-    setup: `go get github.com/qucelerate/ai-gateway/clients/go@${GO_MODULE_VERSION}  # Go 1.22+`,
+    setup: `go get github.com/qucelerate/ai-gateway/clients/go@${GO_MODULE_VERSION}  # Go 1.22+${imageSetup(request)}`,
     code: [
       'package main',
       '',
@@ -635,11 +939,17 @@ const go: Record<CodeStyle, Generator> = {
       '\tif err != nil {',
       '\t\tlog.Fatal(err)',
       '\t}',
+      ...mediaFiles(request).flatMap(file => [
+        `\t${file.camel}, err := os.ReadFile(${jsonString(file.file)})`,
+        '\tif err != nil {',
+        '\t\tlog.Fatal(err)',
+        '\t}',
+      ]),
       ...(request.tool_choice !== undefined ? [`\ttoolChoice := ${goChoice(request.tool_choice)}`] : []),
       '\trequest := gateway.ChatRequest{',
       `\t\tModel: ${jsonString(request.model)},`,
       '\t\tMessages: []gateway.Message{',
-      ...request.messages.map(m => `\t\t\t${goMessage(m)},`),
+      ...request.messages.map(m => `\t\t\t${goMessage(m, mediaFiles(request))},`),
       '\t\t},',
       ...(request.temperature !== undefined ? [`\t\tTemperature: gateway.Float(${float(request.temperature)}),`] : []),
       ...(request.max_tokens !== undefined ? [`\t\tMaxTokens: gateway.Int(${request.max_tokens}),`] : []),
@@ -696,7 +1006,7 @@ const go: Record<CodeStyle, Generator> = {
     ].join('\n'),
   }),
   raw: (request, baseUrl, stream) => ({
-    setup: 'Standard library only (Go 1.20+).',
+    setup: `Standard library only (Go 1.20+).${imageSetup(request)}`,
     code: [
       'package main',
       '',
@@ -704,6 +1014,7 @@ const go: Record<CodeStyle, Generator> = {
       ...(stream ? ['\t"bufio"'] : []),
       '\t"bytes"',
       '\t"crypto/rand"',
+      ...(hasMedia(request) ? ['\t"encoding/base64"'] : []),
       '\t"encoding/hex"',
       '\t"encoding/json"',
       '\t"fmt"',
@@ -715,7 +1026,15 @@ const go: Record<CodeStyle, Generator> = {
       ')',
       '',
       'func main() {',
-      `\tbody := []byte(${goRawString(json(request, 2))})`,
+      ...mediaFiles(request).flatMap(file => [
+        file.audio
+          ? `\t${file.camel}, err := fileBase64(${jsonString(file.file)})`
+          : `\t${file.camel}, err := imageURL(${jsonString(file.file)}, ${jsonString(file.media.mediaType)})`,
+        '\tif err != nil {',
+        '\t\tlog.Fatal(err)',
+        '\t}',
+      ]),
+      `\tbody := []byte(${goBody(request)})`,
       `\treq, err := http.NewRequest("POST", ${jsonString(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)}, bytes.NewReader(body))`,
       '\tif err != nil {',
       '\t\tlog.Fatal(err)',
@@ -794,9 +1113,45 @@ const go: Record<CodeStyle, Generator> = {
             '\tfmt.Println("usage:", answer.Usage)',
           ]),
       '}',
+      ...(hasImages(request) ? goImageUrl : []),
+      ...(hasAudio(request) ? goFileBase64 : []),
     ].join('\n'),
   }),
 };
+
+/** The body as a Go string expression: the JSON, with each image's
+ * variable between its pieces. */
+function goBody(request: PlaygroundRequest): string {
+  if (!hasMedia(request)) return goRawString(json(request, 2));
+  const { pieces, files } = jsonPieces(request, 2);
+  return pieces.flatMap((piece, index) => [goRawString(piece), ...(index < files.length ? [files[index].camel] : [])]).join(' + ');
+}
+
+/** Go that reads an image file into a data URL, after main. */
+const goImageUrl = [
+  '',
+  '// imageURL is the image file at path as a base64 data: URL.',
+  'func imageURL(path, mediaType string) (string, error) {',
+  '\tdata, err := os.ReadFile(path)',
+  '\tif err != nil {',
+  '\t\treturn "", err',
+  '\t}',
+  '\treturn "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data), nil',
+  '}',
+];
+
+/** Go that reads a file into base64, after main. */
+const goFileBase64 = [
+  '',
+  '// fileBase64 is the file at path in standard base64.',
+  'func fileBase64(path string) (string, error) {',
+  '\tdata, err := os.ReadFile(path)',
+  '\tif err != nil {',
+  '\t\treturn "", err',
+  '\t}',
+  '\treturn base64.StdEncoding.EncodeToString(data), nil',
+  '}',
+];
 
 /** A Go raw string when the text allows one, else an interpreted one. */
 function goRawString(text: string): string {
@@ -805,7 +1160,15 @@ function goRawString(text: string): string {
 
 // ----------------------------------------------------------------- Java
 
-function javaMessage(m: ChatMessage): string {
+function javaMessage(m: ChatMessage, files: MediaFile[] = []): string {
+  if (hasParts(m)) {
+    const parts = [
+      ...(m.content ? [`ContentPart.text(${javaString(m.content)})`] : []),
+      ...(m.images ?? []).map(image => `ContentPart.image(Files.readAllBytes(Path.of(${javaString(fileOf(files, image).file)})), ${javaString(image.mediaType)}, null)`),
+      ...(m.audio ?? []).map(clip => `ContentPart.audio(Files.readAllBytes(Path.of(${javaString(fileOf(files, clip).file)})), ${javaString(clip.format)})`),
+    ];
+    return `Message.userParts(${parts.join(', ')})`;
+  }
   if (m.role === 'tool') return `Message.tool(${javaString(m.tool_call_id ?? '')}, ${javaString(m.content)})`;
   if (m.tool_calls?.length) {
     const calls = m.tool_calls.map(call => `ToolCall.of(${javaString(call.id)}, ${javaString(call.function.name)}, ${javaString(call.function.arguments)})`);
@@ -842,25 +1205,27 @@ const java: Record<CodeStyle, Generator> = {
       ...(request.tool_choice !== undefined ? ['ToolChoice'] : []),
     ];
     return {
-      setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).`,
+      setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).${imageSetup(request)}`,
       code: [
         'import com.qucelerate.aigateway.ChatRequest;',
         ...(stream ? ['import com.qucelerate.aigateway.ChatStream;'] : ['import com.qucelerate.aigateway.ChatResponse;']),
+        ...(hasMedia(request) ? ['import com.qucelerate.aigateway.ContentPart;'] : []),
         'import com.qucelerate.aigateway.GatewayClient;',
         'import com.qucelerate.aigateway.Message;',
         ...(stream ? ['import com.qucelerate.aigateway.StreamEvent;'] : []),
         ...toolNames.map(name => `import com.qucelerate.aigateway.${name};`),
         ...(javaNeedsJson(request) ? ['import com.fasterxml.jackson.databind.ObjectMapper;'] : []),
+        ...(hasMedia(request) ? ['import java.nio.file.Files;', 'import java.nio.file.Path;'] : []),
         'import java.util.List;',
         '',
         'public class Chat {',
-        `    public static void main(String[] args)${javaNeedsJson(request) ? ' throws Exception' : ''} {`,
+        `    public static void main(String[] args)${javaNeedsJson(request) || hasMedia(request) ? ' throws Exception' : ''} {`,
         ...(javaNeedsJson(request) ? ['        ObjectMapper json = new ObjectMapper();'] : []),
         `        GatewayClient client = GatewayClient.builder(${javaString(baseUrl)})`,
         '                .apiKey(System.getenv("GATEWAY_API_KEY"))',
         '                .build();',
         `        ChatRequest request = new ChatRequest(${javaString(request.model)}, List.of(`,
-        request.messages.map(m => `                ${javaMessage(m)}`).join(',\n'),
+        request.messages.map(m => `                ${javaMessage(m, mediaFiles(request))}`).join(',\n'),
         `        ))${chain};`,
         ...(stream
           ? [
@@ -902,17 +1267,30 @@ const java: Record<CodeStyle, Generator> = {
     };
   },
   raw: (request, baseUrl, stream) => ({
-    setup: 'JDK 17+ only (java.net.http). Parse the JSON with the library you use; this prints it.',
+    setup: `JDK 17+ only (java.net.http). Parse the JSON with the library you use; this prints it.${imageSetup(request)}`,
     code: [
       'import java.net.URI;',
       'import java.net.http.HttpClient;',
       'import java.net.http.HttpRequest;',
       'import java.net.http.HttpResponse;',
+      ...(hasMedia(request) ? ['import java.nio.file.Files;', 'import java.nio.file.Path;', 'import java.util.Base64;'] : []),
       'import java.util.UUID;',
       '',
       'public class Chat {',
+      ...(hasImages(request)
+        ? [
+            '    /** The image file at {@code path} as a base64 {@code data:} URL. */',
+            '    static String imageUrl(String path, String mediaType) throws java.io.IOException {',
+            '        return "data:" + mediaType + ";base64," + Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(path)));',
+            '    }',
+            '',
+          ]
+        : []),
       '    public static void main(String[] args) throws Exception {',
-      `        String body = ${javaString(json(request))};`,
+      ...mediaFiles(request).map(file => (file.audio
+        ? `        String ${file.camel} = Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(${javaString(file.file)})));`
+        : `        String ${file.camel} = imageUrl(${javaString(file.file)}, ${javaString(file.media.mediaType)});`)),
+      `        String body = ${javaBody(request)};`,
       '        HttpRequest request = HttpRequest.newBuilder()',
       `                .uri(URI.create(${javaString(`${baseUrl}${stream ? STREAM_PATH : CHAT_PATH}`)}))`,
       '                .header("Authorization", "Bearer " + System.getenv("GATEWAY_API_KEY"))',
@@ -948,9 +1326,25 @@ const java: Record<CodeStyle, Generator> = {
   }),
 };
 
+/** The body as a Java string expression: the JSON, with each image's
+ * variable between its pieces. */
+function javaBody(request: PlaygroundRequest): string {
+  if (!hasMedia(request)) return javaString(json(request));
+  const { pieces, files } = jsonPieces(request);
+  return pieces.flatMap((piece, index) => [javaString(piece), ...(index < files.length ? [files[index].camel] : [])]).join(' + ');
+}
+
 // ---------------------------------------------------------------- C/C++
 
-function cppMessage(m: ChatMessage): string {
+function cppMessage(m: ChatMessage, files: MediaFile[] = []): string {
+  if (hasParts(m)) {
+    const parts = [
+      ...(m.content ? [`gateway::ContentPart::from_text(${cString(m.content)})`] : []),
+      ...(m.images ?? []).map(image => `gateway::ContentPart::from_bytes(read_file(${cString(fileOf(files, image).file)}), ${cString(image.mediaType)})`),
+      ...(m.audio ?? []).map(clip => `gateway::ContentPart::from_audio(read_file(${cString(fileOf(files, clip).file)}), ${cString(clip.format)})`),
+    ];
+    return `gateway::Message::user_parts({${parts.join(', ')}})`;
+  }
   if (m.role === 'tool') return `gateway::Message::tool(${cString(m.tool_call_id ?? '')}, ${cString(m.content)})`;
   if (m.tool_calls?.length) {
     const calls = m.tool_calls.map(call => `{${cString(call.id)}, ${cString(call.function.name)}, ${cString(call.function.arguments)}}`);
@@ -967,14 +1361,27 @@ function cppTool(tool: PlaygroundTool): string {
 
 const cpp: Record<CodeStyle, Generator> = {
   client: (request, baseUrl, stream) => ({
-    setup: `C++17. Build and install the C client from ${REPO} (clients/c: cmake -B build && cmake --build build && cmake --install build), then link qucelerate::ai-gateway or pkg-config qucelerate-ai-gateway.`,
+    setup: `C++17. Build and install the C client from ${REPO} (clients/c: cmake -B build && cmake --build build && cmake --install build), then link qucelerate::ai-gateway or pkg-config qucelerate-ai-gateway.${imageSetup(request)}`,
     code: [
       '#include <gateway/gateway.hpp>',
       '',
       '#include <cstdlib>',
+      ...(hasMedia(request) ? ['#include <fstream>'] : []),
       '#include <iostream>',
+      ...(hasMedia(request) ? ['#include <iterator>', '#include <stdexcept>', '#include <string>'] : []),
       ...(stream ? ['#include <variant>'] : []),
       '',
+      ...(hasMedia(request)
+        ? [
+            '// The file at `path`, whole.',
+            'static std::string read_file(const char *path) {',
+            '    std::ifstream file(path, std::ios::binary);',
+            '    if (!file) throw std::runtime_error(std::string("cannot read ") + path);',
+            '    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};',
+            '}',
+            '',
+          ]
+        : []),
       'int main() {',
       '    const char *api_key = std::getenv("GATEWAY_API_KEY");',
       '    if (!api_key) {',
@@ -984,7 +1391,7 @@ const cpp: Record<CodeStyle, Generator> = {
       '    try {',
       `        gateway::Client client({${cString(baseUrl)}, api_key});`,
       `        gateway::ChatRequest request{${cString(request.model)}, {`,
-      request.messages.map(m => `            ${cppMessage(m)}`).join(',\n'),
+      request.messages.map(m => `            ${cppMessage(m, mediaFiles(request))}`).join(',\n'),
       '        }};',
       ...(request.temperature !== undefined ? [`        request.temperature = ${float(request.temperature)};`] : []),
       ...(request.max_tokens !== undefined ? [`        request.max_tokens = ${request.max_tokens};`] : []),
@@ -1024,19 +1431,27 @@ const cpp: Record<CodeStyle, Generator> = {
       '    } catch (const gateway::Error &error) {',
       '        std::cerr << error.what() << "\\n";',
       '        return 1;',
+      ...(hasMedia(request)
+        ? [
+            '    } catch (const std::exception &error) {',
+            '        std::cerr << error.what() << "\\n";',
+            '        return 1;',
+          ]
+        : []),
       '    }',
       '    return 0;',
       '}',
     ].join('\n'),
   }),
   raw: (request, baseUrl, stream) => ({
-    setup: 'C with libcurl: cc chat.c $(pkg-config --cflags --libs libcurl). It prints the response as it arrives; parse the JSON with the library you use.',
+    setup: `C with libcurl: cc chat.c $(pkg-config --cflags --libs libcurl). It prints the response as it arrives; parse the JSON with the library you use.${imageSetup(request)}`,
     code: [
       '#include <curl/curl.h>',
       '#include <stdio.h>',
       '#include <stdlib.h>',
       '#include <string.h>',
       '',
+      ...(hasMedia(request) ? cImageHelpers : []),
       'static size_t print_chunk(char *data, size_t size, size_t count, void *unused) {',
       '    (void)unused;',
       '    fwrite(data, size, count, stdout);',
@@ -1050,7 +1465,7 @@ const cpp: Record<CodeStyle, Generator> = {
       '        fputs("set GATEWAY_API_KEY\\n", stderr);',
       '        return 2;',
       '    }',
-      `    const char *body = ${cString(json(request))};`,
+      ...(hasMedia(request) ? cBody(request) : [`    const char *body = ${cString(json(request))};`]),
       '    char authorization[512];',
       '    snprintf(authorization, sizeof authorization, "Authorization: Bearer %s", api_key);',
       '    /* Any string unique to this call; retries of it reuse it. */',
@@ -1086,12 +1501,104 @@ const cpp: Record<CodeStyle, Generator> = {
       '    curl_slist_free_all(headers);',
       '    curl_easy_cleanup(curl);',
       '    curl_global_cleanup();',
+      ...(hasMedia(request) ? ['    free(body);', ...mediaFiles(request).map(file => `    free(${file.variable});`)] : []),
       '    return result == CURLE_OK ? 0 : 1;',
       '}',
     ].join('\n'),
   }),
 };
 
+/** C that reads a file into base64 (a data URL for an image) and joins
+ * strings. */
+const cImageHelpers = [
+  '/* The file at `path` in base64, as a data: URL of `media_type` unless it',
+  '   is NULL; or NULL when it cannot be read. */',
+  'static char *base64_file(const char *path, const char *media_type) {',
+  '    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";',
+  '    FILE *file = fopen(path, "rb");',
+  '    if (!file) return NULL;',
+  '    unsigned char *data = NULL, chunk[65536];',
+  '    size_t size = 0, capacity = 0, got;',
+  '    while ((got = fread(chunk, 1, sizeof chunk, file)) > 0) {',
+  '        if (size + got > capacity) {',
+  '            capacity = (size + got) * 2;',
+  '            unsigned char *grown = realloc(data, capacity);',
+  '            if (!grown) {',
+  '                free(data);',
+  '                fclose(file);',
+  '                return NULL;',
+  '            }',
+  '            data = grown;',
+  '        }',
+  '        memcpy(data + size, chunk, got);',
+  '        size += got;',
+  '    }',
+  '    fclose(file);',
+  '    char *url = malloc((media_type ? strlen(media_type) : 0) + 14 + (size + 2) / 3 * 4);',
+  '    if (!url) {',
+  '        free(data);',
+  '        return NULL;',
+  '    }',
+  '    char *out = media_type ? url + sprintf(url, "data:%s;base64,", media_type) : url;',
+  '    for (size_t i = 0; i < size; i += 3) {',
+  '        unsigned long n = (unsigned long)data[i] << 16;',
+  '        if (i + 1 < size) n |= (unsigned long)data[i + 1] << 8;',
+  '        if (i + 2 < size) n |= data[i + 2];',
+  "        *out++ = alphabet[(n >> 18) & 63];",
+  "        *out++ = alphabet[(n >> 12) & 63];",
+  "        *out++ = i + 1 < size ? alphabet[(n >> 6) & 63] : '=';",
+  "        *out++ = i + 2 < size ? alphabet[n & 63] : '=';",
+  '    }',
+  "    *out = '\\0';",
+  '    free(data);',
+  '    return url;',
+  '}',
+  '',
+  '/* The pieces, in order, as one string, or NULL. */',
+  'static char *join(const char *const *pieces, size_t count) {',
+  '    size_t length = 1;',
+  '    for (size_t i = 0; i < count; i++) length += strlen(pieces[i]);',
+  '    char *joined = malloc(length), *end = joined;',
+  '    if (!joined) return NULL;',
+  '    for (size_t i = 0; i < count; i++) {',
+  '        size_t piece = strlen(pieces[i]);',
+  '        memcpy(end, pieces[i], piece);',
+  '        end += piece;',
+  '    }',
+  "    *end = '\\0';",
+  '    return joined;',
+  '}',
+  '',
+];
+
+/** C that reads each image and joins the body around them. */
+function cBody(request: PlaygroundRequest): string[] {
+  const { pieces, files } = jsonPieces(request);
+  return [
+    ...files.flatMap(file => [
+      `    char *${file.variable} = base64_file(${cString(file.file)}, ${file.audio ? 'NULL' : cString(file.media.mediaType)});`,
+      `    if (!${file.variable}) {`,
+      `        fputs(${cString(`cannot read ${file.file}\n`)}, stderr);`,
+      '        return 2;',
+      '    }',
+    ]),
+    '    const char *pieces[] = {',
+    ...pieces.flatMap((piece, index) => [
+      `        ${cString(piece)},`,
+      ...(index < files.length ? [`        ${files[index].variable},`] : []),
+    ]),
+    '    };',
+    '    char *body = join(pieces, sizeof pieces / sizeof *pieces);',
+    '    if (!body) {',
+    '        fputs("out of memory\\n", stderr);',
+    '        return 2;',
+    '    }',
+  ];
+}
+
 const generators: Record<Language, Record<CodeStyle, Generator>> = {
   curl, python, javascript, rust, go, java, cpp,
 };
+
+/** The escapers other playground modes' code is written with. */
+export { cString, goRawString, javaString, jsonString, rustString, shellQuoted, syntaxOf };

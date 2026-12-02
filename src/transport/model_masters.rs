@@ -470,7 +470,7 @@ fn master_problem(error: ModelMasterError, path: &str, id: &str) -> Response {
         ModelMasterError::InvalidOperation => (
             StatusCode::BAD_REQUEST,
             "invalid_operation",
-            "operations lists one or more of chat, embeddings, chat_batch and embeddings_batch (streaming takes the chat route)".into(),
+            "operations lists one or more of chat, embeddings, chat_batch, embeddings_batch, image_generation, transcription, speech and realtime (streaming takes the chat route)".into(),
         ),
         ModelMasterError::InvalidAlias => (
             StatusCode::BAD_REQUEST,

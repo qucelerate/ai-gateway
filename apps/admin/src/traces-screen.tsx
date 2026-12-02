@@ -5,6 +5,15 @@ import {
   type ContentState,
   listFilter,
   type TraceContent,
+  type TracedGeneratedImage,
+  type TracedImage,
+  type TracedImageGenerationRequest,
+  type TracedAudio,
+  type TracedSpeechRequest,
+  type TracedSpeechResponse,
+  type TracedRealtimeRequest,
+  type TracedRealtimeResponse,
+  type TracedTranscriptionRequest,
   type TokenTotals,
   type TraceDetail,
   type TraceDimension,
@@ -21,6 +30,7 @@ import { type TableView } from './table-view';
 import { useCollection } from './use-collection';
 import { ReportError, SessionExpired, loadFailed } from './screen-feedback';
 import { formatCount, formatMoney } from './money';
+import { formatBytes } from './playground-images';
 import { Badge, Button, EmptyState, InlineError, Message, formatDate, routeTab, uuidHint } from './ui';
 import { ValueFilterForm } from './value-combo';
 
@@ -423,6 +433,7 @@ export function TraceContentSection({ organizationId, traceId, state, ...signIn 
     ['Total', elapsed(content.started_at, content.finished_at)],
   ] : [];
   const shownTiming = timing.filter((entry): entry is [string, string] => entry[1] !== null);
+  const response = content?.response ?? null;
   return (
     <section className="trace-content" aria-label="Content">
       <h4>Content</h4>
@@ -442,7 +453,7 @@ export function TraceContentSection({ organizationId, traceId, state, ...signIn 
         <section aria-label="Request">
           <h5>Request{content.truncated.request && <span className="meta"> · truncated at the size limit</span>}</h5>
           {!content.request && <p className="meta">Too large to keep any of it.</p>}
-          {content.request && 'input' in content.request && content.request.input.map((text, index) => (
+          {content.request && 'input' in content.request && Array.isArray(content.request.input) && content.request.input.map((text, index) => (
             <div key={index} className="trace-message">
               <div className="meta">input {index}</div>
               <pre className="trace-text">{text}</pre>
@@ -451,24 +462,80 @@ export function TraceContentSection({ organizationId, traceId, state, ...signIn 
           {content.request && 'messages' in content.request && content.request.messages.map((message, index) => (
             <div key={index} className="trace-message">
               <div className="meta">{message.role}{message.name ? ` · ${message.name}` : ''}{message.tool_call_id ? ` · ${message.tool_call_id}` : ''}</div>
-              <pre className="trace-text">{message.content}</pre>
+              {(message.content || !(message.images?.length || message.audio?.length)) && <pre className="trace-text">{message.content}</pre>}
+              {message.images?.length ? <TracedImages images={message.images} /> : null}
+              {message.audio?.length ? <TracedClips clips={message.audio} /> : null}
             </div>
           ))}
+          {content.request && 'n' in content.request && (
+            <div className="trace-message">
+              <div className="meta">{imageRequestText(content.request)}</div>
+              <pre className="trace-text">{content.request.prompt}</pre>
+            </div>
+          )}
+          {content.request && 'audio' in content.request && !('messages' in content.request) && (
+            <div className="trace-message">
+              <div className="meta">{transcriptionRequestText(content.request)}</div>
+              <TracedClips clips={[content.request.audio]} />
+              {content.request.prompt && <pre className="trace-text">Prompt: {content.request.prompt}</pre>}
+            </div>
+          )}
+          {content.request && 'voice' in content.request && (
+            <div className="trace-message">
+              <div className="meta">{speechRequestText(content.request)}</div>
+              <pre className="trace-text">{content.request.input}</pre>
+              {content.request.instructions && <pre className="trace-text">Instructions: {content.request.instructions}</pre>}
+            </div>
+          )}
+          {content.request && 'session_id' in content.request && (
+            <div className="trace-message">
+              <div className="meta">{realtimeRequestText(content.request)}</div>
+              {content.request.input_transcripts.length
+                ? content.request.input_transcripts.map((text, index) => <pre key={index} className="trace-text">{text}</pre>)
+                : <p className="meta">No speech transcribed before this response: the user typed, said nothing new, or the session did not ask for transcripts. Audio is never kept.</p>}
+            </div>
+          )}
         </section>
       )}
       {content?.state === 'stored' && (
         <section aria-label="Response">
           <h5>Response{content.truncated.response && <span className="meta"> · truncated at the size limit</span>}</h5>
           {!content.response && <p className="meta">The provider returned no usable response.</p>}
-          {content.response && 'embeddings' in content.response && content.response.embeddings.map(embedding => (
+          {response && 'embeddings' in response && response.embeddings.map(embedding => (
             <div key={embedding.index} className="trace-message">
-              <div className="meta">{content.response!.model} · vector {embedding.index} · {formatCount(embedding.dimensions)} dimensions</div>
+              <div className="meta">{response.model} · vector {embedding.index} · {formatCount(embedding.dimensions)} dimensions</div>
               <pre className="trace-text">{`[${embedding.preview.join(', ')}${embedding.dimensions > embedding.preview.length ? ', …' : ''}]`}</pre>
             </div>
           ))}
-          {content.response && 'choices' in content.response && content.response.choices.map((choice, _, choices) => (
+          {content.response && 'images' in content.response && (
+            <div className="trace-message">
+              <div className="meta">{content.response.model} · {content.response.images.length === 1 ? '1 image' : `${content.response.images.length} images`}</div>
+              <TracedImages images={content.response.images} />
+            </div>
+          )}
+          {content.response && 'text' in content.response && (
+            <div className="trace-message">
+              <div className="meta">{content.response.model} · transcript</div>
+              <pre className="trace-text">{content.response.text}</pre>
+            </div>
+          )}
+          {response && 'transcript' in response && (
+            <div className="trace-message">
+              <div className="meta">{realtimeResponseText(response)}</div>
+              {response.transcript ? <pre className="trace-text">{response.transcript}</pre> : <p className="meta">The response said nothing.</p>}
+            </div>
+          )}
+          {content.response && 'sha256' in content.response && (
+            <div className="trace-message">
+              <div className="meta">{content.response.model} · speech</div>
+              <ul className="trace-images" aria-label="Speech made">
+                <li><span className="meta">Audio:</span> <code>{speechResponseText(content.response)}</code></li>
+              </ul>
+            </div>
+          )}
+          {response && 'choices' in response && response.choices.map((choice, _, choices) => (
             <div key={choice.index} className="trace-message">
-              <div className="meta">{content.response!.model}{choices.length > 1 ? ` · choice ${choice.index}` : ''}{choice.finish_reason ? ` · ${choice.finish_reason}` : ''}</div>
+              <div className="meta">{response.model}{choices.length > 1 ? ` · choice ${choice.index}` : ''}{choice.finish_reason ? ` · ${choice.finish_reason}` : ''}</div>
               {choice.content && <pre className="trace-text">{choice.content}</pre>}
               {choice.refusal && <pre className="trace-text">Refused: {choice.refusal}</pre>}
               {choice.tool_calls?.map((call, index) => (
@@ -480,6 +547,125 @@ export function TraceContentSection({ organizationId, traceId, state, ...signIn 
       )}
       {readable && <p className="meta">Reading content is recorded in the audit log.</p>}
     </section>
+  );
+}
+
+/** What an image generation request asked for, in a line. */
+export function imageRequestText(request: TracedImageGenerationRequest): string {
+  return [
+    request.n === 1 ? '1 image' : `${request.n} images`,
+    `${request.size} ${request.quality}`,
+    request.output_format.toUpperCase(),
+  ].join(' · ');
+}
+
+/** A duration in milliseconds as people read it: 1.5 s, 2 min 5 s. */
+export function formatClipLength(ms: number): string {
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds >= 10 ? Math.round(seconds) : Math.round(seconds * 10) / 10} s`;
+  const whole = Math.round(seconds);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const rest = whole % 60;
+  return [hours ? `${hours} h` : '', minutes ? `${minutes} min` : '', rest ? `${rest} s` : ''].filter(Boolean).join(' ');
+}
+
+/** An audio clip as traced, in a line (D-038): its format, duration (and
+ * whether it was read or bounded by size), size and digest. */
+export function tracedAudioText(clip: TracedAudio): string {
+  return [
+    clip.format.toUpperCase(),
+    clip.duration_source === 'size_bound' ? `at most ${formatClipLength(clip.duration_ms)} (bounded by size)` : formatClipLength(clip.duration_ms),
+    formatBytes(clip.bytes),
+    `sha256 ${clip.sha256}`,
+  ].join(' · ');
+}
+
+/** What a transcription asked for, in a line. */
+export function transcriptionRequestText(request: TracedTranscriptionRequest): string {
+  return [
+    'Transcription',
+    ...(request.language ? [`language ${request.language}`] : []),
+    ...(request.temperature !== undefined ? [`temperature ${request.temperature}`] : []),
+  ].join(' · ');
+}
+
+/** How speech was to be spoken, in a line. */
+export function speechRequestText(request: TracedSpeechRequest): string {
+  return [
+    `Voice ${request.voice}`,
+    request.response_format.toUpperCase(),
+    ...(request.speed !== undefined ? [`speed ${request.speed}`] : []),
+  ].join(' · ');
+}
+
+/** The speech made, described in a line: never the audio. */
+export function speechResponseText(response: TracedSpeechResponse): string {
+  return [
+    response.format.toUpperCase(),
+    ...(response.duration_ms !== undefined ? [formatClipLength(response.duration_ms)] : []),
+    formatBytes(response.bytes),
+    `sha256 ${response.sha256}`,
+  ].join(' · ');
+}
+
+/** One response of a realtime session (D-039), in a line: its session and
+ * its place in it, counted from 1. */
+export function realtimeRequestText(request: TracedRealtimeRequest): string {
+  return `Realtime session ${request.session_id} · response ${request.response + 1} · what the user said, transcribed`;
+}
+
+/** How a realtime response ended and its usage, in a line: tokens in (of
+ * them cached and audio) and out (of them audio). */
+export function realtimeResponseText(response: TracedRealtimeResponse): string {
+  const usage = response.usage;
+  const parts = ['Realtime response', response.status ?? 'no status'];
+  if (!usage) return [...parts, 'no usage reported'].join(' · ');
+  const inParts = [
+    ...(usage.cached_tokens ? [`${formatCount(usage.cached_tokens)} cached`] : []),
+    ...(usage.input_audio_tokens ? [`${formatCount(usage.input_audio_tokens)} audio`] : []),
+  ];
+  return [
+    ...parts,
+    `${formatCount(usage.input_tokens)} in${inParts.length ? ` (${inParts.join(', ')})` : ''}`,
+    `${formatCount(usage.output_tokens)} out${usage.output_audio_tokens ? ` (${formatCount(usage.output_audio_tokens)} audio)` : ''}`,
+  ].join(' · ');
+}
+
+/** Audio clips a request carried: what they were, never the audio. */
+function TracedClips({ clips }: { clips: TracedAudio[] }) {
+  return (
+    <ul className="trace-images" aria-label={clips.length === 1 ? '1 audio clip' : `${clips.length} audio clips`}>
+      {clips.map((clip, index) => (
+        <li key={index}><span className="meta">Audio {index + 1}:</span> <code>{tracedAudioText(clip)}</code></li>
+      ))}
+    </ul>
+  );
+}
+
+/** An image as traced, in a line: its type, dimensions, size and digest. */
+export function tracedImageText(image: TracedImage | TracedGeneratedImage): string {
+  return [
+    image.media_type ?? 'unknown type',
+    `${image.width}×${image.height}`,
+    formatBytes(image.bytes),
+    ...('detail' in image && image.detail ? [`detail ${image.detail}`] : []),
+    `sha256 ${image.sha256}`,
+  ].join(' · ');
+}
+
+/** Images a message carried or a model made: what they were, never the
+ * images themselves, which traces do not keep. */
+function TracedImages({ images }: { images: (TracedImage | TracedGeneratedImage)[] }) {
+  return (
+    <ul className="trace-images" aria-label={images.length === 1 ? '1 image' : `${images.length} images`}>
+      {images.map((image, index) => (
+        <li key={index}>
+          <span className="meta">Image {index + 1}:</span> <code>{tracedImageText(image)}</code>
+          {'revised_prompt' in image && image.revised_prompt && <pre className="trace-text">Revised prompt: {image.revised_prompt}</pre>}
+        </li>
+      ))}
+    </ul>
   );
 }
 

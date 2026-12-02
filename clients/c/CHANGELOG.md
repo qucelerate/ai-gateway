@@ -7,6 +7,73 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## Unreleased
+
+## 2026.12.0
+
+Adds symbols only: no existing signature or behavior changes, and the SONAME stays
+`libqucelerate-ai-gateway.so.0`.
+
+### Added
+
+- Image input (D-036): a user message's content as text and image parts instead of a string.
+  `gw_chat_request_add_text_part`, `gw_chat_request_add_text_part_n`,
+  `gw_chat_request_add_image_url_part` (a base64 `data:` URL) and `gw_chat_request_add_image_part`
+  (the image's bytes and media type, base64-encoded into a `data:` URL) append a part to the last
+  message, which must be a user message; its string content, when not empty, becomes the first
+  text part. `detail` is `auto`, `low`, `high` or NULL. A model alias whose deployments do not
+  take images refuses the call with `images_unsupported`.
+- `gateway.hpp`: `ContentPart` (`from_text`, `from_url`, `from_bytes`), `Message::parts` (a new
+  last member, so existing initializers keep compiling) and `Message::user_parts`.
+- Image generation (D-037), `POST /api/inference/v1/images/generations`: `gw_image_request_new`
+  (model and prompt) with `gw_image_request_set_n`, `_set_size`, `_set_quality`,
+  `_set_output_format` and `_set_user`; `gw_image_generations`, which sends an `Idempotency-Key`
+  and retries as embeddings do; and `gw_image_response` with `gw_image_response_created`,
+  `_model`, `_request_id`, `_count`, `_b64_json`, `_bytes` (the image decoded from base64; a body
+  whose image is not base64 fails with `GW_E_DECODE`), `_revised_prompt`, `_usage` and `_free`.
+  `GW_HAS_IMAGES` is defined by headers that declare them. Refusals are the problems
+  `image_request_invalid` and `image_options_unsupported` (422).
+- `GW_USAGE_IMAGES`: a new `gw_usage_counter` for `usage.images`, the images an image generation
+  returned; unreported on every other call.
+- `gateway.hpp`: `Client::image_generations`, `ImageRequest`, `ImageResponse` and `Image` (with
+  `b64_json`, `revised_prompt` and the decoded `bytes`), and `Usage::images` (a new last member).
+- Audio (D-038). `gw_chat_request_add_audio_part` appends a WAV or MP3 clip, base64-encoded, as an
+  `input_audio` part of the last (user) message; an alias whose deployments do not all take audio
+  refuses it with `audio_input_unsupported`.
+- Transcription, `POST /api/inference/v1/audio/transcriptions`: `gw_transcription_request_new`
+  (model and the clip's bytes, copied) with `gw_transcription_request_set_filename` (default
+  `audio`), `_set_language`, `_set_prompt`, `_set_temperature` and `_set_user`;
+  `gw_audio_transcriptions`, which sends the clip as multipart form data (a random boundary, the
+  file name escaped as browsers do, the bytes as given, `response_format=json`), an
+  `Idempotency-Key`, and the same form on a retry; and `gw_transcription_response` with
+  `gw_transcription_response_text`, `_request_id`, `_usage` and `_free`.
+- Speech, `POST /api/inference/v1/audio/speech`: `gw_speech_request_new` (model, input and voice)
+  with `gw_speech_request_set_instructions`, `_set_speed`, `_set_response_format` and `_set_user`;
+  `gw_audio_speech`; and `gw_speech_response` with `gw_speech_response_audio` (the body's bytes),
+  `_content_type`, `_request_id`, `_usage` (read from the `X-Gateway-Usage-*` headers, NULL when
+  none is sent) and `_free`. An error response is always a problem, never audio.
+  `GW_HAS_AUDIO` is defined by headers that declare these calls. Refusals are the problems
+  `audio_request_invalid` and `audio_options_unsupported` (422).
+- `GW_USAGE_AUDIO_INPUT_TOKENS`, `GW_USAGE_AUDIO_OUTPUT_TOKENS`, `GW_USAGE_AUDIO_SECONDS` and
+  `GW_USAGE_CHARACTERS`: new `gw_usage_counter` values for `usage.audio_input_tokens`,
+  `audio_output_tokens`, `audio_seconds` and `characters`; unreported where not counted.
+- `gateway.hpp`: `Client::audio_transcriptions` and `Client::audio_speech`, `TranscriptionRequest`,
+  `TranscriptionResponse`, `SpeechRequest` and `SpeechResponse`; `ContentPart::from_audio` and
+  `ContentPart::format` (a new last member), `Message::user_audio`; and `Usage::audio_input_tokens`,
+  `audio_output_tokens`, `audio_seconds` and `characters` (new last members).
+- Realtime voice (D-039): `gw_realtime_client_secret` mints a single-use client secret
+  (`POST /api/inference/v1/realtime/client_secrets`; `expires_in` 0 and `user` NULL send
+  neither) as a `gw_realtime_secret` with `gw_realtime_secret_value`, `_expires_at`, `_model`,
+  `_request_id` and `_free` (which wipes the value). It sends no `Idempotency-Key` and is retried
+  only as every call is, when the gateway refused it before doing anything. `gw_realtime_url`
+  builds the session's WebSocket URL (`https` as `wss`, `http` as `ws`, the alias
+  percent-encoded) and `gw_realtime_subprotocols` the `Sec-WebSocket-Protocol` value
+  `realtime, gateway-client-secret.<secret>`; both return strings freed with the new
+  `gw_string_free`. `GW_HAS_REALTIME` is defined by headers that declare them. The library does
+  not speak WebSocket: the README shows a session with libwebsockets and Boost.Beast.
+- `gateway.hpp`: `Client::realtime_client_secret`, `Client::realtime_url`,
+  `Client::realtime_subprotocols` and `RealtimeSecret`.
+
 ## 2026.11.2
 
 - No changes to this client; it is released with the gateway under the same version.

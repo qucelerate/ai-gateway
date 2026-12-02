@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import threading
@@ -51,6 +52,9 @@ class MockGateway:
                 if "json" in response:
                     kind = "application/problem+json" if status >= 400 else "application/json"
                     payload = json.dumps(response["json"]).encode()
+                elif "base64" in response:
+                    kind = "application/octet-stream"
+                    payload = base64.b64decode(response["base64"])
                 elif "sse" in response:
                     kind = "text/event-stream"
                     payload = (SUITE / "fixtures" / response["sse"]).read_bytes()
@@ -112,11 +116,43 @@ def check_error(expected: Dict[str, Any], error: BaseException, name: str) -> No
         raise AssertionError(f"{name}: unknown error kind {kind}")
 
 
+def check_multipart(expected: Dict[str, Any], content_type: str, body: bytes, name: str) -> None:
+    """The form's text parts are exactly `fields`, each once; its one file
+    part has the expected raw filename parameter, type and bytes."""
+    prefix = "multipart/form-data; boundary="
+    assert content_type.startswith(prefix), f"{name}: content-type {content_type!r}"
+    delimiter = b"--" + content_type[len(prefix):].encode()
+    assert body.endswith(delimiter + b"--\r\n"), f"{name}: form end"
+    chunks = body[: -len(delimiter + b"--\r\n")].split(delimiter)
+    assert chunks[0] == b"", f"{name}: preamble"
+    fields: Dict[str, str] = {}
+    files = []
+    for chunk in chunks[1:]:
+        assert chunk.startswith(b"\r\n") and chunk.endswith(b"\r\n"), f"{name}: part framing"
+        head, _, content = chunk[2:-2].partition(b"\r\n\r\n")
+        lines = head.decode().split("\r\n")
+        disposition = re.fullmatch(r'Content-Disposition: form-data; name="([^"]*)"(?:; filename="([^"]*)")?', lines[0])
+        assert disposition, f"{name}: {lines[0]!r}"
+        if disposition.group(2) is None:
+            assert len(lines) == 1 and disposition.group(1) not in fields, f"{name}: field {lines}"
+            fields[disposition.group(1)] = content.decode()
+        else:
+            assert disposition.group(1) == "file" and lines[1:] == ["Content-Type: application/octet-stream"], name
+            files.append((disposition.group(2), content))
+    assert fields == expected["fields"], f"{name}: fields {fields}"
+    assert files == [(expected["file"]["filename"], base64.b64decode(expected["file"]["base64"]))], f"{name}: file"
+
+
 def arguments(case: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     body = dict(case["call"]["body"])
     options = {key: case["call"][key] for key in ("idempotency_key", "request_id") if key in case["call"]}
     if case["operation"] == "embeddings":
         return {"model": body["model"], "input": body["input"]}, options
+    if case["operation"] in ("images", "audio_speech", "realtime_client_secret"):
+        return body, options
+    if case["operation"] == "audio_transcriptions":
+        file = case["call"]["file"]
+        return {**body, "file": base64.b64decode(file["base64"]), "filename": file["name"]}, options
     extra = {key: body[key] for key in ("temperature", "max_tokens", "tools", "tool_choice", "parallel_tool_calls")
              if key in body}
     return {"model": body["model"], "messages": body["messages"], **extra}, options
@@ -133,6 +169,14 @@ def run_sync(case: Dict[str, Any], url: str, sleeps: List[float]) -> Tuple[Any, 
                 result = client.chat(**call, **options).to_dict()
             elif case["operation"] == "embeddings":
                 result = client.embeddings(**call, **options).to_dict()
+            elif case["operation"] == "images":
+                result = client.image_generations(**call, **options).to_dict()
+            elif case["operation"] == "audio_transcriptions":
+                result = client.audio_transcriptions(**call, **options).to_dict()
+            elif case["operation"] == "audio_speech":
+                result = client.audio_speech(**call, **options).to_dict()
+            elif case["operation"] == "realtime_client_secret":
+                result = client.realtime_client_secret(**call, **options).to_dict()
             else:
                 with client.chat_stream(**call, **options) as stream:
                     stream_id = stream.request_id
@@ -157,6 +201,14 @@ async def run_async(case: Dict[str, Any], url: str, sleeps: List[float]) -> Tupl
                 result = (await client.chat(**call, **options)).to_dict()
             elif case["operation"] == "embeddings":
                 result = (await client.embeddings(**call, **options)).to_dict()
+            elif case["operation"] == "images":
+                result = (await client.image_generations(**call, **options)).to_dict()
+            elif case["operation"] == "audio_transcriptions":
+                result = (await client.audio_transcriptions(**call, **options)).to_dict()
+            elif case["operation"] == "audio_speech":
+                result = (await client.audio_speech(**call, **options)).to_dict()
+            elif case["operation"] == "realtime_client_secret":
+                result = (await client.realtime_client_secret(**call, **options)).to_dict()
             else:
                 async with await client.chat_stream(**call, **options) as stream:
                     stream_id = stream.request_id
@@ -200,7 +252,11 @@ def test_conformance(path: Path, mode: str) -> None:
     keys = set()
     for method, request_path, headers, body in mock.requests:
         assert method == expect_request["method"] and request_path == expect_request["path"], name
-        assert headers.get("content-type") == "application/json", name
+        if "multipart" in expect_request:
+            check_multipart(expect_request["multipart"], headers.get("content-type", ""), body, name)
+        else:
+            assert headers.get("content-type") == "application/json", name
+            assert json.loads(body) == expect_request["body"], f"{name}: body"
         for header, value in expect_request["headers"].items():
             assert headers.get(header) == value, f"{name}: header {header}"
         for header in expect_request.get("absent_headers", []):
@@ -209,7 +265,6 @@ def test_conformance(path: Path, mode: str) -> None:
             key = headers.get("idempotency-key", "")
             assert 1 <= len(key) <= 255, f"{name}: key {key!r}"
         keys.add(headers.get("idempotency-key"))
-        assert json.loads(body) == expect_request["body"], f"{name}: body"
     assert len(keys) == 1, f"{name}: keys {keys}"
     assert sleeps == expect["sleeps"], f"{name}: sleeps {sleeps}"
 

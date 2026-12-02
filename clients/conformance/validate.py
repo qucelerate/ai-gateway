@@ -11,6 +11,8 @@ with the responses it is about. Run from anywhere:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import importlib.util
 import json
 import re
@@ -29,7 +31,28 @@ OPERATIONS = {
     "chat": ("/api/inference/v1/chat/completions", "ChatRequest", "ChatResponse"),
     "chat_stream": ("/api/inference/v1/chat/completions/stream", "ChatRequest", None),
     "embeddings": ("/api/inference/v1/embeddings", "EmbeddingRequest", "EmbeddingResponse"),
+    "images": (
+        "/api/inference/v1/images/generations", "ImageGenerationRequest", "ImageGenerationResponse"
+    ),
+    "audio_transcriptions": (
+        "/api/inference/v1/audio/transcriptions", "TranscriptionRequest", "TranscriptionResponse"
+    ),
+    "audio_speech": ("/api/inference/v1/audio/speech", "SpeechRequest", None),
+    "realtime_client_secret": (
+        "/api/inference/v1/realtime/client_secrets", "RealtimeClientSecretRequest", "RealtimeClientSecret"
+    ),
 }
+# Speech's usage headers (D-038) and the Usage field each one carries.
+USAGE_HEADERS = {
+    "x-gateway-usage-input-tokens": "input_tokens",
+    "x-gateway-usage-output-tokens": "output_tokens",
+    "x-gateway-usage-audio-output-tokens": "audio_output_tokens",
+    "x-gateway-usage-characters": "characters",
+    "x-gateway-usage-quality": "quality",
+    "x-gateway-usage-completeness": "completeness",
+}
+# Operations that take no Idempotency-Key: a retry only mints another secret.
+KEYLESS = {"realtime_client_secret"}
 CASE_KEYS = {"name", "description", "operation", "client", "call", "expect_request", "responses", "expect"}
 EXPECT_KEYS = {"attempts", "same_idempotency_key", "sleeps", "result", "events", "error"}
 ERROR_KINDS = {"problem", "http", "stream", "protocol"}
@@ -94,6 +117,56 @@ def subset(expected: Any, actual: Any, path: str) -> None:
         check(expected == actual and type(expected) is type(actual), f"{path}: {expected!r} != {actual!r}")
 
 
+def decode_base64(value: Any, where: str) -> bytes:
+    check(isinstance(value, str), f"{where}: base64 must be a string")
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise CaseError(f"{where}: not base64") from error
+
+
+def form_value(value: Any) -> str:
+    """A form field's text as every client writes it: strings as they are,
+    numbers in their shortest JSON form (0.5, not 0.50)."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def escape_filename(name: str) -> str:
+    """The file name in Content-Disposition, escaped as the HTML standard's
+    multipart/form-data encoding does: `"` as %22, CR as %0D, LF as %0A."""
+    return name.replace("\r", "%0D").replace("\n", "%0A").replace('"', "%22")
+
+
+def speech_usage(headers: dict) -> dict | None:
+    """Speech's usage from its headers: null when none is sent, else each
+    sent header's field (integers as numbers)."""
+    usage = {}
+    for header, field in USAGE_HEADERS.items():
+        if header in headers:
+            value = headers[header]
+            usage[field] = value if field in ("quality", "completeness") else int(value)
+    return usage or None
+
+
+def validate_multipart(case: dict, document: dict) -> None:
+    call, expect_request = case["call"], case["expect_request"]
+    body = call["body"]
+    check("response_format" not in body, "clients always ask for json; call.body names no response_format")
+    schema_ok({**body, "file": ""}, "TranscriptionRequest", document, "call.body", closed=True)
+    file = call.get("file")
+    check(isinstance(file, dict) and set(file) == {"name", "base64"}, "call.file is {name, base64}")
+    check(isinstance(file["name"], str) and file["name"] != "", "call.file.name is a non-empty string")
+    decode_base64(file["base64"], "call.file.base64")
+    check("body" not in expect_request, "a multipart request lists multipart, not body")
+    multipart = expect_request.get("multipart")
+    check(isinstance(multipart, dict) and set(multipart) == {"fields", "file"}, "expect_request.multipart")
+    fields = {name: form_value(value) for name, value in body.items()}
+    fields["response_format"] = "json"
+    check(multipart["fields"] == fields, f"multipart.fields should be {fields}")
+    check(multipart["file"] == {"filename": escape_filename(file["name"]), "base64": file["base64"]},
+          "multipart.file should be the call's file, its name escaped")
+
+
 def retry_policy(errors: dict) -> set[str]:
     return {entry["code"] for entry in errors["codes"] if entry["retry"] == "same_key"}
 
@@ -114,14 +187,24 @@ def validate_case(case: dict, document: dict, same_key: set[str], statuses: dict
     )
     check(set(expect) <= EXPECT_KEYS, f"unknown expect keys {sorted(set(expect) - EXPECT_KEYS)}")
 
-    schema_ok(call["body"], request_schema, document, "call.body", closed=True)
     check(expect_request["method"] == "POST", "every inference call is a POST")
     check(expect_request["path"] == path, "expect_request.path is not the operation's path")
-    check(expect_request["body"] == call["body"], "the wire body must equal call.body")
+    if case["operation"] == "audio_transcriptions":
+        validate_multipart(case, document)
+    else:
+        check("file" not in call and "multipart" not in expect_request, "only a transcription sends a file")
+        schema_ok(call["body"], request_schema, document, "call.body", closed=True)
+        check(expect_request["body"] == call["body"], "the wire body must equal call.body")
     headers = expect_request["headers"]
     check(headers.get("authorization") == "Bearer gw_conformance_key", "authorization header")
     check(all(name == name.lower() for name in headers), "header names must be lowercase")
-    if "idempotency_key" in call:
+    if case["operation"] in KEYLESS:
+        check("idempotency_key" not in call and "idempotency-key" not in headers,
+              "this operation takes no Idempotency-Key")
+        check("generated_idempotency_key" not in expect_request, "this operation generates no key")
+        check("idempotency-key" in expect_request.get("absent_headers", []),
+              "absent_headers must list idempotency-key")
+    elif "idempotency_key" in call:
         check(headers.get("idempotency-key") == call["idempotency_key"], "explicit key not expected")
         check(not expect_request.get("generated_idempotency_key"), "a key was given")
     else:
@@ -132,8 +215,8 @@ def validate_case(case: dict, document: dict, same_key: set[str], statuses: dict
     check(responses, "a case serves at least one response")
     for index, response in enumerate(responses):
         where = f"responses[{index}]"
-        bodies = [key for key in ("json", "sse", "text") if key in response]
-        check(len(bodies) == 1, f"{where}: exactly one of json, sse, text")
+        bodies = [key for key in ("json", "sse", "text", "base64") if key in response]
+        check(len(bodies) == 1, f"{where}: exactly one of json, sse, text, base64")
         check(all(name == name.lower() for name in response.get("headers", {})), f"{where}: lowercase headers")
         status = response["status"]
         if "json" in response and status >= 400:
@@ -149,6 +232,25 @@ def validate_case(case: dict, document: dict, same_key: set[str], statuses: dict
             check(case["operation"] == "chat_stream" and status == 200, f"{where}: SSE outside a stream")
             text = (HERE / "fixtures" / response["sse"]).read_text()
             validate_stream(text, document, where)
+        if "base64" in response:
+            check(case["operation"] == "audio_speech" and status == 200, f"{where}: audio outside speech")
+            decode_base64(response["base64"], f"{where}.base64")
+            response_headers = response.get("headers", {})
+            check(response_headers.get("content-type", "").startswith("audio/"), f"{where}: an audio content-type")
+            for header, field in USAGE_HEADERS.items():
+                if header in response_headers:
+                    value = response_headers[header]
+                    if field not in ("quality", "completeness"):
+                        check(re.fullmatch(r"[0-9]+", value) is not None, f"{where}: {header} is a count")
+                    schema = document["components"]["schemas"]["Usage"]["properties"][field]
+                    try:
+                        generate._validate_schema(
+                            value if field in ("quality", "completeness") else int(value),
+                            schema, document, f"{where}.headers.{header}", closed=False)
+                    except AssertionError as error:
+                        raise CaseError(str(error)) from error
+        elif case["operation"] == "audio_speech" and status == 200:
+            raise CaseError(f"{where}: a speech success is audio (base64)")
 
     # Replay the retry policy the README defines and compare with expect.
     retries = case.get("client", {}).get("max_retries", DEFAULT_RETRIES)
@@ -167,7 +269,10 @@ def validate_case(case: dict, document: dict, same_key: set[str], statuses: dict
           "the last response still requires a retry; serve the response the retry gets")
     check(expect["attempts"] == attempts, f"attempts should be {attempts}")
     check(expect["sleeps"] == sleeps, f"sleeps should be {sleeps}")
-    check(expect.get("same_idempotency_key", attempts == 1) is True, "retries reuse the key")
+    if case["operation"] in KEYLESS:
+        check("same_idempotency_key" not in expect, "a keyless operation has no key to reuse")
+    else:
+        check(expect.get("same_idempotency_key", attempts == 1) is True, "retries reuse the key")
 
     final = responses[-1]
     outcomes = [key for key in ("result", "error") if key in expect]
@@ -178,7 +283,15 @@ def validate_case(case: dict, document: dict, same_key: set[str], statuses: dict
             raise CaseError("stream cases use events, not result")
     else:
         check(len(outcomes) == 1 and "events" not in expect, "result or error, not both")
-    if "result" in expect:
+    if "result" in expect and case["operation"] == "audio_speech":
+        check(final["status"] == 200 and "base64" in final, "a speech result needs final audio")
+        headers = final.get("headers", {})
+        actual = {"content_type": headers["content-type"], "audio": final["base64"],
+                  "usage": speech_usage(headers)}
+        if "x-request-id" in headers:
+            actual["request_id"] = headers["x-request-id"]
+        subset(expect["result"], actual, "expect.result")
+    elif "result" in expect:
         check(final["status"] == 200 and "json" in final, "a result needs a final success")
         actual = dict(final["json"])
         if "x-request-id" in final.get("headers", {}):

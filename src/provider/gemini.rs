@@ -15,7 +15,7 @@ use crate::{
     domain::discovery::{DiscoveredModel, ModelAvailability, ModelListBuilder},
     domain::inference::{
         ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent,
-        ChoiceFinished, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason,
+        ChoiceFinished, ContentPart, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason,
         InferenceContext, ProviderError, ProviderErrorCategory, ResponseCompletion,
         ResponseStarted, SafeMetadata, StreamChoiceDelta, TokenCounter, ToolCall, ToolCallDelta,
         ToolChoice, Usage, UsageSnapshot,
@@ -140,6 +140,28 @@ impl GeminiAdapter {
             let is_result = message.role == ChatRole::Tool;
             match message.role {
                 ChatRole::System => system = Some(message.content.clone()),
+                // Parts (D-036): text and `inlineData` parts in order.
+                // Gemini refuses an empty text part, so those are left out.
+                ChatRole::User if !message.parts.is_empty() => {
+                    let parts: Vec<Value> = message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text(text) if text.is_empty() => None,
+                            ContentPart::Text(text) => Some(json!({"text": text})),
+                            ContentPart::Image(image) => Some(json!({"inlineData": {
+                            "mimeType": image.media_type().as_str(),
+                            "data": image.base64(),
+                            }})),
+                            // Audio (D-038), WAV or MP3, as Gemini names them.
+                            ContentPart::Audio(audio) => Some(json!({"inlineData": {
+                            "mimeType": gemini_audio_type(audio.format()),
+                            "data": audio.base64(),
+                            }})),
+                        })
+                        .collect();
+                    contents.push(json!({"role": "user", "parts": parts}))
+                }
                 ChatRole::User => {
                     contents.push(json!({"role": "user", "parts": [{"text": message.content}]}))
                 }
@@ -671,6 +693,17 @@ impl GeminiAdapter {
     }
 
     async fn post_json(&self, url: Url, body: &Value) -> Result<Value, ProviderError> {
+        self.post_json_within(url, body, self.max_response_bytes)
+            .await
+    }
+
+    /// [`Self::post_json`], its response read up to `max` bytes.
+    async fn post_json_within(
+        &self,
+        url: Url,
+        body: &Value,
+        max: usize,
+    ) -> Result<Value, ProviderError> {
         let response = send_with_timeout(
             self.authorize(
                 self.client
@@ -686,8 +719,7 @@ impl GeminiAdapter {
         if !response.status().is_success() {
             return Err(self.response_error(response).await);
         }
-        let bytes =
-            bounded_bytes(response, self.max_response_bytes, self.idle_read_timeout).await?;
+        let bytes = bounded_bytes(response, max, self.idle_read_timeout).await?;
         serde_json::from_slice(&bytes).map_err(|_| protocol_error())
     }
 
@@ -1067,6 +1099,74 @@ impl InferenceProviderAdapter for GeminiAdapter {
             Some(UsageSnapshot::final_(usage).map_err(|_| protocol_error())?),
         )
         .map_err(|_| protocol_error())
+    }
+
+    /// Image generation (D-037), on the Gemini API and Agent Platform alike:
+    /// Imagen through `:predict`, Gemini's image models through
+    /// `generateContent` with image output only. Partner models and
+    /// endpoints are called for chat only.
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        use super::images;
+        let model = context.deployment.model();
+        if model.contains('/') {
+            return Err(ProviderError::not_sent(
+                ProviderErrorCategory::UnsupportedFeature,
+            ));
+        }
+        if images::is_imagen(model) {
+            images::imagen_body(request).map(drop)
+        } else {
+            images::gemini_image_body(request).map(drop)
+        }
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        use super::images;
+        let model = context.deployment.model();
+        if model.contains('/') {
+            return Err(ProviderError::not_sent(
+                ProviderErrorCategory::UnsupportedFeature,
+            ));
+        }
+        let limit = images::response_limit(self.max_response_bytes);
+        if images::is_imagen(model) {
+            let body = images::imagen_body(&request)?;
+            let url = self.endpoint(model, "predict", false)?;
+            let value = self.post_json_within(url, &body, limit).await?;
+            images::parse_imagen(value, model, request.n)
+        } else {
+            let body = images::gemini_image_body(&request)?;
+            let url = self.endpoint(model, "generateContent", false)?;
+            let value = self.post_json_within(url, &body, limit).await?;
+            images::parse_gemini_image(value, model, request.n)
+        }
+    }
+
+    /// Speech from a Gemini speech model (D-038), through `generateContent`.
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        use super::audio;
+        let model = context.deployment.model();
+        if model.contains('/') {
+            return Err(audio::unsupported());
+        }
+        let body = audio::gemini_speech_body(&request)?;
+        let url = self.endpoint(model, "generateContent", false)?;
+        let value = self
+            .post_json_within(url, &body, audio::response_limit(self.max_response_bytes))
+            .await?;
+        audio::parse_gemini_speech(value, model, request.response_format)
     }
 
     /// Identifiers are listed as `models/{model}`; a deployment names the
@@ -1825,6 +1925,7 @@ fn parse_response(value: Value, model: String) -> Result<ChatResponse, ProviderE
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason: reason,
         tool_calls,
@@ -1875,6 +1976,27 @@ fn parse_usage(value: &Value) -> Result<Usage, ProviderError> {
         .ok_or_else(protocol_error)?;
     let cached = Some(optional_zero_counter(value, "cachedContentTokenCount")?);
     let reasoning = Some(optional_zero_counter(value, "thoughtsTokenCount")?);
+    // Audio heard and spoken (D-038), from the modality breakdowns, which
+    // add up to the totals (checked above).
+    let audio = |details: &str| {
+        value
+            .get(details)
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.get("modality").and_then(Value::as_str) == Some("AUDIO"))
+            })
+            .and_then(|entry| entry.get("tokenCount"))
+            .and_then(Value::as_u64)
+            .filter(|tokens| *tokens > 0)
+            .map(TokenCounter::exact)
+    };
+    let audio = crate::domain::inference::AudioCounters {
+        input_tokens: audio("promptTokensDetails"),
+        output_tokens: audio("candidatesTokensDetails"),
+        ..Default::default()
+    };
     Usage::complete(
         TokenCounter::exact(input),
         TokenCounter::exact(output),
@@ -1882,6 +2004,7 @@ fn parse_usage(value: &Value) -> Result<Usage, ProviderError> {
         reasoning,
         None,
     )
+    .map(|usage| usage.with_audio(audio))
     .map_err(|_| protocol_error())
 }
 
@@ -2382,6 +2505,15 @@ fn stream_error(value: &Value, request_id: Option<String>) -> ProviderError {
     .unwrap_or_else(|_| protocol_error())
 }
 
+/// The media type Gemini takes an audio clip under (D-038): `audio/wav`
+/// and `audio/mp3`, as its documentation names them.
+fn gemini_audio_type(format: crate::domain::media::AudioFormat) -> &'static str {
+    match format {
+        crate::domain::media::AudioFormat::Mp3 => "audio/mp3",
+        other => other.media_type(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2428,6 +2560,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),
@@ -2587,6 +2720,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::User,
@@ -2594,6 +2728,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
             ],
             temperature: Some(0.2),
@@ -2611,6 +2746,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: None,
             max_tokens: Some(1),
@@ -4662,6 +4798,21 @@ mod tests {
             "ai21",
         );
         assert!(other.deployment.is_none());
+    }
+
+    #[test]
+    fn images_map_to_inline_data_parts_in_order() {
+        let request = crate::provider::tools::image_request();
+        let image = request.messages[0].images().next().unwrap().base64();
+        let body = adapter().request_body(&request).unwrap();
+        assert_eq!(
+            body["contents"][0]["parts"],
+            json!([
+                {"text": "What is this?"},
+                {"inlineData": {"mimeType": "image/png", "data": image}},
+                {"text": "Be brief."}
+            ])
+        );
     }
 
     #[test]

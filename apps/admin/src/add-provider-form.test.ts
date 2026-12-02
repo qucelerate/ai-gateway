@@ -187,11 +187,46 @@ describe('add provider form', () => {
     expect(half('x')).toBeNull();
   });
 
-  it('offers chat batches where the family runs them here', () => {
+  it('offers chat batches, image generation, transcription, speech and realtime where the family runs them here', () => {
     expect(offeredOperations('anthropic')).toEqual(['chat', 'chat_batch']);
-    expect(offeredOperations('openai')).toEqual(['chat', 'embeddings', 'chat_batch']);
-    expect(offeredOperations('bedrock')).toEqual(['chat', 'embeddings']);
+    expect(offeredOperations('openai')).toEqual(['chat', 'embeddings', 'chat_batch', 'image_generation', 'transcription', 'speech', 'realtime']);
+    expect(offeredOperations('azure-openai')).toContain('transcription');
+    expect(offeredOperations('azure-openai')).toContain('realtime');
+    expect(offeredOperations('gemini')).not.toContain('realtime');
+    expect(offeredOperations('bedrock')).not.toContain('realtime');
+    expect(offeredOperations('gemini')).toContain('speech');
+    expect(offeredOperations('gemini')).not.toContain('transcription');
+    expect(offeredOperations('bedrock')).toEqual(['chat', 'embeddings', 'image_generation']);
     expect(offeredOperations('openai-compatible')).toEqual(['chat', 'embeddings']);
+  });
+
+  it('holds realtime models in voice sessions on OpenAI and Azure OpenAI, priced both ways, with session limits (D-039)', () => {
+    expect(defaultOperations('openai', 'gpt-realtime')).toEqual(['realtime']);
+    expect(defaultOperations('azure-openai', 'gpt-4o-realtime-preview')).toEqual(['realtime']);
+    expect(defaultOperations('gemini', 'gemini-realtime')).toEqual(['chat']);
+    const choice: ModelChoice = { ...newChoice('openai', 'gpt-realtime'), alias: 'voice', input: '4', output: '16', cachedInput: '0.4', tools: true };
+    expect(choice.operations).toEqual(['realtime']);
+    // Priced both ways: audio alone is enough on each side.
+    expect(choiceProblem('openai', { ...choice, input: '', output: '' })).toBe('Price what a realtime session hears: by input or audio input tokens.');
+    expect(choiceProblem('openai', { ...choice, input: '', output: '', audio: { ...choice.audio, audioInput: '32' } })).toBe('Price what a realtime session says: by output or audio output tokens.');
+    expect(choiceProblem('openai', { ...choice, realtime: { sessionMinutes: '61', inputTokens: '' } })).toMatch(/1 second to 60 minutes/);
+    const result = addProvider(base, {
+      key: 'openai-rt', family: 'openai', location: null,
+      choices: [{ ...choice, audio: { ...choice.audio, audioInput: '32', audioOutput: '64' }, realtime: { sessionMinutes: '10', inputTokens: '' } }],
+    }, now);
+    if (!('manifest' in result)) throw new Error(result.problem);
+    const deployment = result.manifest.deployments.find(item => item.model === 'gpt-realtime')!;
+    expect(deployment.capabilities).toEqual([expect.objectContaining({
+      operation: 'realtime', max_output_tokens: 4096, tools: true, realtime: { max_session_seconds: 600, max_input_tokens: 32768 },
+    })]);
+    expect(result.manifest.prices.find(price => price.deployment === deployment.name)).toMatchObject({
+      operation: 'realtime', input_minor_per_token: 400, output_minor_per_token: 1600, audio_input_minor_per_token: 3200, audio_output_minor_per_token: 6400,
+    });
+    expect(result.manifest.routes.at(-1)).toEqual({ alias: 'voice', operation: 'realtime', deployment: deployment.name });
+    // Blank limits: the gateway's defaults, left out.
+    const defaults = addProvider(base, { key: 'openai-rt', family: 'openai', location: null, choices: [choice] }, now);
+    if (!('manifest' in defaults)) throw new Error(defaults.problem);
+    expect('realtime' in defaults.manifest.deployments.at(-1)!.capabilities[0]).toBe(false);
   });
 
   it('leaves OpenAI reasoning at zero, charged at the output price, unless one is entered', () => {
@@ -268,5 +303,93 @@ describe('add provider form', () => {
     const embeddings = addProvider(base, { key: 'openai-x', family: 'openai', location: null, choices: [{ ...newChoice('openai', 'text-embedding-3-small'), input: '0.02' }] }, now);
     if (!('manifest' in embeddings)) throw new Error(embeddings.problem);
     expect(embeddings.manifest.deployments.at(-1)!.capabilities).toEqual([expect.not.objectContaining({ tools: true })]);
+  });
+
+  describe('image generation', () => {
+    it('offers it for image models of families that make images', () => {
+      expect(defaultOperations('openai', 'dall-e-3')).toEqual(['image_generation']);
+      expect(defaultOperations('bedrock', 'amazon.nova-canvas-v1:0')).toEqual(['image_generation']);
+      expect(defaultOperations('openai', 'gpt-4o')).not.toContain('image_generation');
+      expect(newChoice('openai', 'gpt-image-1').imagePricing).toBe('tokens');
+      expect(newChoice('gemini', 'gemini-2.5-flash-image').imagePricing).toBe('tokens');
+      expect(newChoice('openai', 'dall-e-3').imagePricing).toBe('per_image');
+    });
+
+    it('adds a per-image model with its options and prices, the output price blank for 0', () => {
+      const choice: ModelChoice = {
+        ...newChoice('openai', 'dall-e-3'), input: '0',
+        imageOptions: [{ size: '1024x1024', quality: 'standard', outputTokens: '', price: '0.04' }, { size: '1024x1792', quality: 'hd', outputTokens: '', price: '0.12' }],
+      };
+      expect(choiceProblem('openai', choice)).toBeNull();
+      const result = addProvider(null, { key: 'openai-img', family: 'openai', location: null, choices: [choice] }, now);
+      if (!('manifest' in result)) throw new Error(result.problem);
+      const capability = result.manifest.deployments[0].capabilities[0];
+      expect(capability).toMatchObject({ operation: 'image_generation', image_options: [{ size: '1024x1024', quality: 'standard' }, { size: '1024x1792', quality: 'hd' }] });
+      expect('tools' in capability || 'images' in capability).toBe(false);
+      expect(result.manifest.prices[0]).toMatchObject({
+        operation: 'image_generation', output_minor_per_token: 0,
+        image_prices: [{ size: '1024x1024', quality: 'standard', minor_per_image: 4_000_000 }, { size: '1024x1792', quality: 'hd', minor_per_image: 12_000_000 }],
+      });
+      expect(result.manifest.routes).toEqual([{ alias: 'dall-e-3', operation: 'image_generation', deployment: expect.any(String) }]);
+    });
+
+    it('adds a token-priced model without per-image prices, and says what is missing', () => {
+      const choice: ModelChoice = { ...newChoice('openai', 'gpt-image-1'), input: '5', output: '', imageOptions: [{ size: '1024x1024', quality: 'high', outputTokens: '', price: '' }] };
+      expect(choiceProblem('openai', choice)).toBe('Enter the output price per million tokens, like 2.50.');
+      expect(choiceProblem('openai', { ...choice, output: '40' })).toBe('Option 1: priced by tokens, every option needs the most output tokens one image takes.');
+      const ready = { ...choice, output: '40', imageOptions: [{ size: '1024x1024', quality: 'high', outputTokens: '4160', price: '' }] };
+      const result = addProvider(null, { key: 'openai-img', family: 'openai', location: null, choices: [ready] }, now);
+      if (!('manifest' in result)) throw new Error(result.problem);
+      expect(result.manifest.deployments[0].capabilities[0].image_options).toEqual([{ size: '1024x1024', quality: 'high', output_tokens: 4160 }]);
+      expect('image_prices' in result.manifest.prices[0]).toBe(false);
+      expect(result.manifest.prices[0].output_minor_per_token).toBe(4000);
+    });
+  });
+
+  describe('audio (D-038)', () => {
+    it('offers transcription and speech for audio models, and audio input for audio chat models', () => {
+      expect(defaultOperations('openai', 'whisper-1')).toEqual(['transcription']);
+      expect(defaultOperations('openai', 'gpt-4o-mini-transcribe')).toEqual(['transcription']);
+      expect(defaultOperations('openai', 'tts-1')).toEqual(['speech']);
+      expect(defaultOperations('gemini', 'gemini-2.5-flash-preview-tts')).toEqual(['speech']);
+      expect(newChoice('openai', 'gpt-4o-audio-preview').audioInput).toBe(true);
+      expect(newChoice('openai', 'gpt-4o-realtime-preview').audioInput).toBe(false);
+      expect(newChoice('gemini', 'gemini-2.5-flash').audioInput).toBe(true);
+      expect(newChoice('anthropic', 'claude-sonnet-4').audioInput).toBe(false);
+    });
+
+    it('adds a Whisper deployment priced per minute, with no token prices', () => {
+      const choice: ModelChoice = { ...newChoice('openai', 'whisper-1'), input: '', output: '' };
+      expect(choiceProblem('openai', choice)).toBe('Price the transcription: per minute of audio, or by input or audio input tokens.');
+      const ready = { ...choice, audio: { ...choice.audio, perMinute: '0.006' } };
+      expect(choiceProblem('openai', ready)).toBeNull();
+      const result = addProvider(null, { key: 'openai-audio', family: 'openai', location: null, choices: [ready] }, now);
+      if (!('manifest' in result)) throw new Error(result.problem);
+      expect(result.manifest.deployments[0].capabilities[0].operation).toBe('transcription');
+      expect(result.manifest.prices[0]).toMatchObject({ operation: 'transcription', input_minor_per_token: 0, output_minor_per_token: 0, minor_per_second: 10_000 });
+      expect('minor_per_character' in result.manifest.prices[0]).toBe(false);
+    });
+
+    it('adds speech priced per character', () => {
+      const choice: ModelChoice = { ...newChoice('openai', 'tts-1'), input: '', output: '', audio: { audioInput: '', audioOutput: '', perMinute: '', perMillionCharacters: '15' } };
+      const result = addProvider(null, { key: 'openai-audio', family: 'openai', location: null, choices: [choice] }, now);
+      if (!('manifest' in result)) throw new Error(result.problem);
+      expect(result.manifest.prices[0]).toMatchObject({ operation: 'speech', minor_per_character: 1500 });
+    });
+
+    it('flags chat audio input with its price only when chosen, and never on Anthropic', () => {
+      const chosen: ModelChoice = { ...newChoice('openai', 'gpt-4o-audio-preview'), input: '2.5', output: '10', operations: ['chat'], audio: { audioInput: '40', audioOutput: '', perMinute: '', perMillionCharacters: '' } };
+      const on = addProvider(null, { key: 'openai-2', family: 'openai', location: null, choices: [chosen] }, now);
+      if (!('manifest' in on)) throw new Error(on.problem);
+      expect(on.manifest.deployments[0].capabilities[0].audio_input).toBe(true);
+      expect(on.manifest.prices[0].audio_input_minor_per_token).toBe(4000);
+      const off = addProvider(null, { key: 'openai-2', family: 'openai', location: null, choices: [{ ...chosen, audioInput: false }] }, now);
+      if (!('manifest' in off)) throw new Error(off.problem);
+      expect('audio_input' in off.manifest.deployments[0].capabilities[0]).toBe(false);
+      expect('audio_input_minor_per_token' in off.manifest.prices[0]).toBe(false);
+      const claude = addProvider(null, { key: 'anthropic-2', family: 'anthropic', location: null, choices: [{ ...newChoice('anthropic', 'claude-sonnet-4'), input: '3', output: '15', cachedInput: '0.3', cacheWrite: '3.75', operations: ['chat'], audioInput: true }] }, now);
+      if (!('manifest' in claude)) throw new Error(claude.problem);
+      expect('audio_input' in claude.manifest.deployments[0].capabilities[0]).toBe(false);
+    });
   });
 });

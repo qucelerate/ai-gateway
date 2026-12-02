@@ -101,6 +101,9 @@ pub(crate) const DATA_PLANE_WRITES: &[&str] = &[
     "batch_line",
     // An end user is created by their first request (D-028).
     "end_user",
+    // Browser client secrets for realtime sessions (D-039), minted and
+    // spent by data planes.
+    "realtime_client_secret",
 ];
 
 #[derive(Debug, Error)]

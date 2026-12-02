@@ -1,5 +1,6 @@
 // gateway.hpp: a header-only C++17 wrapper over the C client (gateway.h):
-// chat, streams, embeddings, and batch files and batches.
+// chat, streams, embeddings, image generation, audio, batch files and
+// batches, and realtime client secrets.
 //
 // It copies everything into standard types (std::string, std::vector,
 // std::optional, std::variant), so no C++ type crosses the library boundary
@@ -174,6 +175,41 @@ struct Tool {
     std::optional<std::string> parameters_json = std::nullopt;
 };
 
+/**
+ * One part of a user message's content (D-036, D-038): text, an image sent
+ * as a base64 data: URL (PNG, JPEG, GIF or WebP; the gateway never fetches
+ * URLs), or an audio clip (WAV or MP3) sent base64-encoded. Build one with
+ * from_text, from_url, from_bytes or from_audio.
+ */
+struct ContentPart {
+    /** "text", "image_url" or "input_audio". */
+    std::string type;
+    /** A text part's text. */
+    std::string text = {};
+    /** An image part's data: URL; empty when bytes and media_type are given instead. */
+    std::string url = {};
+    /** An image part's bytes, sent base64-encoded as a data: URL of media_type; an audio part's clip. */
+    std::string bytes = {};
+    std::string media_type = {};
+    /** "auto", "low" or "high", read by OpenAI-family providers only. */
+    std::optional<std::string> detail = std::nullopt;
+    /** An audio part's format, "wav" or "mp3", which must match its bytes. */
+    std::string format = {};
+
+    static ContentPart from_text(std::string text) { return {"text", std::move(text)}; }
+    static ContentPart from_url(std::string url, std::optional<std::string> detail = std::nullopt) {
+        return {"image_url", {}, std::move(url), {}, {}, std::move(detail)};
+    }
+    static ContentPart from_bytes(std::string bytes, std::string media_type,
+                                  std::optional<std::string> detail = std::nullopt) {
+        return {"image_url", {}, {}, std::move(bytes), std::move(media_type), std::move(detail)};
+    }
+    /** An audio clip's bytes (at most 25 MB) in `format`, "wav" or "mp3". */
+    static ContentPart from_audio(std::string bytes, std::string format) {
+        return {"input_audio", {}, {}, std::move(bytes), {}, std::nullopt, std::move(format)};
+    }
+};
+
 struct Message {
     std::string role;
     std::string content;
@@ -181,6 +217,13 @@ struct Message {
     std::vector<ToolCall> tool_calls = {};
     /** A tool message's: the call it answers. */
     std::optional<std::string> tool_call_id = std::nullopt;
+    /**
+     * A user message's content parts, sent as the content array; a non-empty
+     * content is sent as the first text part. An alias whose deployments do
+     * not take images refuses them (images_unsupported), or audio
+     * (audio_input_unsupported).
+     */
+    std::vector<ContentPart> parts = {};
 
     static Message system(std::string content) { return {"system", std::move(content)}; }
     static Message developer(std::string content) { return {"developer", std::move(content)}; }
@@ -191,6 +234,14 @@ struct Message {
     }
     static Message tool(std::string tool_call_id, std::string content) {
         return {"tool", std::move(content), {}, std::move(tool_call_id)};
+    }
+    static Message user_parts(std::vector<ContentPart> parts) {
+        return {"user", {}, {}, std::nullopt, std::move(parts)};
+    }
+    /** A user message of `content` (may be empty) and an audio clip in `format`, "wav" or "mp3". */
+    static Message user_audio(std::string content, std::string audio, std::string format) {
+        return {"user", std::move(content), {}, std::nullopt,
+                {ContentPart::from_audio(std::move(audio), std::move(format))}};
     }
 };
 
@@ -211,6 +262,57 @@ struct ChatRequest {
 struct EmbeddingRequest {
     std::string model;
     std::vector<std::string> input;
+};
+
+/** An image generation request (D-037); unset options use the route's defaults. */
+struct ImageRequest {
+    std::string model;
+    /** At most 32,000 characters. */
+    std::string prompt;
+    /** How many images, 1 to 4. */
+    std::optional<int> n = std::nullopt;
+    /** A size the alias's route lists, in the provider's terms ("1024x1024", "16:9"). */
+    std::optional<std::string> size = std::nullopt;
+    /** A quality the alias's route lists, in the provider's terms ("high", "standard", "2K"). */
+    std::optional<std::string> quality = std::nullopt;
+    /** "png" (the default), "jpeg" or "webp". */
+    std::optional<std::string> output_format = std::nullopt;
+    /** The end user, as OpenAI's `user` field. */
+    std::optional<std::string> user = std::nullopt;
+};
+
+/** A transcription request (D-038); unset options use the route's defaults. */
+struct TranscriptionRequest {
+    std::string model;
+    /** The clip's bytes (FLAC, MP3, MP4/M4A, Ogg, WAV or WebM, at most 25 MB), sent as they are. */
+    std::string file;
+    /** The file name sent with the clip; the gateway ignores it. */
+    std::string filename = "audio";
+    /** The language spoken, as an ISO-639-1 code such as "en". */
+    std::optional<std::string> language = std::nullopt;
+    /** Text to guide the transcript's style or vocabulary. */
+    std::optional<std::string> prompt = std::nullopt;
+    /** 0 to 1. */
+    std::optional<double> temperature = std::nullopt;
+    /** The end user, as OpenAI's `user` field. */
+    std::optional<std::string> user = std::nullopt;
+};
+
+/** A speech request (D-038); unset options use the route's defaults. */
+struct SpeechRequest {
+    std::string model;
+    /** The text to speak, 1 to 4,096 characters. */
+    std::string input;
+    /** A voice of the provider's ("alloy", "nova" for OpenAI; "Kore", "Puck" for Gemini). */
+    std::string voice;
+    /** How to speak (gpt-4o-mini-tts only). */
+    std::optional<std::string> instructions = std::nullopt;
+    /** 0.25 to 4 (OpenAI only). */
+    std::optional<double> speed = std::nullopt;
+    /** "mp3" (the default), "opus", "aac", "flac", "wav" or "pcm". */
+    std::optional<std::string> response_format = std::nullopt;
+    /** The end user, as OpenAI's `user` field. */
+    std::optional<std::string> user = std::nullopt;
 };
 
 /** A cancellation flag; cancel() may be called from any thread. */
@@ -243,6 +345,16 @@ struct Usage {
     std::optional<std::int64_t> other_tokens;
     std::string quality;
     std::string completeness;
+    /** Image generation only: the images returned. */
+    std::optional<std::int64_t> images = std::nullopt;
+    /** Of input_tokens, those that were audio (D-038). */
+    std::optional<std::int64_t> audio_input_tokens = std::nullopt;
+    /** Of output_tokens, those that were audio: speech priced by tokens. */
+    std::optional<std::int64_t> audio_output_tokens = std::nullopt;
+    /** Transcription only: the seconds of audio heard, rounded up. */
+    std::optional<std::int64_t> audio_seconds = std::nullopt;
+    /** Speech only: the characters of the input spoken. */
+    std::optional<std::int64_t> characters = std::nullopt;
 
     static std::optional<Usage> from(const gw_usage *usage) {
         if (!usage) {
@@ -255,7 +367,9 @@ struct Usage {
         return Usage{counter(GW_USAGE_INPUT_TOKENS),     counter(GW_USAGE_OUTPUT_TOKENS),
                      counter(GW_USAGE_CACHED_INPUT_TOKENS), counter(GW_USAGE_REASONING_TOKENS),
                      counter(GW_USAGE_OTHER_TOKENS),     detail::str(gw_usage_quality(usage)),
-                     detail::str(gw_usage_completeness(usage))};
+                     detail::str(gw_usage_completeness(usage)), counter(GW_USAGE_IMAGES),
+                     counter(GW_USAGE_AUDIO_INPUT_TOKENS),  counter(GW_USAGE_AUDIO_OUTPUT_TOKENS),
+                     counter(GW_USAGE_AUDIO_SECONDS),       counter(GW_USAGE_CHARACTERS)};
     }
 };
 
@@ -294,6 +408,42 @@ struct Embedding {
 struct EmbeddingResponse {
     std::string model;
     std::vector<Embedding> data;
+    std::optional<Usage> usage;
+    std::string request_id;
+};
+
+/** One generated image. */
+struct Image {
+    /** The image as standard base64, as the gateway sent it. */
+    std::string b64_json;
+    /** The prompt the model drew from when it rewrote the request's (DALL-E 3). */
+    std::optional<std::string> revised_prompt;
+    /** The decoded image bytes (PNG, JPEG or WebP, as asked). */
+    std::string bytes;
+};
+
+struct ImageResponse {
+    /** When the images were made, in Unix seconds. */
+    std::int64_t created = 0;
+    std::string model;
+    std::vector<Image> data;
+    std::optional<Usage> usage;
+    std::string request_id;
+};
+
+struct TranscriptionResponse {
+    std::string text;
+    /** audio_seconds or audio_input_tokens count the audio. */
+    std::optional<Usage> usage;
+    std::string request_id;
+};
+
+struct SpeechResponse {
+    /** The audio's bytes. */
+    std::string audio;
+    /** Such as audio/mpeg, audio/wav or audio/pcm. */
+    std::string content_type;
+    /** Read from the X-Gateway-Usage-* headers; std::nullopt when the gateway sent none. */
     std::optional<Usage> usage;
     std::string request_id;
 };
@@ -492,6 +642,19 @@ struct BatchPage {
     std::string request_id;
 };
 
+// ---------------------------------------------------------------- realtime
+
+/** A single-use secret for one realtime session (D-039). */
+struct RealtimeSecret {
+    /** gwrt_...: offer it with Client::realtime_subprotocols. */
+    std::string value;
+    /** When it expires unused, in Unix seconds. */
+    std::int64_t expires_at = 0;
+    /** The model alias it is bound to. */
+    std::string model;
+    std::string request_id;
+};
+
 // ------------------------------------------------------------------ client
 
 struct ClientOptions {
@@ -587,6 +750,110 @@ public:
         return out;
     }
 
+    /** Generate images (D-037); they come back as base64 and decoded bytes, never URLs. */
+    ImageResponse image_generations(const ImageRequest &request, const CallOptions &options = {}) {
+        detail::Owned<gw_image_request, gw_image_request_free> c_request(
+            detail::require(gw_image_request_new(request.model.c_str(), request.prompt.c_str())));
+        if (request.n) {
+            detail::check(gw_image_request_set_n(c_request.get(), *request.n));
+        }
+        if (request.size) {
+            detail::check(gw_image_request_set_size(c_request.get(), request.size->c_str()));
+        }
+        if (request.quality) {
+            detail::check(gw_image_request_set_quality(c_request.get(), request.quality->c_str()));
+        }
+        if (request.output_format) {
+            detail::check(gw_image_request_set_output_format(c_request.get(), request.output_format->c_str()));
+        }
+        if (request.user) {
+            detail::check(gw_image_request_set_user(c_request.get(), request.user->c_str()));
+        }
+        auto c_options = call_options(options);
+        gw_image_response *raw = nullptr;
+        gw_error *error = nullptr;
+        gw_status status = gw_image_generations(client_.get(), c_request.get(), c_options.get(), &raw, &error);
+        detail::check(status, error);
+        detail::Owned<gw_image_response, gw_image_response_free> response(raw);
+        ImageResponse out;
+        out.created = gw_image_response_created(raw);
+        out.model = detail::str(gw_image_response_model(raw));
+        out.request_id = detail::str(gw_image_response_request_id(raw));
+        for (size_t i = 0; i < gw_image_response_count(raw); i++) {
+            size_t b64_length = 0, length = 0;
+            const char *b64 = gw_image_response_b64_json(raw, i, &b64_length);
+            const unsigned char *bytes = gw_image_response_bytes(raw, i, &length);
+            out.data.push_back(Image{std::string(b64, b64_length), detail::opt(gw_image_response_revised_prompt(raw, i)),
+                                     std::string(reinterpret_cast<const char *>(bytes), length)});
+        }
+        out.usage = Usage::from(gw_image_response_usage(raw));
+        return out;
+    }
+
+    /** Transcribe a clip (D-038); sent as multipart form data, and resent as is on a retry. */
+    TranscriptionResponse audio_transcriptions(const TranscriptionRequest &request, const CallOptions &options = {}) {
+        detail::Owned<gw_transcription_request, gw_transcription_request_free> c_request(detail::require(
+            gw_transcription_request_new(request.model.c_str(), request.file.data(), request.file.size())));
+        detail::check(gw_transcription_request_set_filename(c_request.get(), request.filename.c_str()));
+        if (request.language) {
+            detail::check(gw_transcription_request_set_language(c_request.get(), request.language->c_str()));
+        }
+        if (request.prompt) {
+            detail::check(gw_transcription_request_set_prompt(c_request.get(), request.prompt->c_str()));
+        }
+        if (request.temperature) {
+            detail::check(gw_transcription_request_set_temperature(c_request.get(), *request.temperature));
+        }
+        if (request.user) {
+            detail::check(gw_transcription_request_set_user(c_request.get(), request.user->c_str()));
+        }
+        auto c_options = call_options(options);
+        gw_transcription_response *raw = nullptr;
+        gw_error *error = nullptr;
+        gw_status status = gw_audio_transcriptions(client_.get(), c_request.get(), c_options.get(), &raw, &error);
+        detail::check(status, error);
+        detail::Owned<gw_transcription_response, gw_transcription_response_free> response(raw);
+        TranscriptionResponse out;
+        std::size_t length = 0;
+        const char *text = gw_transcription_response_text(raw, &length);
+        out.text.assign(text ? text : "", length);
+        out.usage = Usage::from(gw_transcription_response_usage(raw));
+        out.request_id = detail::str(gw_transcription_response_request_id(raw));
+        return out;
+    }
+
+    /** Speak text (D-038); the result is the audio itself. A refusal throws, never returns audio. */
+    SpeechResponse audio_speech(const SpeechRequest &request, const CallOptions &options = {}) {
+        detail::Owned<gw_speech_request, gw_speech_request_free> c_request(detail::require(
+            gw_speech_request_new(request.model.c_str(), request.input.c_str(), request.voice.c_str())));
+        if (request.instructions) {
+            detail::check(gw_speech_request_set_instructions(c_request.get(), request.instructions->c_str()));
+        }
+        if (request.speed) {
+            detail::check(gw_speech_request_set_speed(c_request.get(), *request.speed));
+        }
+        if (request.response_format) {
+            detail::check(gw_speech_request_set_response_format(c_request.get(), request.response_format->c_str()));
+        }
+        if (request.user) {
+            detail::check(gw_speech_request_set_user(c_request.get(), request.user->c_str()));
+        }
+        auto c_options = call_options(options);
+        gw_speech_response *raw = nullptr;
+        gw_error *error = nullptr;
+        gw_status status = gw_audio_speech(client_.get(), c_request.get(), c_options.get(), &raw, &error);
+        detail::check(status, error);
+        detail::Owned<gw_speech_response, gw_speech_response_free> response(raw);
+        SpeechResponse out;
+        std::size_t length = 0;
+        const unsigned char *audio = gw_speech_response_audio(raw, &length);
+        out.audio.assign(reinterpret_cast<const char *>(audio), length);
+        out.content_type = detail::str(gw_speech_response_content_type(raw));
+        out.usage = Usage::from(gw_speech_response_usage(raw));
+        out.request_id = detail::str(gw_speech_response_request_id(raw));
+        return out;
+    }
+
     /** Open a stream; its response must start within the client's timeout. */
     Stream chat_stream(const ChatRequest &request, const CallOptions &options = {}) {
         auto c_request = chat_request(request);
@@ -675,6 +942,49 @@ public:
         return out;
     }
 
+    /**
+     * Mint a single-use realtime client secret for `model` (expires_in 10 to
+     * 600 seconds; unset, the gateway's 60). Sends no Idempotency-Key.
+     */
+    RealtimeSecret realtime_client_secret(const std::string &model, std::optional<int> expires_in = std::nullopt,
+                                          const std::optional<std::string> &user = std::nullopt,
+                                          const CallOptions &options = {}) {
+        if (expires_in && *expires_in <= 0) {
+            detail::check(GW_E_CONFIG);
+        }
+        auto c_options = call_options(options);
+        gw_realtime_secret *raw = nullptr;
+        gw_error *error = nullptr;
+        gw_status status = gw_realtime_client_secret(client_.get(), model.c_str(), expires_in.value_or(0),
+                                                     user ? user->c_str() : nullptr, c_options.get(), &raw, &error);
+        detail::check(status, error);
+        detail::Owned<gw_realtime_secret, gw_realtime_secret_free> secret(raw);
+        return RealtimeSecret{detail::str(gw_realtime_secret_value(raw)), gw_realtime_secret_expires_at(raw),
+                              detail::str(gw_realtime_secret_model(raw)),
+                              detail::str(gw_realtime_secret_request_id(raw))};
+    }
+
+    /**
+     * The realtime WebSocket URL for `model` (wss:// or ws://). Connect with
+     * `Authorization: Bearer <your API key>`, or with realtime_subprotocols.
+     */
+    std::string realtime_url(const std::string &model) const {
+        if (model.empty() || model.find('\0') != std::string::npos) {
+            detail::check(GW_E_CONFIG);
+        }
+        detail::Owned<char, gw_string_free> url(detail::require(gw_realtime_url(client_.get(), model.c_str())));
+        return std::string(url.get());
+    }
+
+    /** The subprotocols that authenticate a session with a client secret: realtime, gateway-client-secret.<secret>. */
+    static std::vector<std::string> realtime_subprotocols(const std::string &secret) {
+        detail::Owned<char, gw_string_free> joined(gw_realtime_subprotocols(secret.c_str()));
+        if (!joined || secret.find('\0') != std::string::npos) {
+            detail::check(GW_E_CONFIG);
+        }
+        return {"realtime", "gateway-client-secret." + secret};
+    }
+
 private:
     static Batch batch_from(gw_status status, gw_batch *raw, gw_error *error) {
         detail::check(status, error);
@@ -703,6 +1013,22 @@ private:
             for (const auto &call : message.tool_calls) {
                 detail::check(gw_chat_request_add_tool_call(out.get(), call.id.c_str(), call.name.c_str(),
                                                             call.arguments.c_str()));
+            }
+            for (const auto &part : message.parts) {
+                const char *image_detail = part.detail ? part.detail->c_str() : nullptr;
+                if (part.type == "text") {
+                    detail::check(gw_chat_request_add_text_part_n(out.get(), part.text.data(), part.text.size()));
+                } else if (part.type == "input_audio") {
+                    detail::check(gw_chat_request_add_audio_part(out.get(), part.bytes.data(), part.bytes.size(),
+                                                                 part.format.c_str()));
+                } else if (part.type != "image_url") {
+                    detail::check(GW_E_CONFIG);
+                } else if (!part.url.empty()) {
+                    detail::check(gw_chat_request_add_image_url_part(out.get(), part.url.c_str(), image_detail));
+                } else {
+                    detail::check(gw_chat_request_add_image_part(out.get(), part.bytes.data(), part.bytes.size(),
+                                                                 part.media_type.c_str(), image_detail));
+                }
             }
         }
         for (const auto &tool : request.tools) {

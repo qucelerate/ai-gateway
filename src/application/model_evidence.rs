@@ -207,6 +207,13 @@ impl InferenceProviderAdapter for EvidenceReportingAdapter {
     ) -> Result<(), ProviderError> {
         self.inner.validate_chat_request(context, request)
     }
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        self.inner.validate_image_request(context, request)
+    }
 
     /// Counting precedes the call, so only a refusal is reported: counting
     /// tokens does not prove the model can be called.
@@ -263,6 +270,69 @@ impl InferenceProviderAdapter for EvidenceReportingAdapter {
     ) -> Result<EmbeddingResponse, ProviderError> {
         let reported = context.clone();
         let result = self.inner.embeddings(context, request).await;
+        report(
+            &self.recorder,
+            self.organization_id,
+            &reported,
+            result.as_ref().map(|_| ()),
+        );
+        result
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        let reported = context.clone();
+        let result = self.inner.generate_images(context, request).await;
+        report(
+            &self.recorder,
+            self.organization_id,
+            &reported,
+            result.as_ref().map(|_| ()),
+        );
+        result
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        let reported = context.clone();
+        let result = self.inner.transcribe(context, request).await;
+        report(
+            &self.recorder,
+            self.organization_id,
+            &reported,
+            result.as_ref().map(|_| ()),
+        );
+        result
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        let reported = context.clone();
+        let result = self.inner.speak(context, request).await;
+        report(
+            &self.recorder,
+            self.organization_id,
+            &reported,
+            result.as_ref().map(|_| ()),
+        );
+        result
+    }
+
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<crate::provider::realtime::RealtimeConnection, ProviderError> {
+        let reported = context.clone();
+        let result = self.inner.connect_realtime(context).await;
         report(
             &self.recorder,
             self.organization_id,

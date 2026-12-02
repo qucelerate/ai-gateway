@@ -28,17 +28,21 @@ export function proposalMatches(proposal: Pick<RouteProposal, 'operations' | 'to
   return proposal.tools === tools && key(proposal.operations) === key(operations);
 }
 
-/** What a record is for: chat (with streaming and batch) or embeddings. */
+/** What a record is for: chat (with streaming and batch), embeddings, image generation, transcription, speech or realtime voice. */
 export function modalityOf(operation: string): Modality | null {
   if (operation === 'chat' || operation === 'chat_stream' || operation === 'chat_batch') return 'chat';
   if (operation === 'embeddings' || operation === 'embeddings_batch') return 'embeddings';
+  if (operation === 'image_generation') return 'image_generation';
+  if (operation === 'transcription') return 'transcription';
+  if (operation === 'speech') return 'speech';
+  if (operation === 'realtime') return 'realtime';
   return null;
 }
 
 /** The modalities a deployment serves: it links only to a master of one of them. */
 export function deploymentModalities(deployment: Pick<MasterDeployment, 'operations'>): Modality[] {
   const found = new Set(deployment.operations.flatMap(op => modalityOf(op.operation) ?? []));
-  return (['chat', 'embeddings'] as const).filter(modality => found.has(modality));
+  return (['chat', 'embeddings', 'image_generation', 'transcription', 'speech', 'realtime'] as const).filter(modality => found.has(modality));
 }
 
 /** The masters a deployment may link to: those of a modality it serves, by name. */
@@ -81,7 +85,7 @@ export function deploymentAliases(deployment: Pick<MasterDeployment, 'routes'>):
   return [...aliases].map(([alias, operations]) => ({ alias, operations })).sort((a, b) => a.alias.localeCompare(b.alias));
 }
 
-export const proposalOperationOrder: ProposalOperation[] = ['chat', 'embeddings', 'chat_batch', 'embeddings_batch'];
+export const proposalOperationOrder: ProposalOperation[] = ['chat', 'embeddings', 'chat_batch', 'embeddings_batch', 'image_generation', 'transcription', 'speech', 'realtime'];
 
 /** The operations a route across providers can be proposed for: those a
  * linked deployment of the record serves. */

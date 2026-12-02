@@ -51,7 +51,7 @@ Budgets near their limit, and limits near theirs, are never leased, so the end o
 
 ## Request size and memory
 
-An inference body may be up to `GATEWAY_INFERENCE_MAX_BODY_BYTES` (4 MiB by default; 64 KiB to 64 MiB), room for a prompt near a million tokens; a larger one is refused with `413 request_too_large`. Each deployment's `max_input_bytes` still bounds what it accepts. A request holds its body while it is read and parsed, so size gateway memory for the bodies in flight. An open stream costs a gateway process tens of kilobytes of memory and one file descriptor.
+An inference body may be up to `GATEWAY_INFERENCE_MAX_BODY_BYTES` (20 MiB by default; 64 KiB to 64 MiB), room for a prompt of several million tokens or a few images; a larger one is refused with `413 request_too_large`. Each deployment's `max_input_bytes` still bounds what it accepts. A request holds its body while it is read and parsed, so size gateway memory for the bodies in flight. An open stream costs a gateway process tens of kilobytes of memory and one file descriptor.
 
 ## Storage growth
 

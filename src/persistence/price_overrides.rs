@@ -178,6 +178,33 @@ impl PriceOverrideStore {
         .await
     }
 
+    /// Whether a release prices `operation` on a deployment named
+    /// `deployment` per image (D-037), or per second, per character or by
+    /// audio token (D-038): no override replaces such a price.
+    pub async fn priced_per_image(
+        conn: &mut PgConnection,
+        organization_id: OrganizationId,
+        deployment: &str,
+        operation: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM gateway.catalog_deployment d
+                 JOIN gateway.catalog_price pr
+                   ON pr.organization_id = d.organization_id AND pr.release_id = d.release_id
+                  AND pr.deployment_id = d.id AND pr.operation = $3
+               WHERE d.organization_id = $1 AND d.name = $2
+                 AND (pr.image_prices IS NOT NULL OR pr.audio_input_minor_per_token > 0
+                      OR pr.audio_output_minor_per_token > 0 OR pr.minor_per_second > 0
+                      OR pr.minor_per_character > 0))",
+        )
+        .bind(organization_id.0)
+        .bind(deployment)
+        .bind(operation)
+        .fetch_one(&mut *conn)
+        .await
+    }
+
     pub async fn insert(
         conn: &mut PgConnection,
         organization_id: OrganizationId,

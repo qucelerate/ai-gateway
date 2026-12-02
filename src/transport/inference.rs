@@ -34,6 +34,22 @@ pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 pub(crate) const CHAT_PATH: &str = "/api/inference/v1/chat/completions";
 pub(crate) const STREAM_PATH: &str = "/api/inference/v1/chat/completions/stream";
 pub(crate) const EMBEDDINGS_PATH: &str = "/api/inference/v1/embeddings";
+pub(crate) const IMAGE_GENERATIONS_PATH: &str = "/api/inference/v1/images/generations";
+pub(crate) const TRANSCRIPTIONS_PATH: &str = "/api/inference/v1/audio/transcriptions";
+pub(crate) const SPEECH_PATH: &str = "/api/inference/v1/audio/speech";
+/// The least body a transcription's form may take (D-038): a 25 MB clip and
+/// its fields, whatever `GATEWAY_INFERENCE_MAX_BODY_BYTES` says.
+pub(crate) const TRANSCRIPTION_MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
+/// The longest text field of a transcription's form, in bytes.
+const MAX_FORM_TEXT_BYTES: usize = 64 * 1024;
+/// The response headers speech's usage is reported in (D-038): its body is
+/// the audio. Each counter is left out where nothing was counted.
+pub(crate) const USAGE_INPUT_TOKENS_HEADER: &str = "x-gateway-usage-input-tokens";
+pub(crate) const USAGE_OUTPUT_TOKENS_HEADER: &str = "x-gateway-usage-output-tokens";
+pub(crate) const USAGE_AUDIO_OUTPUT_TOKENS_HEADER: &str = "x-gateway-usage-audio-output-tokens";
+pub(crate) const USAGE_CHARACTERS_HEADER: &str = "x-gateway-usage-characters";
+pub(crate) const USAGE_QUALITY_HEADER: &str = "x-gateway-usage-quality";
+pub(crate) const USAGE_COMPLETENESS_HEADER: &str = "x-gateway-usage-completeness";
 use crate::domain::public_request::RequestBoundError;
 pub use crate::domain::public_request::{ChatBody, EmbeddingBody, PublicMessage};
 use crate::domain::public_request::{
@@ -217,6 +233,16 @@ mod tests {
                 ProblemCode::RoutingPolicyDenied => 42,
                 ProblemCode::ChatToolsInvalid => 43,
                 ProblemCode::ToolsUnsupported => 44,
+                ProblemCode::ChatContentInvalid => 45,
+                ProblemCode::ImagesUnsupported => 46,
+                ProblemCode::ImageOptionsUnsupported => 47,
+                ProblemCode::ImageRequestInvalid => 48,
+                ProblemCode::AudioRequestInvalid => 49,
+                ProblemCode::AudioOptionsUnsupported => 50,
+                ProblemCode::AudioInputUnsupported => 51,
+                ProblemCode::RealtimeUnsupported => 52,
+                ProblemCode::RealtimeSecretInvalid => 53,
+                ProblemCode::RealtimeRequestInvalid => 54,
             }
         }
         let all = [
@@ -265,6 +291,16 @@ mod tests {
             ProblemCode::RoutingPolicyDenied,
             ProblemCode::ChatToolsInvalid,
             ProblemCode::ToolsUnsupported,
+            ProblemCode::ChatContentInvalid,
+            ProblemCode::ImagesUnsupported,
+            ProblemCode::ImageOptionsUnsupported,
+            ProblemCode::ImageRequestInvalid,
+            ProblemCode::AudioRequestInvalid,
+            ProblemCode::AudioOptionsUnsupported,
+            ProblemCode::AudioInputUnsupported,
+            ProblemCode::RealtimeUnsupported,
+            ProblemCode::RealtimeSecretInvalid,
+            ProblemCode::RealtimeRequestInvalid,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -298,14 +334,28 @@ mod tests {
         let spec: Value =
             serde_json::from_str(include_str!("../../openapi/inference-v1.json")).unwrap();
         let paths = spec["paths"].as_object().unwrap();
-        for request in ["ChatRequest", "EmbeddingRequest"] {
+        for request in [
+            "ChatRequest",
+            "EmbeddingRequest",
+            "ImageGenerationRequest",
+            "TranscriptionRequest",
+            "SpeechRequest",
+            "RealtimeClientSecretRequest",
+        ] {
             let model = &spec["components"]["schemas"][request]["properties"]["model"];
             assert_eq!(model["type"], "string");
             assert_eq!(model["minLength"], 1);
             assert_eq!(model["maxLength"], MAX_MODEL_ALIAS_CHARS);
             assert!(model.get("enum").is_none());
         }
-        let expected = [CHAT_PATH, STREAM_PATH, EMBEDDINGS_PATH];
+        let expected = [
+            CHAT_PATH,
+            STREAM_PATH,
+            EMBEDDINGS_PATH,
+            IMAGE_GENERATIONS_PATH,
+            TRANSCRIPTIONS_PATH,
+            SPEECH_PATH,
+        ];
         let batches = [
             crate::transport::batches::FILES_PATH,
             crate::transport::batches::FILE_PATH,
@@ -314,7 +364,18 @@ mod tests {
             crate::transport::batches::BATCH_PATH,
             crate::transport::batches::BATCH_CANCEL_PATH,
         ];
-        assert_eq!(paths.len(), expected.len() + batches.len());
+        let realtime = [
+            (crate::transport::realtime::REALTIME_PATH, "get"),
+            (crate::transport::realtime::CLIENT_SECRETS_PATH, "post"),
+        ];
+        assert_eq!(paths.len(), expected.len() + batches.len() + realtime.len());
+        for (path, method) in realtime {
+            assert!(paths.contains_key(path), "missing OpenAPI path {path}");
+            assert_eq!(
+                paths[path][method]["responses"]["404"]["$ref"],
+                "#/components/responses/Problem404"
+            );
+        }
         for path in batches {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");
         }
@@ -641,6 +702,35 @@ pub(crate) enum ProblemCode {
     /// The alias's route does not take tools, or its provider cannot honour
     /// a tool option the request asks for (D-032).
     ToolsUnsupported,
+    /// A message's content parts break D-036's rules: an image that is not
+    /// a base64 `data:` URL, unreadable, too large, or not on a user message.
+    ChatContentInvalid,
+    /// The alias's route does not take images (D-036).
+    ImagesUnsupported,
+    /// No size and quality the alias's route generates matches the image
+    /// request's, or a deployment cannot generate it as asked (D-037).
+    ImageOptionsUnsupported,
+    /// An image generation request body breaks D-037's bounds; the detail
+    /// says which.
+    ImageRequestInvalid,
+    /// A transcription or speech request breaks D-038's bounds: an audio
+    /// file that is unreadable, too large or of no supported format, or a
+    /// field out of range; the detail says which.
+    AudioRequestInvalid,
+    /// A deployment the alias routes to cannot serve the speech request as
+    /// asked (D-038); the detail says what.
+    AudioOptionsUnsupported,
+    /// The alias's route does not take audio in chat (D-038).
+    AudioInputUnsupported,
+    /// The alias has no realtime route (D-039).
+    RealtimeUnsupported,
+    /// The realtime client secret is unknown, spent, expired, bound to
+    /// another alias, or its key is no longer active (D-039).
+    RealtimeSecretInvalid,
+    /// A realtime request breaks D-039's rules: not a WebSocket upgrade, no
+    /// `model`, or a client secret request out of bounds; the detail says
+    /// which.
+    RealtimeRequestInvalid,
 }
 
 impl ProblemCode {
@@ -691,6 +781,16 @@ impl ProblemCode {
             Self::RoutingPolicyDenied => "routing_policy_denied",
             Self::ChatToolsInvalid => "chat_tools_invalid",
             Self::ToolsUnsupported => "tools_unsupported",
+            Self::ChatContentInvalid => "chat_content_invalid",
+            Self::ImagesUnsupported => "images_unsupported",
+            Self::ImageOptionsUnsupported => "image_options_unsupported",
+            Self::ImageRequestInvalid => "image_request_invalid",
+            Self::AudioRequestInvalid => "audio_request_invalid",
+            Self::AudioOptionsUnsupported => "audio_options_unsupported",
+            Self::AudioInputUnsupported => "audio_input_unsupported",
+            Self::RealtimeUnsupported => "realtime_unsupported",
+            Self::RealtimeSecretInvalid => "realtime_secret_invalid",
+            Self::RealtimeRequestInvalid => "realtime_request_invalid",
         }
     }
 
@@ -755,6 +855,26 @@ impl ProblemCode {
             Self::ToolsUnsupported => {
                 "this model alias does not take tools: not every deployment it routes to is set to take them"
             }
+            Self::ChatContentInvalid => "a message's content parts are invalid",
+            Self::ImagesUnsupported => {
+                "this model alias does not take images: not every deployment it routes to is set to take them"
+            }
+            Self::ImageOptionsUnsupported => {
+                "this model alias does not generate images of the size and quality asked for on every deployment it routes to"
+            }
+            Self::ImageRequestInvalid => "the image generation request is invalid",
+            Self::AudioRequestInvalid => "the audio request is invalid",
+            Self::AudioOptionsUnsupported => {
+                "a deployment this model alias routes to cannot serve the audio request as asked"
+            }
+            Self::AudioInputUnsupported => {
+                "this model alias does not take audio: not every deployment it routes to is set to take it"
+            }
+            Self::RealtimeUnsupported => "this model alias has no realtime route",
+            Self::RealtimeSecretInvalid => {
+                "the realtime client secret is unknown, already used, expired, bound to another model alias, or its API key is no longer active"
+            }
+            Self::RealtimeRequestInvalid => "the realtime request is invalid",
         }
     }
 }
@@ -1215,6 +1335,7 @@ impl From<RequestBoundError> for ProblemCode {
             RequestBoundError::EmbeddingRequestOutOfBounds => Self::EmbeddingRequestOutOfBounds,
             RequestBoundError::EmbeddingInputBoundExceeded => Self::EmbeddingInputBoundExceeded,
             RequestBoundError::ChatToolsInvalid(_) => Self::ChatToolsInvalid,
+            RequestBoundError::ChatContentInvalid(_) => Self::ChatContentInvalid,
         }
     }
 }
@@ -1226,6 +1347,13 @@ fn chat_request(body: ChatBody, path: &str, id: &str) -> Result<(String, ChatReq
         RequestBoundError::ChatToolsInvalid(detail) => problem_with_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::ChatToolsInvalid,
+            detail,
+            path,
+            id,
+        ),
+        RequestBoundError::ChatContentInvalid(detail) => problem_with_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::ChatContentInvalid,
             detail,
             path,
             id,
@@ -1263,6 +1391,31 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::ToolsUnsupported(detail) => problem_with_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::ToolsUnsupported,
+            detail,
+            path,
+            id,
+        ),
+        InferenceFacadeError::ImagesUnsupported => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::ImagesUnsupported,
+            path,
+            id,
+        ),
+        InferenceFacadeError::ImageOptionsUnsupported => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::ImageOptionsUnsupported,
+            path,
+            id,
+        ),
+        InferenceFacadeError::AudioInputUnsupported => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::AudioInputUnsupported,
+            path,
+            id,
+        ),
+        InferenceFacadeError::AudioOptionsUnsupported(detail) => problem_with_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::AudioOptionsUnsupported,
             detail,
             path,
             id,
@@ -1490,6 +1643,342 @@ pub async fn embeddings(
         }
         Err(error) => accounting_error(error, path, &id),
     }
+}
+
+/// The detail of `image_options_unsupported` when a deployment refused the
+/// request as asked before anything was sent (D-037).
+const IMAGE_REQUEST_UNSUPPORTED_DETAIL: &str = "a deployment this model alias routes to cannot generate the request as asked (DALL·E 3 and Gemini image models make one image per call; DALL·E, Gemini image models and Bedrock write PNG only; Imagen writes PNG or JPEG)";
+
+/// `POST /api/inference/v1/images/generations` (D-037): images from a
+/// prompt, as base64, served with an `inference` key.
+pub async fn image_generations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<
+        JsonExtractor<crate::domain::public_request::ImageGenerationBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let id = request_id(&headers);
+    let path = IMAGE_GENERATIONS_PATH;
+    let identity = match authenticate(&state, &headers, &[ApiKeyScope::Inference], &id, path).await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let key = match idempotency(&headers, &id, path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return body_rejection(rejection, path, &id),
+    };
+    let identity = match end_user(&headers, body.user.as_deref(), path, &id) {
+        Ok(end_user) => VerifiedIdentity {
+            end_user,
+            ..identity
+        },
+        Err(response) => return response,
+    };
+    let (alias, request) = match crate::domain::public_request::image_generation_request(body) {
+        Ok(value) => value,
+        Err(detail) => {
+            return problem_with_detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ProblemCode::ImageRequestInvalid,
+                detail,
+                path,
+                &id,
+            );
+        }
+    };
+    match state
+        .inference()
+        .generate_images(&identity, &alias, request, &key, correlation(&id))
+        .await
+    {
+        Ok(response) => {
+            let payload =
+                crate::domain::public_request::image_generation_response(response, &alias);
+            let mut result = Json(payload).into_response();
+            result
+                .headers_mut()
+                .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
+            result
+        }
+        Err(InferenceFacadeError::Accounting(
+            crate::application::AccountingServiceError::Provider(error),
+        )) if error.category()
+            == crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
+            && error.was_not_sent() =>
+        {
+            problem_with_detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ProblemCode::ImageOptionsUnsupported,
+                IMAGE_REQUEST_UNSUPPORTED_DETAIL,
+                path,
+                &id,
+            )
+        }
+        Err(error) => accounting_error(error, path, &id),
+    }
+}
+
+/// The detail of `audio_options_unsupported` when a deployment refused the
+/// request as asked before anything was sent (D-038).
+const AUDIO_REQUEST_UNSUPPORTED_DETAIL: &str =
+    "a deployment this model alias routes to cannot serve the audio request as asked";
+
+fn audio_invalid(detail: &'static str, path: &str, id: &str) -> Response {
+    problem_with_detail(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ProblemCode::AudioRequestInvalid,
+        detail,
+        path,
+        id,
+    )
+}
+
+/// An audio operation's failure: a deployment's refusal before anything
+/// was sent is `audio_options_unsupported`, the rest as for any request.
+fn audio_error(error: InferenceFacadeError, path: &str, id: &str) -> Response {
+    match error {
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Provider(
+            error,
+        )) if error.category()
+            == crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
+            && error.was_not_sent() =>
+        {
+            problem_with_detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ProblemCode::AudioOptionsUnsupported,
+                AUDIO_REQUEST_UNSUPPORTED_DETAIL,
+                path,
+                id,
+            )
+        }
+        error => accounting_error(error, path, id),
+    }
+}
+
+/// A transcription's form read into its fields (D-038), or the problem:
+/// each field at most once, the file no larger than the body limit lets
+/// it be (a clip over 25 MB is refused when it is checked), a text field
+/// at most [`MAX_FORM_TEXT_BYTES`].
+async fn transcription_fields(
+    mut form: axum::extract::Multipart,
+    path: &str,
+    id: &str,
+) -> Result<crate::domain::public_request::TranscriptionFields, Response> {
+    use axum::extract::multipart::MultipartError;
+    let read_error = |error: MultipartError| {
+        let status = error.status();
+        let code = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => ProblemCode::RequestTooLarge,
+            _ => ProblemCode::InvalidRequestBody,
+        };
+        problem(status, code, path, id)
+    };
+    let mut fields = crate::domain::public_request::TranscriptionFields::default();
+    while let Some(field) = form.next_field().await.map_err(read_error)? {
+        let name = field.name().unwrap_or_default().to_owned();
+        if name == "file" {
+            if fields.file.is_some() {
+                return Err(audio_invalid("file is given more than once", path, id));
+            }
+            fields.file = Some(field.bytes().await.map_err(read_error)?.to_vec());
+            continue;
+        }
+        let slot = match name.as_str() {
+            "model" => &mut fields.model,
+            "language" => &mut fields.language,
+            "prompt" => &mut fields.prompt,
+            "temperature" => &mut fields.temperature,
+            "response_format" => &mut fields.response_format,
+            "user" => &mut fields.user,
+            _ => {
+                return Err(audio_invalid(
+                    "the form takes only file, model, language, prompt, temperature, response_format and user",
+                    path,
+                    id,
+                ));
+            }
+        };
+        if slot.is_some() {
+            return Err(audio_invalid(
+                "each form field is given at most once",
+                path,
+                id,
+            ));
+        }
+        let bytes = field.bytes().await.map_err(read_error)?;
+        if bytes.len() > MAX_FORM_TEXT_BYTES {
+            return Err(audio_invalid(
+                "a form text field is at most 64 KiB",
+                path,
+                id,
+            ));
+        }
+        let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+            return Err(audio_invalid("a form text field must be UTF-8", path, id));
+        };
+        *slot = Some(text);
+    }
+    Ok(fields)
+}
+
+/// `POST /api/inference/v1/audio/transcriptions` (D-038): text from an
+/// audio clip, sent as a multipart form, served with an `inference` key.
+pub async fn transcriptions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    form: Result<axum::extract::Multipart, axum::extract::multipart::MultipartRejection>,
+) -> Response {
+    let id = request_id(&headers);
+    let path = TRANSCRIPTIONS_PATH;
+    let identity = match authenticate(&state, &headers, &[ApiKeyScope::Inference], &id, path).await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let key = match idempotency(&headers, &id, path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let form = match form {
+        Ok(form) => form,
+        Err(rejection) => {
+            let status = rejection.status();
+            let code = match status {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => ProblemCode::UnsupportedMediaType,
+                StatusCode::PAYLOAD_TOO_LARGE => ProblemCode::RequestTooLarge,
+                _ => ProblemCode::InvalidRequestBody,
+            };
+            return problem(status, code, path, &id);
+        }
+    };
+    let fields = match transcription_fields(form, path, &id).await {
+        Ok(fields) => fields,
+        Err(response) => return response,
+    };
+    let identity = match end_user(&headers, fields.user.as_deref(), path, &id) {
+        Ok(end_user) => VerifiedIdentity {
+            end_user,
+            ..identity
+        },
+        Err(response) => return response,
+    };
+    let (alias, request, format) =
+        match crate::domain::public_request::transcription_request(fields) {
+            Ok(value) => value,
+            Err(detail) => return audio_invalid(detail, path, &id),
+        };
+    match state
+        .inference()
+        .transcribe(&identity, &alias, request, &key, correlation(&id))
+        .await
+    {
+        Ok(response) => {
+            let mut result = match format {
+                crate::domain::public_request::TranscriptFormat::Json => Json(
+                    crate::domain::public_request::transcription_response(&response),
+                )
+                .into_response(),
+                crate::domain::public_request::TranscriptFormat::Text => (
+                    [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    response.text().to_owned(),
+                )
+                    .into_response(),
+            };
+            result
+                .headers_mut()
+                .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
+            result
+        }
+        Err(error) => audio_error(error, path, &id),
+    }
+}
+
+/// `POST /api/inference/v1/audio/speech` (D-038): audio from text, the
+/// body the audio in the format asked for and its usage in
+/// `X-Gateway-Usage-*` headers, served with an `inference` key.
+pub async fn speech(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<
+        JsonExtractor<crate::domain::public_request::SpeechBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let id = request_id(&headers);
+    let path = SPEECH_PATH;
+    let identity = match authenticate(&state, &headers, &[ApiKeyScope::Inference], &id, path).await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let key = match idempotency(&headers, &id, path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return body_rejection(rejection, path, &id),
+    };
+    let identity = match end_user(&headers, body.user.as_deref(), path, &id) {
+        Ok(end_user) => VerifiedIdentity {
+            end_user,
+            ..identity
+        },
+        Err(response) => return response,
+    };
+    let (alias, request) = match crate::domain::public_request::speech_request(body) {
+        Ok(value) => value,
+        Err(detail) => return audio_invalid(detail, path, &id),
+    };
+    match state
+        .inference()
+        .speak(&identity, &alias, request, &key, correlation(&id))
+        .await
+    {
+        Ok(response) => speech_response(&response, &id),
+        Err(error) => audio_error(error, path, &id),
+    }
+}
+
+/// Speech's response (D-038): the audio, its type, and its usage in
+/// headers.
+fn speech_response(response: &crate::domain::inference::SpeechResponse, id: &str) -> Response {
+    let mut result = (
+        [(CONTENT_TYPE, response.format().media_type())],
+        Body::from(response.audio().clone()),
+    )
+        .into_response();
+    let headers = result.headers_mut();
+    headers.insert(REQUEST_ID_HEADER, HeaderValue::from_str(id).unwrap());
+    if let Some(usage) = response.usage() {
+        let usage = crate::domain::public_request::usage_response(usage.usage());
+        for (name, value) in [
+            (USAGE_INPUT_TOKENS_HEADER, usage.input_tokens),
+            (USAGE_OUTPUT_TOKENS_HEADER, usage.output_tokens),
+            (USAGE_AUDIO_OUTPUT_TOKENS_HEADER, usage.audio_output_tokens),
+            (USAGE_CHARACTERS_HEADER, usage.characters),
+        ] {
+            if let Some(value) = value {
+                headers.insert(name, HeaderValue::from(value));
+            }
+        }
+        headers.insert(
+            USAGE_QUALITY_HEADER,
+            HeaderValue::from_static(usage.quality),
+        );
+        headers.insert(
+            USAGE_COMPLETENESS_HEADER,
+            HeaderValue::from_static(usage.completeness),
+        );
+    }
+    result
 }
 
 pub async fn chat_stream(

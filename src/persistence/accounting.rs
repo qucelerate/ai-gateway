@@ -338,6 +338,40 @@ pub(crate) struct ReservationRequest {
     /// over to could count more than `input_bound`: the route's strict
     /// byte bound, above an exact provider count (D-023).
     pub hold_input_bound: Option<u64>,
+    /// Image generation (D-037): the images the request asks for, held at
+    /// the price's per-image rate, and the size and quality they are, which
+    /// pick that rate from the catalog; zero and `None` otherwise.
+    pub images: u32,
+    pub image_size: Option<String>,
+    pub image_quality: Option<String>,
+    /// Whether the output cap is held in full or not at all: an image call
+    /// priced by tokens may make every image at its full size, so its cap is
+    /// refused rather than cut to what the budget affords.
+    pub fixed_output: bool,
+    /// Transcription and speech (D-038): the seconds of audio and the
+    /// characters of text the request carries, held at the price's
+    /// per-second and per-character rates; zero otherwise.
+    pub audio_seconds: u64,
+    pub characters: u64,
+    /// The realtime session and response this reservation holds (D-039):
+    /// response 0 opens the session and is admitted as one request; each
+    /// later one is not admitted again, and only its tokens are counted.
+    pub realtime: Option<RealtimeLink>,
+}
+
+/// A realtime session's response a reservation holds (D-039).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RealtimeLink {
+    pub session_id: Uuid,
+    pub response: u32,
+}
+
+impl ReservationRequest {
+    /// Whether this is a realtime session's later response, which is not
+    /// admitted again (D-039).
+    fn continues_session(&self) -> bool {
+        self.realtime.is_some_and(|link| link.response > 0)
+    }
 }
 
 /// Where a failover attempt came from: the claimed attempt it replaces.
@@ -408,6 +442,11 @@ struct ReservationRow {
     _created_at: DateTime<Utc>,
     settlement_fingerprint: Option<Vec<u8>>,
     api_key_id: Option<Uuid>,
+    image_price_minor: i64,
+    audio_input_price_minor: i64,
+    audio_output_price_minor: i64,
+    second_price_minor: i64,
+    character_price_minor: i64,
 }
 impl ReservationRow {
     fn price(&self) -> Result<PriceSnapshot, AccountingStoreError> {
@@ -424,10 +463,22 @@ impl ReservationRow {
             self.other_price_minor,
             self.price_version.clone(),
             confidence,
-        )?)
+        )?
+        .with_image_price(self.image_price_minor)?
+        .with_audio_prices(self.audio_prices())?)
+    }
+
+    fn audio_prices(&self) -> crate::domain::accounting::AudioPrices {
+        crate::domain::accounting::AudioPrices {
+            audio_input_minor_per_token: self.audio_input_price_minor,
+            audio_output_minor_per_token: self.audio_output_price_minor,
+            minor_per_second: self.second_price_minor,
+            minor_per_character: self.character_price_minor,
+        }
     }
 
     fn domain(self) -> Result<Reservation, AccountingStoreError> {
+        let audio_prices = self.audio_prices();
         let state = match self.state.as_str() {
             "reserved" => ReservationState::Reserved,
             "claimed" => ReservationState::Claimed,
@@ -472,7 +523,9 @@ impl ReservationRow {
                 self.other_price_minor,
                 self.price_version,
                 pricing_confidence,
-            )?,
+            )?
+            .with_image_price(self.image_price_minor)?
+            .with_audio_prices(audio_prices)?,
             currency: Currency::new(self.currency)?,
             output_token_cap: cap,
             deployment: self.deployment,
@@ -524,7 +577,7 @@ impl ReservationRow {
     }
 }
 
-const RESERVATION_COLUMNS: &str = "id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,created_at AS _created_at,settlement_fingerprint,api_key_id";
+const RESERVATION_COLUMNS: &str = "id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,created_at AS _created_at,settlement_fingerprint,api_key_id,image_price_minor,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor";
 fn scope_sql(time: &str) -> String {
     format!(
         "organization_id=$1 AND currency=$4 AND ((scope_kind='organization' AND team_id IS NULL AND service_account_id IS NULL) OR (scope_kind='team' AND team_id=$2 AND service_account_id IS NULL) OR (scope_kind='service-account' AND service_account_id=$3 AND ((team_id=$2) OR (team_id IS NULL AND $2 IS NULL))) OR (scope_kind='api-key' AND api_key_id=$6)) AND period_start <= {time} AND period_end > {time} AND retired_at IS NULL"
@@ -615,7 +668,9 @@ impl AccountingStore {
         // With budget leases on: the most this request can hold, which a
         // lease must have room for to admit it without the budget's row, and
         // leases taken (in their own transactions) where they are worth it.
-        let leasing = match &self.leases {
+        // A realtime session's reservations take none: a response's hold
+        // grows in place (D-039), on its buckets' rows.
+        let leasing = match self.leases.as_ref().filter(|_| request.realtime.is_none()) {
             Some(leases) => match admit(&request, i128::from(i64::MAX), None) {
                 Ok((_, most)) => {
                     let buckets = self
@@ -632,8 +687,14 @@ impl AccountingStore {
         // With rate-limit leases on: a new lease for the scope where one is
         // worth it, taken before this request holds a connection (taking it
         // needs one of its own).
-        let mut rate_hold = RateHold::new(self.rate_leases.as_deref(), &request.scope);
-        if let Some(leases) = &self.rate_leases {
+        // A realtime session's later response is not admitted again
+        // (D-039), so it takes no lease's admission.
+        let rate_leases = self
+            .rate_leases
+            .as_deref()
+            .filter(|_| !request.continues_session());
+        let mut rate_hold = RateHold::new(rate_leases, &request.scope);
+        if let Some(leases) = rate_leases {
             leases.prepare(&request.scope).await;
         }
         let mut tx = self.pool.begin().await?;
@@ -668,7 +729,7 @@ impl AccountingStore {
         // connection in hand, just before the database checks it: taken
         // before waiting for a connection, it could outlive the lease's
         // one second and be wasted.
-        if let Some(leases) = &self.rate_leases {
+        if let Some(leases) = rate_leases {
             rate_hold.lease = leases.hold(&request.scope);
         }
         let leased_admission = match rate_hold.lease {
@@ -704,8 +765,14 @@ impl AccountingStore {
             None => match RateLimitStore::check_admission(
                 &mut tx,
                 &request.scope,
-                TokenDemand::Request {
-                    min_tokens: min_tokens(&request),
+                if request.continues_session() {
+                    TokenDemand::Continuation {
+                        min_tokens: min_tokens(&request),
+                    }
+                } else {
+                    TokenDemand::Request {
+                        min_tokens: min_tokens(&request),
+                    }
                 },
             )
             .await?
@@ -747,8 +814,14 @@ impl AccountingStore {
                 crate::persistence::end_users::check_rate(
                     &mut tx,
                     admission,
-                    crate::persistence::end_users::RateDemand::Request {
-                        min_tokens: min_tokens(&request),
+                    if request.continues_session() {
+                        crate::persistence::end_users::RateDemand::Continuation {
+                            min_tokens: min_tokens(&request),
+                        }
+                    } else {
+                        crate::persistence::end_users::RateDemand::Request {
+                            min_tokens: min_tokens(&request),
+                        }
                     },
                 )
                 .await?
@@ -913,7 +986,7 @@ impl AccountingStore {
         rate_hold.committing = true;
         tx.commit().await?;
         drop(rate_hold);
-        if self.rate_leases.is_some() {
+        if rate_leases.is_some() {
             crate::metrics::global().inc(
                 &crate::metrics::RATE_LIMIT_ADMISSIONS,
                 &[if leased_admission.is_some() {
@@ -1588,6 +1661,300 @@ impl AccountingStore {
         }))
     }
 
+    /// Grows the held reservation `id` of a realtime response (D-039) to
+    /// `request`'s input bound, in one transaction: only what it adds is
+    /// checked against the budgets, the end user's allowance and credits,
+    /// and the tokens-per-minute limits, and charged to the buckets the hold
+    /// already names (and, for an end user, drawn as a reservation draws).
+    /// The reservation keeps its id, idempotency key, fingerprint (which
+    /// names no input bound), price snapshot, provenance and expiry; its
+    /// amount, allocations, token bound and trace's input bound grow, never
+    /// shrink. A hold already as large is returned as it stands, so a retry
+    /// after a lost commit changes nothing.
+    pub(crate) async fn grow_realtime(
+        &self,
+        id: ReservationId,
+        request: ReservationRequest,
+    ) -> Result<Reservation, AccountingStoreError> {
+        request.scope.validate()?;
+        if request.realtime.is_none() {
+            return Err(AccountingStoreError::NotSettleable);
+        }
+        let mut tx = self.pool.begin().await?;
+        type HeldRow = (
+            String,
+            Option<i64>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<i32>,
+            bool,
+        );
+        // Whether its tokens are still counted in the minute's window: the
+        // policy counter's window, whole seconds from 60 before the current
+        // one to it (0169), so a hold counted at second `top - 60` still is.
+        let held: Option<HeldRow> = sqlx::query_as(
+            "SELECT state, token_bound, end_user_id, realtime_session_id, realtime_response,
+                    floor(extract(epoch FROM COALESCE(tokens_counted_at, created_at)))::BIGINT
+                        >= floor(extract(epoch FROM clock_timestamp()))::BIGINT - 60
+             FROM gateway.accounting_reservation
+             WHERE organization_id=$1 AND id=$2 FOR UPDATE",
+        )
+        .bind(request.scope.organization_id.0)
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, token_bound_held, end_user_id, session_id, response, counted)) = held
+        else {
+            return Err(AccountingStoreError::NotSettleable);
+        };
+        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+            "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2"
+        ))
+        .bind(request.scope.organization_id.0)
+        .bind(id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        // The same request, but for its bound: key, fingerprint, session and
+        // response, price snapshot and provenance.
+        let link = request.realtime.expect("checked above");
+        if row.idempotency_key != request.idempotency_key
+            || row.fingerprint != request.fingerprint
+            || session_id != Some(link.session_id)
+            || response.and_then(|r| u32::try_from(r).ok()) != Some(link.response)
+        {
+            return Err(AccountingStoreError::IdempotencyConflict);
+        }
+        let current = row.domain()?;
+        if current.price != request.price
+            || current.catalog_provenance != request.catalog_provenance
+            || current.currency != request.currency
+            || current.deployment != request.deployment
+            || current.model != request.model
+        {
+            return Err(AccountingStoreError::IdempotencyConflict);
+        }
+        if state != "claimed" && state != "reserved" {
+            return Err(AccountingStoreError::NotSettleable);
+        }
+        // The whole response at the larger bound: realtime holds its output
+        // cap in full, so this is the amount the hold grows to.
+        let (output_token_cap, amount) = admit(&request, i128::from(i64::MAX), None)?;
+        if output_token_cap != current.output_token_cap {
+            return Err(AccountingStoreError::NotSettleable);
+        }
+        let bound = token_bound(&request, output_token_cap);
+        let held_tokens = token_bound_held.unwrap_or(0);
+        if bound <= held_tokens {
+            tx.commit().await?;
+            return Ok(current);
+        }
+        let added = amount.value() - current.reserved.value();
+        if added < 0 {
+            return Err(AccountingStoreError::NotSettleable);
+        }
+        // The hold is counted again now, in the current window (see the
+        // trigger in 0169): only what it adds where its tokens still count
+        // in the window, else all of it. The session was admitted when it
+        // opened, so no request is asked.
+        let added_tokens =
+            u64::try_from(bound - if counted { held_tokens } else { 0 }).unwrap_or(u64::MAX);
+        // Policies lock before the end user's row and the buckets, as on
+        // every path.
+        if let Admission::Refused(breach) = RateLimitStore::check_admission(
+            &mut tx,
+            &request.scope,
+            TokenDemand::Continuation {
+                min_tokens: added_tokens,
+            },
+        )
+        .await?
+        {
+            return Err(AccountingStoreError::RateLimited(breach));
+        }
+        let now = Utc::now();
+        let end_user = match end_user_id {
+            Some(_) => {
+                crate::persistence::end_users::admit(
+                    &mut tx,
+                    &request.scope,
+                    request.end_user.as_deref(),
+                    request.currency.as_str(),
+                    now,
+                )
+                .await?
+            }
+            None => None,
+        };
+        if let Some(admission) = &end_user {
+            crate::persistence::end_users::check_rate(
+                &mut tx,
+                admission,
+                crate::persistence::end_users::RateDemand::Continuation {
+                    min_tokens: added_tokens,
+                },
+            )
+            .await?;
+        }
+        let draw = end_user
+            .as_ref()
+            .and_then(|admission| admission.draw.clone());
+        let allocations = sqlx::query_as::<_, AllocationRow>(
+            "SELECT id,quota_bucket_id,reserved_minor,draw_rank,lease_id FROM gateway.accounting_allocation
+             WHERE reservation_id=$1 AND state='held' ORDER BY quota_bucket_id FOR UPDATE",
+        )
+        .bind(id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        // A realtime hold never takes a budget lease (see `reserve`), so
+        // every budget it holds is on its bucket's row.
+        if allocations.iter().any(|a| a.lease_id.is_some()) {
+            return Err(AccountingStoreError::NotSettleable);
+        }
+        let mut bucket_ids: Vec<Uuid> = allocations
+            .iter()
+            .filter(|a| a.draw_rank.is_none())
+            .map(|a| a.quota_bucket_id)
+            .collect();
+        bucket_ids.extend(draw.as_ref().map(|d| d.bucket_ids()).unwrap_or_default());
+        bucket_ids.sort_unstable();
+        bucket_ids.dedup();
+        let locked = sqlx::query_as::<_, LockedBucketRow>(
+            "SELECT id,scope_kind,limit_minor,reserved_minor,consumed_minor,end_user_id FROM gateway.quota_bucket WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        )
+        .bind(&bucket_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let (buckets, end_user_buckets): (Vec<LockedBucketRow>, Vec<LockedBucketRow>) = locked
+            .into_iter()
+            .partition(|bucket| bucket.end_user_id.is_none());
+        let buckets: Vec<BucketRow> = buckets
+            .into_iter()
+            .filter(|bucket| {
+                allocations
+                    .iter()
+                    .any(|a| a.draw_rank.is_none() && a.quota_bucket_id == bucket.id)
+            })
+            .map(LockedBucketRow::budget)
+            .collect();
+        let end_user_draw = match (&end_user, &draw) {
+            (Some(admission), Some(draw)) => {
+                let state = EndUserDrawState::new(admission, draw, &end_user_buckets)?;
+                state.sync_allowance(&mut tx).await?;
+                Some(state)
+            }
+            _ => None,
+        };
+        let (budget_available, others_available) = available(&buckets)?;
+        let user_available = end_user_draw.as_ref().map(EndUserDrawState::available);
+        let needed = i128::from(added);
+        if needed > budget_available.min(user_available.unwrap_or(i128::MAX)) {
+            return Err(match &end_user_draw {
+                Some(draw) if draw.available() <= budget_available => {
+                    AccountingStoreError::EndUserQuotaExceeded(draw.refusal())
+                }
+                _ if buckets.iter().any(BucketRow::is_api_key) && needed <= others_available => {
+                    AccountingStoreError::ApiKeyBudgetExceeded
+                }
+                _ => AccountingStoreError::QuotaExceeded,
+            });
+        }
+        for bucket in &buckets {
+            sqlx::query(
+                "UPDATE gateway.quota_bucket SET reserved_minor=reserved_minor+$1 WHERE id=$2",
+            )
+            .bind(added)
+            .bind(bucket.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for allocation in allocations.iter().filter(|a| a.draw_rank.is_none()) {
+            sqlx::query(
+                "UPDATE gateway.accounting_allocation SET reserved_minor=reserved_minor+$1 WHERE id=$2 AND state='held'",
+            )
+            .bind(added)
+            .bind(allocation.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(draw) = &end_user_draw {
+            let shares = draw
+                .split(added)
+                .ok_or_else(|| AccountingStoreError::EndUserQuotaExceeded(draw.refusal()))?;
+            // A bucket the hold already draws on takes its share there; a new
+            // one is drawn after those, in the order the draw gives.
+            let mut next_rank = allocations
+                .iter()
+                .filter_map(|a| a.draw_rank)
+                .max()
+                .map_or(0, |rank| rank.saturating_add(1));
+            for share in shares.iter().filter(|share| share.amount > 0) {
+                sqlx::query(
+                    "UPDATE gateway.quota_bucket SET reserved_minor=reserved_minor+$1 WHERE id=$2",
+                )
+                .bind(share.amount)
+                .bind(share.bucket)
+                .execute(&mut *tx)
+                .await?;
+                match allocations
+                    .iter()
+                    .find(|a| a.draw_rank.is_some() && a.quota_bucket_id == share.bucket)
+                {
+                    Some(allocation) => {
+                        sqlx::query(
+                            "UPDATE gateway.accounting_allocation SET reserved_minor=reserved_minor+$1 WHERE id=$2 AND state='held'",
+                        )
+                        .bind(share.amount)
+                        .bind(allocation.id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    None => {
+                        sqlx::query("INSERT INTO gateway.accounting_allocation (id,reservation_id,quota_bucket_id,organization_id,reserved_minor,state,draw_rank) VALUES ($1,$2,$3,$4,$5,'held',$6)")
+                            .bind(Uuid::new_v4())
+                            .bind(id.0)
+                            .bind(share.bucket)
+                            .bind(request.scope.organization_id.0)
+                            .bind(share.amount)
+                            .bind(next_rank)
+                            .execute(&mut *tx)
+                            .await?;
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+            }
+        }
+        // Counted by the reservation's trigger: its whole bound moves to
+        // the current second, where settling and releasing it subtract.
+        sqlx::query(
+            "UPDATE gateway.accounting_reservation
+             SET reserved_minor=$3, token_bound=$4, tokens_counted_at=clock_timestamp()
+             WHERE organization_id=$1 AND id=$2 AND state IN ('reserved','claimed')",
+        )
+        .bind(request.scope.organization_id.0)
+        .bind(id.0)
+        .bind(amount.value())
+        .bind(bound)
+        .execute(&mut *tx)
+        .await?;
+        let input_bound =
+            i64::try_from(request.input_bound).map_err(|_| AccountingError::Overflow)?;
+        sqlx::query(
+            "UPDATE gateway.inference_trace
+             SET input_bound=$3, metadata=jsonb_set(metadata, '{input_bound}', to_jsonb($3::BIGINT))
+             WHERE organization_id=$1 AND id=$2 AND input_bound < $3",
+        )
+        .bind(request.scope.organization_id.0)
+        .bind(current.trace_id.0)
+        .bind(input_bound)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Reservation {
+            reserved: amount,
+            ..current
+        })
+    }
+
     /// Releases a claimed reservation whose provider refused the request
     /// before doing any work (a 429 from the last deployment tried, or a
     /// status its adapter documents as a refusal): it used nothing, so its
@@ -1600,6 +1967,31 @@ impl AccountingStore {
         organization_id: OrganizationId,
         id: ReservationId,
         settlement: Settlement,
+    ) -> Result<ReservationState, AccountingStoreError> {
+        self.release_claimed(organization_id, id, settlement, "refused")
+            .await
+    }
+
+    /// Releases a claimed reservation that was never used (D-039): a
+    /// realtime session's next response, held while it waited for one and
+    /// no response came before the session ended. As [`Self::release_refused`],
+    /// with its trace closed as `released`.
+    pub async fn release_unused(
+        &self,
+        organization_id: OrganizationId,
+        id: ReservationId,
+        settlement: Settlement,
+    ) -> Result<ReservationState, AccountingStoreError> {
+        self.release_claimed(organization_id, id, settlement, "released")
+            .await
+    }
+
+    async fn release_claimed(
+        &self,
+        organization_id: OrganizationId,
+        id: ReservationId,
+        settlement: Settlement,
+        trace_outcome: &str,
     ) -> Result<ReservationState, AccountingStoreError> {
         if settlement.usage.is_some() {
             return Err(AccountingStoreError::NotSettleable);
@@ -1686,7 +2078,7 @@ impl AccountingStore {
         finalize_trace(
             &mut tx,
             settlement.trace_id,
-            "refused",
+            trace_outcome,
             Some(0),
             settlement.provider_request_id.as_deref(),
         )
@@ -2467,12 +2859,24 @@ fn min_room(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The fewest output tokens a request can be served with: one, or its
+/// whole cap where the cap is held in full (D-037), or none.
+fn min_output(request: &ReservationRequest) -> u64 {
+    match (request.reserve_output, request.fixed_output) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => request
+            .output_token_cap
+            .map_or(1, |cap| u64::from(cap.get())),
+    }
+}
+
 /// The fewest tokens a request can be served with, against a
-/// tokens-per-minute limit: its input and reasoning, and one output token.
+/// tokens-per-minute limit: its input and reasoning, and its least output.
 fn min_tokens(request: &ReservationRequest) -> u64 {
     held_input_bound(request)
         .saturating_add(held_reasoning(request))
-        .saturating_add(u64::from(request.reserve_output))
+        .saturating_add(min_output(request))
 }
 
 /// The tokens a reservation counts against its end user's tokens per minute
@@ -2483,8 +2887,12 @@ fn token_bound(request: &ReservationRequest, output_token_cap: Option<NonZeroU32
     } else {
         0
     };
-    i64::try_from(min_tokens(request) - u64::from(request.reserve_output) + output)
-        .unwrap_or(i64::MAX)
+    i64::try_from(
+        held_input_bound(request)
+            .saturating_add(held_reasoning(request))
+            .saturating_add(output),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 /// The output cap and amount a request is reserved at, given what its
@@ -2519,9 +2927,21 @@ fn admit(
     } else {
         0
     };
+    // Images (D-037), seconds and characters (D-038) are held in full, as
+    // the allowance is.
+    let image_amount = i128::from(price.reserve_images(u64::from(request.images))?.value());
+    let unit_amount = i128::from(
+        price
+            .reserve_units(request.audio_seconds, request.characters)?
+            .value(),
+    );
+    let fixed_amount = allowance_amount
+        .checked_add(image_amount)
+        .and_then(|value| value.checked_add(unit_amount))
+        .ok_or(AccountingError::Overflow)?;
     let available_output = available
         .checked_sub(input_amount.value() as i128)
-        .and_then(|value| value.checked_sub(allowance_amount))
+        .and_then(|value| value.checked_sub(fixed_amount))
         .ok_or(AccountingStoreError::QuotaExceeded)?;
     // A negative bucket balance must reject every operation, including
     // embeddings, which do not reserve output and can have a zero output
@@ -2529,10 +2949,11 @@ fn admit(
     if available_output < 0 {
         return Err(AccountingStoreError::QuotaExceeded);
     }
-    let reserve_output_rate = i128::from(price.output_minor_per_token)
-        .checked_add(i128::from(price.reasoning_rate()))
-        .and_then(|value| value.checked_add(i128::from(price.other_minor_per_token)))
-        .ok_or(AccountingError::Overflow)?;
+    let reserve_output_rate =
+        i128::from(price.output_minor_per_token.max(price.audio_output_rate()))
+            .checked_add(i128::from(price.reasoning_rate()))
+            .and_then(|value| value.checked_add(i128::from(price.other_minor_per_token)))
+            .ok_or(AccountingError::Overflow)?;
     let affordable_output = if reserve_output_rate == 0 {
         request
             .output_token_cap
@@ -2556,11 +2977,15 @@ fn admit(
     let output_token_cap = output_cap
         .map(|cap| NonZeroU32::new(cap).ok_or(AccountingStoreError::QuotaExceeded))
         .transpose()?;
+    // A cap held in full is refused, not cut (D-037).
+    if request.fixed_output && output_token_cap != request.output_token_cap {
+        return Err(AccountingStoreError::QuotaExceeded);
+    }
     let amount = price.reserve_tokens(
         input_bound,
         output_token_cap.map_or(0, |cap| u64::from(cap.get())),
     )?;
-    let amount = i64::try_from(i128::from(amount.value()) + allowance_amount)
+    let amount = i64::try_from(i128::from(amount.value()) + fixed_amount)
         .map_err(|_| AccountingError::Overflow)
         .and_then(BudgetAmount::new)?;
     Ok((output_token_cap, amount))
@@ -2797,7 +3222,7 @@ async fn insert_usage(
             .transpose()
             .map_err(|_| AccountingError::Overflow)
     };
-    sqlx::query("INSERT INTO gateway.accounting_usage (id,reservation_id,organization_id,currency,confidence,input_tokens,output_tokens,cached_input_tokens,reasoning_tokens,other_tokens,amount_minor,completeness,finality) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)").bind(id).bind(reservation_id.0).bind(organization_id.0).bind(currency).bind(confidence).bind(i(c.input)?).bind(i(c.output)?).bind(i(c.cached_input)?).bind(i(c.reasoning)?).bind(i(c.other)?).bind(calculation.map(|value| value.amount.value())).bind(completeness).bind(finality).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO gateway.accounting_usage (id,reservation_id,organization_id,currency,confidence,input_tokens,output_tokens,cached_input_tokens,reasoning_tokens,other_tokens,amount_minor,completeness,finality,images,audio_input_tokens,audio_output_tokens,audio_seconds,characters) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)").bind(id).bind(reservation_id.0).bind(organization_id.0).bind(currency).bind(confidence).bind(i(c.input)?).bind(i(c.output)?).bind(i(c.cached_input)?).bind(i(c.reasoning)?).bind(i(c.other)?).bind(calculation.map(|value| value.amount.value())).bind(completeness).bind(finality).bind(i(c.images)?).bind(i(c.audio_input)?).bind(i(c.audio_output)?).bind(i(c.audio_seconds)?).bind(i(c.characters)?).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -3009,7 +3434,7 @@ async fn insert_reservation(
         PricingConfidence::Known => "known",
         PricingConfidence::Conservative => "conservative",
     };
-    sqlx::query("INSERT INTO gateway.accounting_reservation (id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,claimed_at,failover_of,attempt,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,end_user_id,token_bound,rate_lease_id,rate_admitted_at,rate_lease_ticket,api_key_id,tokens_counted_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $35 THEN 'claimed' ELSE 'reserved' END,CASE WHEN $35 THEN CURRENT_TIMESTAMP END,$31,$32,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$33,$34,$36,$37,$38,$39,(SELECT COALESCE(f.tokens_counted_at,f.created_at) FROM gateway.accounting_reservation f WHERE f.organization_id=$2 AND f.id=$31),clock_timestamp())")
+    sqlx::query("INSERT INTO gateway.accounting_reservation (id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,claimed_at,failover_of,attempt,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,end_user_id,token_bound,rate_lease_id,rate_admitted_at,rate_lease_ticket,api_key_id,tokens_counted_at,created_at,images,image_price_minor,image_size,image_quality,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor,realtime_session_id,realtime_response) VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $35 THEN 'claimed' ELSE 'reserved' END,CASE WHEN $35 THEN CURRENT_TIMESTAMP END,$31,$32,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$33,$34,$36,$37,$38,$39,(SELECT COALESCE(f.tokens_counted_at,f.created_at) FROM gateway.accounting_reservation f WHERE f.organization_id=$2 AND f.id=$31),clock_timestamp(),$40,$41,$42,$43,$44,$45,$46,$47,$48,$49)")
             .bind(id.0)
             .bind(request.scope.organization_id.0)
             .bind(request.scope.team_id.map(|v| v.0))
@@ -3049,6 +3474,16 @@ async fn insert_reservation(
             .bind(rate_lease.map(|(_, _, at)| at))
             .bind(rate_lease.map(|(_, ticket, _)| ticket))
             .bind(request.scope.api_key_id.map(|v| v.0))
+            .bind(i32::try_from(request.images).map_err(|_| AccountingError::Overflow)?)
+            .bind(request.price.image_minor_per_image)
+            .bind(request.image_size.as_deref())
+            .bind(request.image_quality.as_deref())
+            .bind(request.price.audio_input_minor_per_token)
+            .bind(request.price.audio_output_minor_per_token)
+            .bind(request.price.minor_per_second)
+            .bind(request.price.minor_per_character)
+            .bind(request.realtime.map(|link| link.session_id))
+            .bind(request.realtime.map(|link| i32::try_from(link.response)).transpose().map_err(|_| AccountingError::Overflow)?)
             .execute(&mut **tx)
             .await?;
     sqlx::query("INSERT INTO gateway.accounting_price_snapshot (organization_id,reservation_id,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")

@@ -1,0 +1,67 @@
+{
+  "name": "audio_speech_all_options",
+  "description": "A speech call sends every option, an explicit Idempotency-Key and X-Request-Id, and reads token usage from the headers: input, output and audio output tokens (D-038).",
+  "operation": "audio_speech",
+  "call": {
+    "body": {
+      "model": "speech-tokens",
+      "input": "Read this slowly.",
+      "voice": "nova",
+      "instructions": "Calm and warm.",
+      "speed": 0.75,
+      "response_format": "wav",
+      "user": "user-42"
+    },
+    "idempotency_key": "speech-key-1",
+    "request_id": "req-speech-2"
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/audio/speech",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key",
+      "idempotency-key": "speech-key-1",
+      "x-request-id": "req-speech-2"
+    },
+    "body": {
+      "model": "speech-tokens",
+      "input": "Read this slowly.",
+      "voice": "nova",
+      "instructions": "Calm and warm.",
+      "speed": 0.75,
+      "response_format": "wav",
+      "user": "user-42"
+    }
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "audio/wav",
+        "x-request-id": "req-speech-2",
+        "x-gateway-usage-input-tokens": "9",
+        "x-gateway-usage-output-tokens": "420",
+        "x-gateway-usage-audio-output-tokens": "400",
+        "x-gateway-usage-quality": "exact",
+        "x-gateway-usage-completeness": "complete"
+      },
+      "base64": "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAABAP9/DQoAgA=="
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "result": {
+      "request_id": "req-speech-2",
+      "content_type": "audio/wav",
+      "audio": "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAABAP9/DQoAgA==",
+      "usage": {
+        "input_tokens": 9,
+        "output_tokens": 420,
+        "audio_output_tokens": 400,
+        "quality": "exact",
+        "completeness": "complete"
+      }
+    }
+  }
+}

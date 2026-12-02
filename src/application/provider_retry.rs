@@ -174,6 +174,13 @@ impl InferenceProviderAdapter for RetryingAdapter {
     ) -> Result<(), ProviderError> {
         self.inner.validate_chat_request(context, request)
     }
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        self.inner.validate_image_request(context, request)
+    }
 
     async fn count_chat_input_tokens(
         &self,
@@ -217,6 +224,49 @@ impl InferenceProviderAdapter for RetryingAdapter {
     ) -> Result<EmbeddingResponse, ProviderError> {
         self.run(&context, "embeddings", || {
             self.inner.embeddings(context.clone(), request.clone())
+        })
+        .await
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        self.run(&context, "image_generation", || {
+            self.inner.generate_images(context.clone(), request.clone())
+        })
+        .await
+    }
+
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        self.run(&context, "transcription", || {
+            self.inner.transcribe(context.clone(), request.clone())
+        })
+        .await
+    }
+
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        self.run(&context, "speech", || {
+            self.inner.speak(context.clone(), request.clone())
+        })
+        .await
+    }
+
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<crate::provider::realtime::RealtimeConnection, ProviderError> {
+        self.run(&context, "realtime", || {
+            self.inner.connect_realtime(context.clone())
         })
         .await
     }

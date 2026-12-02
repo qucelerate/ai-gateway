@@ -3,6 +3,7 @@ import { api, newIdempotencyKey, type ApiProblem, type CatalogManifest, type Cat
 import { conflictMessage, foldStreaming, useCatalogChange, type CatalogEdit } from './catalog-change';
 import {
   applyPublishedPrices,
+  deploymentFamily,
   editDeployment,
   operationForms,
   operationProblem,
@@ -15,16 +16,21 @@ import {
   routeProblem,
   MAX_ROUTE_DEPLOYMENTS,
   takesToolsFlag,
+  takesToolsOption,
   type RouteEntry,
   type OperationForm,
   type PublishedPrice,
 } from './catalog-edit';
+import { ImageOptionsEditor } from './image-options-editor';
+import { AudioPricesEditor } from './audio-prices-editor';
+import { hearsAudio } from './audio-prices';
 import { formatMoney } from './money';
+import { RealtimeLimitsEditor } from './realtime-limits-editor';
 import { HealthBadge, healthFor, healthReadAt, useDeploymentHealth } from './route-health';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { Button, Dialog, EmptyState, FormField, TextInput, CheckOption, Message, Select } from './ui';
 
-const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch' };
+const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streaming', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 
 type Common = SignIn & { organizationId: string; onClose: () => void; onChanged: (summary: string) => void };
 
@@ -94,7 +100,7 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
     <Dialog open onClose={() => { if (!change.submitting) onClose(); }} title={`Edit ${model}`}>
       <form onSubmit={submit}>
         <div className="dialog-body">
-          <p className="muted">Changes apply to new requests once the new release is active. Prices are per million tokens.</p>
+          <p className="muted">Changes apply to new requests once the new release is active. Prices are per million tokens, except per-image, per-minute and per-character prices.</p>
           {failed && <ReportError problem={loadFailed('The deployment could not be read.')} what="deployment" onRetry={retry} {...signIn} />}
           {!forms && !failed && <Message kind="info">Loading…</Message>}
           {forms && forms.length === 0 && <Message kind="error">{name} is no longer in this release.</Message>}
@@ -110,7 +116,7 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
                       <TextInput id={`${id}-input`} inputMode="decimal" value={form.price.input} onChange={event => set('price', 'input', event.target.value)} />
                     </FormField>
                     {form.operation !== 'embeddings' && (
-                      <FormField label={`Output, ${form.currency}`} htmlFor={`${id}-output`}>
+                      <FormField label={`Output, ${form.currency}`} htmlFor={`${id}-output`} hint={form.operation === 'image_generation' ? 'Image output tokens; 0 when priced per image only.' : form.operation === 'speech' ? 'Output tokens; 0 when priced per character only.' : form.operation === 'transcription' ? 'Transcript tokens.' : form.operation === 'realtime' ? 'Text tokens; 0 when only audio output is priced.' : undefined}>
                         <TextInput id={`${id}-output`} inputMode="decimal" value={form.price.output} onChange={event => set('price', 'output', event.target.value)} />
                       </FormField>
                     )}
@@ -122,17 +128,43 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
                     <FormField label="Maximum input, bytes" htmlFor={`${id}-max-input`}>
                       <TextInput id={`${id}-max-input`} inputMode="numeric" value={form.limits.maxInputBytes} onChange={event => set('limits', 'maxInputBytes', event.target.value)} />
                     </FormField>
-                    <FormField label="Maximum output, tokens" htmlFor={`${id}-max-output`}>
+                    <FormField label="Maximum output, tokens" htmlFor={`${id}-max-output`} hint={form.operation === 'realtime' ? 'Per response: the gateway holds each session’s responses to it.' : undefined}>
                       <TextInput id={`${id}-max-output`} inputMode="numeric" value={form.limits.maxOutputTokens} onChange={event => set('limits', 'maxOutputTokens', event.target.value)} />
                     </FormField>
                     <FormField label="Reservation, seconds" htmlFor={`${id}-ttl`} hint="How long a request may hold budget before it settles.">
                       <TextInput id={`${id}-ttl`} inputMode="numeric" value={form.limits.reservationTtlSeconds} onChange={event => set('limits', 'reservationTtlSeconds', event.target.value)} />
                     </FormField>
                   </div>
-                  {takesToolsFlag(form.operation) && (
+                  {takesToolsOption(form.operation) && (
                     <CheckOption id={`${id}-tools`} checked={form.tools} onChange={event => update(index, { ...form, tools: event.target.checked })}>
                       Tool calling: takes tool definitions and returns tool calls
                     </CheckOption>
+                  )}
+                  {takesToolsFlag(form.operation) && (
+                    <CheckOption id={`${id}-images`} checked={form.images} onChange={event => update(index, { ...form, images: event.target.checked })}>
+                      Images: reads images sent in chat messages
+                    </CheckOption>
+                  )}
+                  {takesToolsFlag(form.operation) && (form.audioInput || (manifest !== null && hearsAudio(deploymentFamily(manifest, name), model))) && (
+                    <CheckOption id={`${id}-audio-input`} checked={form.audioInput} onChange={event => update(index, { ...form, audioInput: event.target.checked })}>
+                      Audio: hears audio clips sent in chat messages
+                    </CheckOption>
+                  )}
+                  {form.audio && ((form.operation !== 'chat' && form.operation !== 'chat_batch') || form.audioInput || form.audio.audioInput) && (
+                    <AudioPricesEditor id={id} operations={[form.operation]} currency={form.currency} value={form.audio} onChange={audio => update(index, { ...form, audio })} />
+                  )}
+                  {form.realtime && (
+                    <RealtimeLimitsEditor id={id} value={form.realtime} onChange={realtime => update(index, { ...form, realtime })} />
+                  )}
+                  {form.operation === 'image_generation' && (
+                    <ImageOptionsEditor
+                      id={id}
+                      family={manifest ? deploymentFamily(manifest, name) : null}
+                      currency={form.currency}
+                      options={form.imageOptions ?? []}
+                      pricing={form.imagePricing ?? 'tokens'}
+                      onChange={(imageOptions, imagePricing) => update(index, { ...form, imageOptions, imagePricing })}
+                    />
                   )}
                   {problems[index] && <Message kind="error">{problems[index]}</Message>}
                 </fieldset>

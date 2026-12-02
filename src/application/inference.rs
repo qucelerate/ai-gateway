@@ -2,7 +2,8 @@ use crate::domain::{
     identity::{ApiKeyScope, VerifiedIdentity},
     inference::{
         ChatRequest, ChatResponse, ChatStreamEvent, CorrelationId, DeploymentModelReference,
-        EmbeddingRequest, EmbeddingResponse, InferenceContext, ProviderAttemptIdempotencyKey,
+        EmbeddingRequest, EmbeddingResponse, ImageGenerationRequest, ImageGenerationResponse,
+        InferenceContext, ProviderAttemptIdempotencyKey,
     },
 };
 use futures::Stream;
@@ -31,12 +32,26 @@ pub enum PublicOperation {
     ChatBatch,
     /// A line of an embeddings batch.
     EmbeddingsBatch,
+    /// Images from a prompt (D-037), served with an inference key.
+    ImageGeneration,
+    /// Text from audio (D-038), served with an inference key.
+    Transcription,
+    /// Audio from text (D-038), served with an inference key.
+    Speech,
+    /// A realtime voice session (D-039), served with an inference key.
+    Realtime,
 }
 
 impl PublicOperation {
     fn capability(self) -> ApiKeyScope {
         match self {
-            Self::Chat | Self::ChatStream | Self::ChatBatch => ApiKeyScope::Inference,
+            Self::Chat
+            | Self::ChatStream
+            | Self::ChatBatch
+            | Self::ImageGeneration
+            | Self::Transcription
+            | Self::Speech
+            | Self::Realtime => ApiKeyScope::Inference,
             Self::Embeddings | Self::EmbeddingsBatch => ApiKeyScope::Embeddings,
         }
     }
@@ -48,6 +63,10 @@ impl PublicOperation {
             Self::Embeddings => "embeddings",
             Self::ChatBatch => "chat_batch",
             Self::EmbeddingsBatch => "embeddings_batch",
+            Self::ImageGeneration => "image_generation",
+            Self::Transcription => "transcription",
+            Self::Speech => "speech",
+            Self::Realtime => "realtime",
         }
     }
 }
@@ -63,6 +82,19 @@ pub struct PublicModelAlias {
     pub provider_family: Option<String>,
     /// Whether every deployment the route may reach takes tools (D-032).
     pub tools: bool,
+    /// Whether every deployment the route may reach takes images (D-036).
+    pub images: bool,
+    /// The sizes and qualities every deployment the route may reach takes
+    /// (D-037); empty for other operations.
+    pub image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// This deployment's per-image prices (D-037); empty where it is priced
+    /// by tokens.
+    pub image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// Whether every deployment the route may reach takes audio in chat
+    /// (D-038).
+    pub audio_input: bool,
+    /// A realtime route's session limits (D-039); the defaults elsewhere.
+    pub realtime: crate::domain::catalog::RealtimeLimits,
     /// Whether the deployments the route may reach make tool call ids of
     /// different dialects (D-032), so no conversation with calls can be
     /// replayed to every one of them.
@@ -93,6 +125,11 @@ impl PublicModelCatalog {
                     adapter_instance_key: None,
                     provider_family: None,
                     tools: true,
+                    images: true,
+                    image_options: Vec::new(),
+                    image_prices: Vec::new(),
+                    audio_input: true,
+                    realtime: Default::default(),
                     mixed_tool_call_ids: false,
                     tool_option_refusals: Default::default(),
                     policy: chat_policy,
@@ -106,6 +143,11 @@ impl PublicModelCatalog {
                     adapter_instance_key: None,
                     provider_family: None,
                     tools: true,
+                    images: true,
+                    image_options: Vec::new(),
+                    image_prices: Vec::new(),
+                    audio_input: true,
+                    realtime: Default::default(),
                     mixed_tool_call_ids: false,
                     tool_option_refusals: Default::default(),
                     policy: AccountingPolicy::for_tests().with_route("deployment", "model"),
@@ -119,6 +161,11 @@ impl PublicModelCatalog {
                     adapter_instance_key: None,
                     provider_family: None,
                     tools: true,
+                    images: true,
+                    image_options: Vec::new(),
+                    image_prices: Vec::new(),
+                    audio_input: true,
+                    realtime: Default::default(),
                     mixed_tool_call_ids: false,
                     tool_option_refusals: Default::default(),
                     policy: embedding_policy.clone(),
@@ -132,6 +179,11 @@ impl PublicModelCatalog {
                     adapter_instance_key: Some("openai-primary".into()),
                     provider_family: Some("openai".into()),
                     tools: true,
+                    images: true,
+                    image_options: Vec::new(),
+                    image_prices: Vec::new(),
+                    audio_input: true,
+                    realtime: Default::default(),
                     mixed_tool_call_ids: false,
                     tool_option_refusals: Default::default(),
                     policy: AccountingPolicy::for_tests()
@@ -147,6 +199,11 @@ impl PublicModelCatalog {
                     adapter_instance_key: Some("openai-primary".into()),
                     provider_family: Some("openai".into()),
                     tools: true,
+                    images: true,
+                    image_options: Vec::new(),
+                    image_prices: Vec::new(),
+                    audio_input: true,
+                    realtime: Default::default(),
                     mixed_tool_call_ids: false,
                     tool_option_refusals: Default::default(),
                     policy: embedding_policy,
@@ -177,7 +234,11 @@ impl PublicModelCatalog {
             "embeddings" => PublicOperation::Embeddings,
             "chat_batch" => PublicOperation::ChatBatch,
             "embeddings_batch" => PublicOperation::EmbeddingsBatch,
-            _ => PublicOperation::Chat,
+            "image_generation" => PublicOperation::ImageGeneration,
+            "transcription" => PublicOperation::Transcription,
+            "speech" => PublicOperation::Speech,
+            "realtime" => PublicOperation::Realtime,
+            _ => return Err(InferenceFacadeError::UnknownModel),
         };
         let capability = operation.capability();
         let count_mode = route.chat_input_count_mode;
@@ -220,6 +281,11 @@ impl PublicModelCatalog {
             adapter_instance_key: Some(route.adapter_instance_key),
             provider_family: Some(route.family),
             tools: route.tools,
+            images: route.images,
+            image_options: route.image_options,
+            image_prices: route.image_prices,
+            audio_input: route.audio_input,
+            realtime: route.realtime,
             mixed_tool_call_ids: route.mixed_tool_call_ids,
             tool_option_refusals: route.tool_option_refusals,
             policy,
@@ -247,6 +313,39 @@ pub enum InferenceFacadeError {
     /// its provider cannot honour a tool option the request sets (D-032).
     #[error("{0}")]
     ToolsUnsupported(&'static str),
+    /// A message carries an image and the alias's route does not take
+    /// images (D-036).
+    #[error("this model alias does not take images")]
+    ImagesUnsupported,
+    /// No size and quality the alias's route takes matches the image
+    /// generation request's, on every deployment it may reach (D-037).
+    #[error("this model alias does not generate images of the size and quality asked for")]
+    ImageOptionsUnsupported,
+    /// A message carries an audio clip and the alias's route does not take
+    /// audio (D-038).
+    #[error("this model alias does not take audio")]
+    AudioInputUnsupported,
+    /// A deployment the alias's route may reach cannot serve the
+    /// transcription or speech request as asked (D-038); the text says why.
+    #[error("{0}")]
+    AudioOptionsUnsupported(&'static str),
+}
+
+/// Refuses a request the alias cannot serve as asked: images or audio where
+/// its route does not take them (D-036, D-038), and tools as
+/// [`check_tools`] does.
+/// Called before anything is reserved.
+pub(crate) fn check_capabilities(
+    alias: &PublicModelAlias,
+    request: &ChatRequest,
+) -> Result<(), InferenceFacadeError> {
+    if request.uses_images() && !alias.images {
+        return Err(InferenceFacadeError::ImagesUnsupported);
+    }
+    if request.uses_audio() && !alias.audio_input {
+        return Err(InferenceFacadeError::AudioInputUnsupported);
+    }
+    check_tools(alias, request)
 }
 
 /// Refuses a request that uses tools where `alias` cannot serve them as
@@ -333,16 +432,16 @@ fn provider_attempt_idempotency_key(
 
 /// A request's route: the deployment it goes to first, those it may fail
 /// over to, and the key of the attempt a retry replays.
-struct Resolved {
-    alias: PublicModelAlias,
+pub(super) struct Resolved {
+    pub(super) alias: PublicModelAlias,
     fallbacks: Vec<PublicModelAlias>,
     attempt_key: Option<String>,
 }
 
 /// A request admitted to its first deployment.
-struct Admitted {
-    accounting: AccountingService,
-    context: InferenceContext,
+pub(super) struct Admitted {
+    pub(super) accounting: AccountingService,
+    pub(super) context: InferenceContext,
     fallbacks: Option<Box<dyn Fallbacks>>,
     accounted: AccountedChatRequest,
 }
@@ -512,7 +611,7 @@ impl InferenceFacade {
     /// its health is now, under that attempt's key, so it replays rather
     /// than conflicting. Every attempt of a route that may fail over is held
     /// at the highest price of the deployments it may reach (D-023).
-    async fn resolve(
+    pub(super) async fn resolve(
         &self,
         identity: &VerifiedIdentity,
         name: &str,
@@ -616,7 +715,7 @@ impl InferenceFacade {
 
     /// Accounting for the first of `resolved`'s deployments whose circuit
     /// admits the request, the rest left to fail over to.
-    async fn admitted(
+    pub(super) async fn admitted(
         &self,
         identity: &VerifiedIdentity,
         resolved: Resolved,
@@ -762,9 +861,9 @@ impl InferenceFacade {
                 Some(idempotency_key),
             )
             .await?;
-        check_tools(&resolved.alias, &request)?;
+        check_capabilities(&resolved.alias, &request)?;
         for fallback in &resolved.fallbacks {
-            check_tools(fallback, &request)?;
+            check_capabilities(fallback, &request)?;
         }
         let admitted = self
             .admitted(identity, resolved, correlation_id, idempotency_key)
@@ -801,9 +900,9 @@ impl InferenceFacade {
                 Some(idempotency_key),
             )
             .await?;
-        check_tools(&resolved.alias, &request)?;
+        check_capabilities(&resolved.alias, &request)?;
         for fallback in &resolved.fallbacks {
-            check_tools(fallback, &request)?;
+            check_capabilities(fallback, &request)?;
         }
         let admitted = self
             .admitted(identity, resolved, correlation_id, idempotency_key)
@@ -856,6 +955,206 @@ impl InferenceFacade {
             .await
             .map_err(Into::into)
     }
+
+    /// Images from a prompt (D-037). The request takes the first of the
+    /// route's sizes and qualities matching whichever it names, the first
+    /// when it names neither; every deployment the route may reach must
+    /// take it, priced (where priced per image) at it, or the request is
+    /// refused before anything is held. Each attempt is held at the
+    /// route's dearest price for it.
+    pub async fn generate_images(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: crate::domain::inference::ImageRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+    ) -> Result<ImageGenerationResponse, InferenceFacadeError> {
+        let mut resolved = self
+            .resolve(
+                identity,
+                alias,
+                PublicOperation::ImageGeneration,
+                Some(idempotency_key),
+            )
+            .await?;
+        let option = crate::domain::catalog::select_image_option(
+            &resolved.alias.image_options,
+            request.size.as_deref(),
+            request.quality.as_deref(),
+        )
+        .cloned()
+        .ok_or(InferenceFacadeError::ImageOptionsUnsupported)?;
+        let selection = super::accounting::ImageSelection {
+            size: option.size.clone(),
+            quality: option.quality.clone(),
+            output_tokens: option.output_tokens,
+        };
+        let select = |alias: &mut PublicModelAlias| {
+            let price = if alias.image_prices.is_empty() {
+                0
+            } else {
+                crate::domain::catalog::image_price(
+                    &alias.image_prices,
+                    &option.size,
+                    &option.quality,
+                )
+                .ok_or(InferenceFacadeError::ImageOptionsUnsupported)?
+            };
+            alias.policy = alias
+                .policy
+                .clone()
+                .with_image_selection(selection.clone(), price)?;
+            Ok::<_, InferenceFacadeError>(())
+        };
+        select(&mut resolved.alias)?;
+        for fallback in &mut resolved.fallbacks {
+            select(fallback)?;
+        }
+        // The hold price is the route's dearest with images priced at this
+        // size and quality.
+        if !resolved.fallbacks.is_empty() {
+            let hold = crate::domain::accounting::PriceSnapshot::ceiling(
+                std::iter::once(&resolved.alias)
+                    .chain(&resolved.fallbacks)
+                    .map(|alias| alias.policy.price()),
+            );
+            for alias in std::iter::once(&mut resolved.alias).chain(&mut resolved.fallbacks) {
+                alias.policy = alias.policy.clone().with_hold_price(hold.clone());
+            }
+        }
+        let request = ImageGenerationRequest {
+            prompt: request.prompt,
+            n: request.n,
+            size: option.size,
+            quality: option.quality,
+            output_format: request.output_format,
+        };
+        let admitted = self
+            .admitted(identity, resolved, correlation_id, idempotency_key)
+            .await?;
+        admitted.accounting.preflight(&admitted.context, None)?;
+        admitted
+            .accounting
+            .image_generation_routed(
+                identity,
+                admitted.context,
+                request,
+                admitted.accounted,
+                admitted.fallbacks,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Text from an audio clip (D-038). The clip was checked and measured
+    /// when the request was read; the route's every deployment transcribes
+    /// (only OpenAI and Azure OpenAI do), and each attempt is held at the
+    /// route's dearest price.
+    pub async fn transcribe(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: crate::domain::inference::TranscriptionRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, InferenceFacadeError> {
+        let resolved = self
+            .resolve(
+                identity,
+                alias,
+                PublicOperation::Transcription,
+                Some(idempotency_key),
+            )
+            .await?;
+        let admitted = self
+            .admitted(identity, resolved, correlation_id, idempotency_key)
+            .await?;
+        admitted.accounting.preflight(&admitted.context, None)?;
+        admitted
+            .accounting
+            .transcription_routed(
+                identity,
+                admitted.context,
+                request,
+                admitted.accounted,
+                admitted.fallbacks,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Audio from text (D-038). A request a deployment the route may reach
+    /// cannot serve as asked ([`speech_refusal`]) is refused before
+    /// anything is held; each attempt is held at the route's dearest price.
+    pub async fn speak(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: crate::domain::inference::SpeechRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+    ) -> Result<crate::domain::inference::SpeechResponse, InferenceFacadeError> {
+        let resolved = self
+            .resolve(
+                identity,
+                alias,
+                PublicOperation::Speech,
+                Some(idempotency_key),
+            )
+            .await?;
+        for alias in std::iter::once(&resolved.alias).chain(&resolved.fallbacks) {
+            if let Some(why) = speech_refusal(alias.provider_family.as_deref(), &request) {
+                return Err(InferenceFacadeError::AudioOptionsUnsupported(why));
+            }
+        }
+        let admitted = self
+            .admitted(identity, resolved, correlation_id, idempotency_key)
+            .await?;
+        admitted.accounting.preflight(&admitted.context, None)?;
+        admitted
+            .accounting
+            .speech_routed(
+                identity,
+                admitted.context,
+                request,
+                admitted.accounted,
+                admitted.fallbacks,
+            )
+            .await
+            .map_err(Into::into)
+    }
+}
+
+/// Why a deployment of `family` cannot speak `request` as asked (D-038),
+/// or `None`. Gemini's speech models return 24 kHz PCM only, which the
+/// gateway passes on raw or wraps as WAV, and take neither a speed nor
+/// separate instructions.
+pub(crate) fn speech_refusal(
+    family: Option<&str>,
+    request: &crate::domain::inference::SpeechRequest,
+) -> Option<&'static str> {
+    use crate::domain::inference::SpeechFormat;
+    if family != Some("gemini") {
+        return None;
+    }
+    if !matches!(
+        request.response_format,
+        SpeechFormat::Wav | SpeechFormat::Pcm
+    ) {
+        return Some(
+            "a Gemini speech deployment this model alias routes to returns wav or pcm only",
+        );
+    }
+    if request.speed.is_some() {
+        return Some("a Gemini speech deployment this model alias routes to takes no speed");
+    }
+    if request.instructions.is_some() {
+        return Some(
+            "a Gemini speech deployment this model alias routes to takes no instructions; say how to speak in the input",
+        );
+    }
+    None
 }
 
 /// Checks batch lines against the adapter their route reaches, from
@@ -940,6 +1239,11 @@ mod tests {
             chat_input_count_mode,
             reasoning_allowance_tokens: 0,
             tools: false,
+            images: false,
+            image_options: Vec::new(),
+            image_prices: Vec::new(),
+            audio_input: false,
+            realtime: Default::default(),
             mixed_tool_call_ids: false,
             tool_option_refusals: Default::default(),
             price: crate::domain::accounting::PriceSnapshot::new(1, 1, 0).unwrap(),
@@ -1070,6 +1374,11 @@ mod tests {
             adapter_instance_key: Some("openai-primary".into()),
             provider_family: Some("openai".into()),
             tools: false,
+            images: false,
+            image_options: Vec::new(),
+            image_prices: Vec::new(),
+            audio_input: false,
+            realtime: Default::default(),
             mixed_tool_call_ids: false,
             tool_option_refusals: Default::default(),
             policy: AccountingPolicy::for_tests(),
@@ -1110,6 +1419,11 @@ mod tests {
             adapter_instance_key: Some("key".into()),
             provider_family: Some(family.into()),
             tools: true,
+            images: true,
+            image_options: Vec::new(),
+            image_prices: Vec::new(),
+            audio_input: true,
+            realtime: Default::default(),
             mixed_tool_call_ids: false,
             tool_option_refusals: Default::default(),
             policy: AccountingPolicy::for_tests(),

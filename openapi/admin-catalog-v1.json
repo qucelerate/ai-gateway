@@ -1249,7 +1249,7 @@
             }
           },
           "422": {
-            "description": "`invalid_price_override` (invalid field, window, or a price the provider family never reports usage for), `unknown_deployment` (no release of the organization prices the operation on a deployment of this name), or `request_body_unprocessable` (unknown or mistyped fields).",
+            "description": "`invalid_price_override` (invalid field, window, a price the provider family never reports usage for, or an operation priced per image, per second or per character, or with audio prices, which only a new release can change), `unknown_deployment` (no release of the organization prices the operation on a deployment of this name), or `request_body_unprocessable` (unknown or mistyped fields).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4021,13 +4021,17 @@
       },
       "Operation": {
         "type": "string",
-        "description": "A catalog operation. Streaming is a delivery mode of chat: a streamed request uses the alias's `chat` route, price and limits. `chat_stream` appears only in releases stored before that change, which keep routing as they did. A manifest may still name it: an entry matching its `chat` counterpart is dropped, one without a counterpart becomes `chat`, and one that differs is refused (`invalid_manifest`). `chat_batch` and `embeddings_batch` are the batch operations (D-021): each has its own capability, price (the provider's batch price) and routes, and only provider families that run batch jobs accept them: OpenAI and Azure OpenAI (chat and embeddings), and Anthropic, Bedrock and Gemini (chat only), Bedrock and Gemini with a batch staging bucket and Gemini on Agent Platform only; a manifest declaring one for another family is refused (`invalid_manifest`). Lines no batch route takes run emulated at the on-demand price where the organization allows it. A batch route needs a batch price of its own.",
+        "description": "A catalog operation. Streaming is a delivery mode of chat: a streamed request uses the alias's `chat` route, price and limits. `chat_stream` appears only in releases stored before that change, which keep routing as they did. A manifest may still name it: an entry matching its `chat` counterpart is dropped, one without a counterpart becomes `chat`, and one that differs is refused (`invalid_manifest`). `chat_batch` and `embeddings_batch` are the batch operations (D-021): each has its own capability, price (the provider's batch price) and routes, and only provider families that run batch jobs accept them: OpenAI and Azure OpenAI (chat and embeddings), and Anthropic, Bedrock and Gemini (chat only), Bedrock and Gemini with a batch staging bucket and Gemini on Agent Platform only; a manifest declaring one for another family is refused (`invalid_manifest`). Lines no batch route takes run emulated at the on-demand price where the organization allows it. A batch route needs a batch price of its own. `image_generation` makes images from a prompt (D-037): OpenAI, Azure OpenAI, Gemini and Bedrock only; it has no batch operation, its capability lists `image_options` and its price may list `image_prices`, and it is never offered automatically. `transcription` turns an audio clip into text and `speech` speaks text (D-038): each has no batch operation and is never offered automatically; transcription on OpenAI and Azure OpenAI, speech on OpenAI, Azure OpenAI and Gemini. Their prices may be per second of audio (`minor_per_second`), per character (`minor_per_character`) or by audio tokens. `realtime` is a realtime voice session over a WebSocket (D-039): OpenAI and Azure OpenAI only; it has no batch operation, reserves no reasoning, may take function tools, is never offered automatically, and its capability may set `realtime` session limits. Its price is by tokens in and out: text, cached input, and audio input and output tokens at their own prices.",
         "enum": [
           "chat",
           "chat_stream",
           "embeddings",
           "chat_batch",
-          "embeddings_batch"
+          "embeddings_batch",
+          "image_generation",
+          "transcription",
+          "speech",
+          "realtime"
         ]
       },
       "ProviderFamily": {
@@ -4133,7 +4137,8 @@
           "reservation_ttl_seconds",
           "chat_input_count_mode",
           "reasoning_allowance_tokens",
-          "tools"
+          "tools",
+          "images"
         ],
         "properties": {
           "id": {
@@ -4170,7 +4175,50 @@
           },
           "tools": {
             "type": "boolean",
-            "description": "Whether the deployment takes function tools for this operation (D-032). Set in the release manifest's capability (`tools`, omitted when false); chat operations only. A route takes tools only when every deployment it routes to does; a request with tools to one that does not is refused with `tools_unsupported`. Automatic offers set it for Claude; set it for others whose provider documents tool calling for the model."
+            "description": "Whether the deployment takes function tools for this operation (D-032). Set in the release manifest's capability (`tools`, omitted when false); chat operations and `realtime` only. A route takes tools only when every deployment it routes to does; a request with tools to one that does not is refused with `tools_unsupported`. Automatic offers set it for Claude; set it for others whose provider documents tool calling for the model."
+          },
+          "images": {
+            "type": "boolean",
+            "description": "Whether the deployment takes images in chat messages (D-036). Set in the release manifest's capability (`images`, omitted when false); chat operations only. A route takes images only when every deployment it routes to does; a request with an image to one that does not is refused with `images_unsupported`."
+          },
+          "audio_input": {
+            "type": "boolean",
+            "description": "Whether the deployment hears audio clips in chat messages (D-038). Set in the release manifest's capability (`audio_input`, omitted when false); chat operations only, and never on Anthropic or Bedrock, nor on Gemini through the OpenAI-compatible wire. A route takes audio only when every deployment it routes to does; a request with a clip to one that does not is refused with `audio_input_unsupported`."
+          },
+          "realtime": {
+            "$ref": "#/components/schemas/RealtimeLimits"
+          },
+          "image_options": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "An image generation capability's sizes and qualities (D-037), in the provider's terms, the first the default; absent on every other operation. Set in the release manifest's capability (`image_options`), unique by size and quality.",
+            "items": {
+              "$ref": "#/components/schemas/ImageOption"
+            }
+          }
+        }
+      },
+      "RealtimeLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "max_session_seconds",
+          "max_input_tokens"
+        ],
+        "description": "A realtime capability's session limits (D-039); absent on every other operation, and where the release manifest's capability sets none, when the gateway applies the defaults (30 minutes, 32,768 tokens). Set in the release manifest's capability as `realtime: {max_session_seconds, max_input_tokens}`, each optional there and defaulted. A route over several deployments takes the shortest session and the largest input.",
+        "properties": {
+          "max_session_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600,
+            "description": "The longest a session may last, in seconds; the gateway sends an `error` event `realtime_session_expired` and closes it (1000) then. OpenAI ends its own sessions after 60 minutes."
+          },
+          "max_input_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000000,
+            "description": "The most input tokens one response may read: the conversation the model hears, text and audio, cached or not. Each response is held for the conversation so far up to this bound, so it should be the model's context window (32,768 tokens for `gpt-realtime`)."
           }
         }
       },
@@ -4230,6 +4278,33 @@
               "known",
               "conservative"
             ]
+          },
+          "image_prices": {
+            "type": "array",
+            "description": "An image generation price per image (D-037), one for each of the capability's `image_options`; absent where the deployment is priced by tokens (every option then bounds its `output_tokens` and the output price is above zero) and on every other operation. A price override cannot replace a per-image price.",
+            "items": {
+              "$ref": "#/components/schemas/ImagePrice"
+            }
+          },
+          "audio_input_minor_per_token": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Audio input price per token (D-038), in money units of `currency`; one unit is 10⁻⁶ of the currency's smallest unit (micro-cents for USD); chat, transcription and `realtime` only. Absent or 0 bills audio input tokens at the input price. Audio input tokens are part of the input tokens, not added to them. A price override cannot replace it."
+          },
+          "audio_output_minor_per_token": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Audio output price per token (D-038), in money units of `currency`; one unit is 10⁻⁶ of the currency's smallest unit (micro-cents for USD); speech and `realtime` only. Absent or 0 bills audio output tokens at the output price. A price override cannot replace it."
+          },
+          "minor_per_second": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Price per second of audio transcribed (D-038), in money units of `currency`; one unit is 10⁻⁶ of the currency's smallest unit (micro-cents for USD); transcription only: $0.006 a minute is `10000`. A price override cannot replace it."
+          },
+          "minor_per_character": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Price per character spoken (D-038), in money units of `currency`; one unit is 10⁻⁶ of the currency's smallest unit (micro-cents for USD); speech only: $15 per million characters is `1500`. A price override cannot replace it."
           }
         }
       },
@@ -7123,6 +7198,56 @@
             "items": {
               "$ref": "#/components/schemas/ModelAgreementResult"
             }
+          }
+        }
+      },
+      "ImageOption": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size",
+          "quality"
+        ],
+        "properties": {
+          "size": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "`1024x1024` (OpenAI, Bedrock) or an aspect ratio such as `16:9` (Gemini, Imagen)."
+          },
+          "quality": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "`high`, `standard`, `1K`, `2K`: the provider's terms."
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "The most output tokens one image of this size and quality takes, where the deployment is priced by tokens; required on every option then. Omitted when absent."
+          }
+        }
+      },
+      "ImagePrice": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size",
+          "quality",
+          "minor_per_image"
+        ],
+        "properties": {
+          "size": {
+            "type": "string"
+          },
+          "quality": {
+            "type": "string"
+          },
+          "minor_per_image": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "One image's price, in money units of `currency` (10⁻⁶ of the currency's smallest unit): $0.04 is `4000000`."
           }
         }
       }

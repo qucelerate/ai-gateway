@@ -11,7 +11,7 @@ The gateway presents a capability-oriented contract rather than exposing provide
 | Embeddings | `POST /api/inference/v1/embeddings` | Vector list |
 | Tool calling | Chat and chat stream, with `tools` | Tool calls for your code to run ([guide](/quickstarts/tools.md)) |
 
-Whether a model takes tools depends on its deployments: the catalog marks each chat deployment, and a request with tools to a model that cannot take them is refused with `tools_unsupported` rather than answered without them.
+Whether a model takes tools depends on its deployments: the catalog marks each chat deployment, and a request with tools to a model that cannot take them is refused with `tools_unsupported` rather than answered without them. Images work the same way: the catalog marks the chat deployments that read them, and a request with an image to a model that cannot is refused with `images_unsupported` ([Images](/quickstarts/images.md)).
 
 ## Where model names come from
 

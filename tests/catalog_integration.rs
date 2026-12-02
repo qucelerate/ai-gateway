@@ -491,11 +491,21 @@ async fn database_accepts_every_supported_family_and_operation() {
         providers.push(json!({"adapter_instance_key":key,"family":key}));
         deployments.push(json!({
             "name":key, "model":"model", "location":null, "adapter_instance_key":key,
-            "capabilities": operations.iter().map(|operation| json!({
-                "operation":operation.as_str(),"max_input_bytes":4096,"max_output_tokens":32,
-                "max_tokens_per_byte":1,"tokenizer":"configured","reservation_ttl_seconds":17,
-                "chat_input_count_mode":count_mode
-            })).collect::<Vec<_>>()
+            "capabilities": operations.iter().map(|operation| {
+                let mut capability = json!({
+                    "operation":operation.as_str(),"max_input_bytes":4096,"max_output_tokens":32,
+                    "max_tokens_per_byte":1,"tokenizer":"configured","reservation_ttl_seconds":17,
+                    "chat_input_count_mode":count_mode
+                });
+                // Image generation (D-037) lists what it makes; priced by
+                // tokens here, each option bounds its output.
+                if *operation == CatalogOperation::ImageGeneration {
+                    capability["image_options"] = json!([
+                        {"size":"1024x1024","quality":"high","output_tokens":4160}
+                    ]);
+                }
+                capability
+            }).collect::<Vec<_>>()
         }));
         for operation in operations {
             prices.push(json!({

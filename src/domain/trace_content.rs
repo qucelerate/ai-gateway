@@ -35,7 +35,8 @@ use crate::domain::{
     identity::OrganizationId,
     inference::{
         ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent, EmbeddingRequest,
-        EmbeddingResponse,
+        EmbeddingResponse, ImageGenerationRequest, ImageGenerationResponse, SpeechRequest,
+        SpeechResponse, TranscriptionRequest, TranscriptionResponse,
     },
 };
 
@@ -116,6 +117,57 @@ pub struct TracedMessage {
     /// An assistant message's tool calls, content like the rest (D-032).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<TracedToolCall>,
+    /// The message's images, in order (D-036): what each was, never its
+    /// bytes. `content` holds the message's text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<TracedImage>,
+    /// The message's audio clips, in order (D-038): what each was, never
+    /// its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<TracedAudio>,
+}
+
+/// An audio clip as a trace records it (D-038): its format, size, duration
+/// and SHA-256, never the audio.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedAudio {
+    pub format: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    /// Whether the duration was read from the container or bounded by the
+    /// clip's size (MP4, WebM).
+    pub duration_source: String,
+    pub sha256: String,
+}
+
+impl From<&crate::domain::media::AudioInput> for TracedAudio {
+    fn from(audio: &crate::domain::media::AudioInput) -> Self {
+        Self {
+            format: audio.format().as_str().to_owned(),
+            bytes: audio.bytes(),
+            duration_ms: audio.duration_ms(),
+            duration_source: match audio.duration_source() {
+                crate::domain::media::DurationSource::Container => "container",
+                crate::domain::media::DurationSource::SizeBound => "size_bound",
+            }
+            .to_owned(),
+            sha256: audio.sha256_hex(),
+        }
+    }
+}
+
+/// An image a message carried, as a trace records it (D-036): its type,
+/// size and SHA-256, so it can be matched to the client's copy, but not
+/// the image itself.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedImage {
+    pub media_type: String,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl From<&ChatMessage> for TracedMessage {
@@ -134,6 +186,18 @@ impl From<&ChatMessage> for TracedMessage {
                     arguments: call.arguments.clone(),
                 })
                 .collect(),
+            images: message
+                .images()
+                .map(|image| TracedImage {
+                    media_type: image.media_type().as_str().to_owned(),
+                    bytes: image.data().len() as u64,
+                    width: image.width(),
+                    height: image.height(),
+                    sha256: image.sha256_hex(),
+                    detail: image.detail().map(|detail| detail.as_str().to_owned()),
+                })
+                .collect(),
+            audio: message.audio().map(TracedAudio::from).collect(),
         }
     }
 }
@@ -231,6 +295,159 @@ impl From<&EmbeddingResponse> for TracedEmbeddingResponse {
                         .collect(),
                 })
                 .collect(),
+        }
+    }
+}
+
+/// An image generation request as traced (D-037): the prompt and what it
+/// asked for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedImageGenerationRequest {
+    pub prompt: String,
+    pub n: u32,
+    pub size: String,
+    pub quality: String,
+    pub output_format: String,
+}
+
+impl From<&ImageGenerationRequest> for TracedImageGenerationRequest {
+    fn from(request: &ImageGenerationRequest) -> Self {
+        Self {
+            prompt: request.prompt.clone(),
+            n: request.n,
+            size: request.size.clone(),
+            quality: request.quality.clone(),
+            output_format: request.output_format.as_str().to_owned(),
+        }
+    }
+}
+
+/// A generated image as traced (D-037): what it is, never its data. The
+/// type and pixel size are absent where the gateway could not read them.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedGeneratedImage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedImageGenerationResponse {
+    pub model: String,
+    pub images: Vec<TracedGeneratedImage>,
+}
+
+impl From<&ImageGenerationResponse> for TracedImageGenerationResponse {
+    fn from(response: &ImageGenerationResponse) -> Self {
+        Self {
+            model: response.model().to_owned(),
+            images: response
+                .images()
+                .iter()
+                .map(|image| TracedGeneratedImage {
+                    media_type: image.media_type().map(|media| media.as_str().to_owned()),
+                    bytes: image.bytes(),
+                    width: image.width(),
+                    height: image.height(),
+                    sha256: image.sha256_hex(),
+                    revised_prompt: image.revised_prompt().map(str::to_owned),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A transcription as traced (D-038): what was asked for and the clip's
+/// metadata, never its bytes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TracedTranscriptionRequest {
+    pub audio: TracedAudio,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl From<&TranscriptionRequest> for TracedTranscriptionRequest {
+    fn from(request: &TranscriptionRequest) -> Self {
+        Self {
+            audio: TracedAudio::from(&request.audio),
+            language: request.language.clone(),
+            prompt: request.prompt.clone(),
+            temperature: request.temperature,
+        }
+    }
+}
+
+/// A transcription's response as traced (D-038): the transcript, response
+/// content as a chat completion's is.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedTranscriptionResponse {
+    pub model: String,
+    pub text: String,
+}
+
+impl From<&TranscriptionResponse> for TracedTranscriptionResponse {
+    fn from(response: &TranscriptionResponse) -> Self {
+        Self {
+            model: response.model().to_owned(),
+            text: response.text().to_owned(),
+        }
+    }
+}
+
+/// A speech request as traced (D-038): the text and how it was to be
+/// spoken.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TracedSpeechRequest {
+    pub input: String,
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    pub response_format: String,
+}
+
+impl From<&SpeechRequest> for TracedSpeechRequest {
+    fn from(request: &SpeechRequest) -> Self {
+        Self {
+            input: request.input.clone(),
+            voice: request.voice.clone(),
+            instructions: request.instructions.clone(),
+            speed: request.speed,
+            response_format: request.response_format.as_str().to_owned(),
+        }
+    }
+}
+
+/// Speech as traced (D-038): the audio's format, size, duration (where its
+/// format says it) and SHA-256, never the audio.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TracedSpeechResponse {
+    pub model: String,
+    pub format: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub sha256: String,
+}
+
+impl From<&SpeechResponse> for TracedSpeechResponse {
+    fn from(response: &SpeechResponse) -> Self {
+        Self {
+            model: response.model().to_owned(),
+            format: response.format().as_str().to_owned(),
+            bytes: response.audio().len() as u64,
+            duration_ms: response.duration_ms(),
+            sha256: response.sha256_hex(),
         }
     }
 }
@@ -667,6 +884,41 @@ mod tests {
         ToolCallDelta,
     };
 
+    #[test]
+    fn images_are_traced_by_what_they_are_never_their_bytes() {
+        use crate::domain::inference::ContentPart;
+        use crate::domain::media::{ImageInput, tests::png_data_url};
+        let image = ImageInput::from_data_url(&png_data_url(64, 32), None).unwrap();
+        let traced = TracedMessage::from(&ChatMessage {
+            parts: vec![
+                ContentPart::Text("What is this?".into()),
+                ContentPart::Image(image.clone()),
+            ],
+            ..ChatMessage::text(ChatRole::User, "What is this?")
+        });
+        assert_eq!(traced.content, "What is this?");
+        assert_eq!(
+            traced.images,
+            vec![TracedImage {
+                media_type: "image/png".into(),
+                bytes: image.data().len() as u64,
+                width: 64,
+                height: 32,
+                sha256: image.sha256_hex(),
+                detail: None,
+            }]
+        );
+        let json = serde_json::to_string(&traced).unwrap();
+        assert!(!json.contains(&image.base64()), "{json}");
+        // A message without images keeps its old shape.
+        let plain = serde_json::to_value(TracedMessage::from(&ChatMessage::text(
+            ChatRole::User,
+            "hi",
+        )))
+        .unwrap();
+        assert!(plain.get("images").is_none());
+    }
+
     fn message(role: ChatRole, content: &str) -> ChatMessage {
         ChatMessage {
             role,
@@ -674,6 +926,7 @@ mod tests {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         }
     }
 

@@ -1,7 +1,10 @@
 import type { CatalogManifest, CatalogOperation, ProviderFamily } from './api';
 import { perTokenPrice } from './add-provider-form';
 import { releaseVersion, type CatalogEdit } from './catalog-change';
+import { audioPriceFields, audioPriceForm, audioPriceProblem, audioPriceUnits, hearsAudio, writeAudioPrices, type AudioPriceForm } from './audio-prices';
+import { imageManifest, imageOptionForms, imageOptionsProblem, pricingOf, type ImageOptionForm, type ImagePricing } from './image-options';
 import { toMajor } from './money';
+import { realtimeLimits, realtimeLimitsForm, realtimeLimitsProblem, takesToolDefinitions, type RealtimeLimitsForm } from './realtime-limits';
 
 // Changes to the active catalog, each a new release (see catalog-change).
 // They are applied to the release active when they are sent, by name: a
@@ -14,11 +17,37 @@ type Price = Manifest['prices'][number];
 export type LimitsForm = { maxInputBytes: string; maxOutputTokens: string; reservationTtlSeconds: string };
 /** A price per million tokens, as the form holds it. */
 export type PriceForm = { input: string; output: string; cachedInput: string };
-/** `tools`: whether the deployment takes tool definitions (D-032); chat operations only. */
-export type OperationForm = { operation: CatalogOperation; currency: string; limits: LimitsForm; price: PriceForm; tools: boolean };
+/** `tools`: whether the deployment takes tool definitions (D-032); chat operations only.
+ * `imageOptions` and `imagePricing`: an image generation operation's sizes
+ * and qualities and how it is priced (D-037); absent on other operations.
+ * `audioInput`: whether a chat operation takes audio clips (D-038); `audio`:
+ * the audio prices of an operation that has them (chat, transcription,
+ * speech, realtime), absent on others. `realtime`: a realtime operation's
+ * session limits (D-039), absent on others. */
+export type OperationForm = {
+  operation: CatalogOperation;
+  currency: string;
+  limits: LimitsForm;
+  price: PriceForm;
+  tools: boolean;
+  images: boolean;
+  imageOptions?: ImageOptionForm[];
+  imagePricing?: ImagePricing;
+  audioInput: boolean;
+  audio?: AudioPriceForm;
+  realtime?: RealtimeLimitsForm;
+};
 
-/** The operations with their own `tools` flag: chat (streaming is a mode of it) and chat batches. */
+/** Transcription, speech and realtime voice: priced by tokens or by their
+ * audio prices, so a blank token price is zero. */
+const audioOperation = (operation: CatalogOperation) => operation === 'transcription' || operation === 'speech' || operation === 'realtime';
+
+/** The chat operations, with their own `images` and `audio_input` flags:
+ * chat (streaming is a mode of it) and chat batches. */
 export const takesToolsFlag = (operation: CatalogOperation) => operation === 'chat' || operation === 'chat_batch';
+/** The operations with their own `tools` flag: chat, chat batches and
+ * realtime sessions (D-039). */
+export const takesToolsOption = takesToolDefinitions;
 
 const MAX_TTL_SECONDS = 86_400;
 const MAX_U32 = 4_294_967_295;
@@ -55,9 +84,26 @@ export function operationForms(manifest: Manifest, deployment: string): Operatio
         cachedInput: price ? perMillionInput(price.cached_input_minor_per_token, currency) : '0',
       },
       tools: capability.tools === true,
+      images: capability.images === true,
+      audioInput: capability.audio_input === true,
+      ...(audioPriceFields(capability.operation).length ? { audio: audioPriceForm(price, currency) } : {}),
+      ...(capability.operation === 'realtime' ? { realtime: realtimeLimitsForm(capability.realtime) } : {}),
+      ...(capability.operation === 'image_generation'
+        ? { imageOptions: imageOptionForms(capability.image_options, price?.image_prices, currency), imagePricing: pricingOf(price?.image_prices) }
+        : {}),
     };
   });
 }
+
+/** The provider family of `deployment` in `manifest`, if it is there. */
+export function deploymentFamily(manifest: Manifest, deployment: string): ProviderFamily | null {
+  const found = manifest.deployments.find(item => item.name === deployment);
+  return found ? familyOf(manifest, found.adapter_instance_key) : null;
+}
+
+/** An image generation form's options and per-image prices as the manifest
+ * holds them. */
+const imagesOf = (form: OperationForm) => imageManifest(form.imageOptions ?? [], form.imagePricing ?? 'tokens', form.currency);
 
 /** What is wrong with one operation's form, if anything. */
 export function operationProblem(form: OperationForm): string | null {
@@ -68,7 +114,21 @@ export function operationProblem(form: OperationForm): string | null {
   if (form.operation !== 'embeddings') fields.push(['output', form.price.output]);
   fields.push(['cached input', form.price.cachedInput]);
   for (const [label, value] of fields) {
+    if (audioOperation(form.operation) && !value.trim()) continue;
     if (perTokenPrice(value, form.currency) === null) return `Enter the ${label} price per million tokens, like 2.50.`;
+  }
+  if (form.audio) {
+    const units = (value: string) => (value.trim() ? perTokenPrice(value, form.currency)?.units ?? 0 : 0);
+    const problem = audioPriceProblem(form.audio, form.operation, form.currency, { input: units(form.price.input), output: units(form.price.output) });
+    if (problem) return problem;
+  }
+  if (form.realtime) {
+    const problem = realtimeLimitsProblem(form.realtime);
+    if (problem) return problem;
+  }
+  if (form.operation === 'image_generation') {
+    const output = perTokenPrice(form.price.output, form.currency);
+    return imageOptionsProblem(form.imageOptions ?? [], form.imagePricing ?? 'tokens', form.currency, (output?.units ?? 0) > 0);
   }
   return null;
 }
@@ -148,12 +208,48 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
         capability[column] = Number(form.limits[field].trim());
         changed = true;
       }
-      if (takesToolsFlag(form.operation) && form.tools !== before.tools) {
+      if (takesToolsOption(form.operation) && form.tools !== before.tools) {
         // Absent means false, and keeps the release's digest as it was.
         if (form.tools) capability.tools = true;
         else delete capability.tools;
         changed = true;
       }
+      if (takesToolsFlag(form.operation) && form.images !== before.images) {
+        // Likewise for images (D-036).
+        if (form.images) capability.images = true;
+        else delete capability.images;
+        changed = true;
+      }
+      if (takesToolsFlag(form.operation) && form.audioInput !== before.audioInput) {
+        // And audio (D-038), which some families' APIs never hear.
+        if (form.audioInput && !hearsAudio(familyOf(base, deployment.adapter_instance_key), deployment.model)) {
+          return { problem: `${name} cannot take audio: its provider's API hears none.` };
+        }
+        if (form.audioInput) capability.audio_input = true;
+        else delete capability.audio_input;
+        changed = true;
+      }
+      // Realtime session limits (D-039), as a whole, written only when
+      // changed: blank both for the gateway's defaults.
+      if (form.realtime && before.realtime) {
+        const limits = realtimeLimits(form.realtime);
+        const limitsBefore = realtimeLimits(before.realtime);
+        if ('problem' in limits) return { problem: `${form.operation}: ${limits.problem}` };
+        if (JSON.stringify(limits.limits ?? null) !== JSON.stringify('limits' in limitsBefore ? limitsBefore.limits ?? null : null)) {
+          if (limits.limits) capability.realtime = limits.limits;
+          else delete capability.realtime;
+          changed = true;
+        }
+      }
+      // Image generation (D-037): the options as a whole, and the per-image
+      // prices as a whole, each written only when changed.
+      const images = form.operation === 'image_generation' ? imagesOf(form) : null;
+      const imagesBefore = form.operation === 'image_generation' ? imagesOf(before) : null;
+      if (images && JSON.stringify(images.options) !== JSON.stringify(imagesBefore!.options)) {
+        capability.image_options = images.options;
+        changed = true;
+      }
+      const imagePricesEdited = images !== null && JSON.stringify(images.prices) !== JSON.stringify(imagesBefore!.prices);
       const dimensions: [keyof PriceForm, 'input_minor_per_token' | 'output_minor_per_token' | 'cached_input_minor_per_token'][] = [
         ['input', 'input_minor_per_token'],
         ['output', 'output_minor_per_token'],
@@ -161,7 +257,12 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
       ];
       const edited = dimensions.filter(([field]) => form.price[field].trim() !== before.price[field].trim()
         && (field !== 'output' || form.operation !== 'embeddings'));
-      if (edited.length === 0) continue;
+      // Audio prices (D-038), as a whole, written only when changed.
+      const audio = form.audio ? audioPriceUnits(form.audio, form.operation, form.currency) : null;
+      const audioBefore = before.audio ? audioPriceUnits(before.audio, form.operation, form.currency) : null;
+      if (audio && 'problem' in audio) return { problem: `${form.operation}: ${audio.problem}` };
+      const audioPricesEdited = audio !== null && JSON.stringify(audio.prices) !== JSON.stringify(audioBefore && 'prices' in audioBefore ? audioBefore.prices : null);
+      if (edited.length === 0 && !imagePricesEdited && !audioPricesEdited) continue;
       const index = base.prices.findIndex(item => item.deployment === name && item.operation === form.operation);
       const current: Price | undefined = base.prices[index];
       if (current && current.currency !== form.currency) {
@@ -192,6 +293,15 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
         const units = perTokenPrice(form.price[field], form.currency) ?? { units: 0, exact: true };
         price[column] = units.units;
         exact &&= units.exact;
+      }
+      if (images && (imagePricesEdited || !current)) {
+        // Empty is priced by tokens: left out, as the server stores it.
+        if (images.prices.length) price.image_prices = images.prices;
+        else delete price.image_prices;
+      }
+      if (audio && (audioPricesEdited || !current)) {
+        writeAudioPrices(price, audio.prices);
+        exact &&= audio.exact;
       }
       price.source = 'admin';
       price.source_version = date;

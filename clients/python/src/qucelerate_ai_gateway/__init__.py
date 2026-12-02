@@ -7,14 +7,15 @@
         print(response.content)
 
 The client is a transport wrapper: authorization, budgets, routing and
-settlement stay on the gateway. Every call sends an Idempotency-Key (generated
-unless you pass one) and retries automatically only when the gateway refused
+settlement stay on the gateway. Every inference call sends an Idempotency-Key
+(generated unless you pass one) and retries automatically only when the gateway refused
 the request before reserving anything.
 """
 
-__version__ = "2026.11.2"
+__version__ = "2026.12.0"
 
 from ._async import AsyncChatStream, AsyncClient  # noqa: E402
+from ._base import realtime_subprotocols  # noqa: E402
 from ._client import ChatStream, Client  # noqa: E402
 from ._errors import (  # noqa: E402
     ConfigError,
@@ -37,23 +38,35 @@ from ._types import (  # noqa: E402
     Embedding,
     EmbeddingResponse,
     FileObject,
+    GeneratedImage,
+    ImageContentPart,
+    ImageGenerationResponse,
+    InputAudioContentPart,
     Message,
     MessageResponse,
+    RealtimeClientSecret,
     ResponseCompleted,
     ResponseStarted,
     SafetyAnnotation,
+    SpeechResponse,
     StreamEvent,
+    TextContentPart,
     Tool,
     ToolCall,
     ToolCallDelta,
+    TranscriptionResponse,
     Usage,
     UsageReport,
+    image_data_url,
 )
 
 __all__ = [
-    "AsyncChatStream", "AsyncClient", "Batch", "BatchCounts", "BatchList", "ChatResponse", "ChatStream", "Choice", "ChoiceDelta",
-    "ChoiceFinished", "Client", "ConfigError", "DecodeError", "Embedding", "EmbeddingResponse",
-    "FileObject", "GatewayError", "HTTPError", "Message", "MessageResponse", "ProblemError", "ProtocolError",
-    "ResponseCompleted", "ResponseStarted", "SafetyAnnotation", "StreamError", "StreamEvent",
-    "Tool", "ToolCall", "ToolCallDelta", "TransportError", "Usage", "UsageReport", "__version__",
+    "AsyncChatStream", "AsyncClient", "Batch", "BatchCounts", "BatchList", "ChatResponse", "ChatStream",
+    "Choice", "ChoiceDelta", "ChoiceFinished", "Client", "ConfigError", "DecodeError", "Embedding",
+    "EmbeddingResponse", "FileObject", "GatewayError", "GeneratedImage", "HTTPError", "ImageContentPart",
+    "ImageGenerationResponse", "InputAudioContentPart", "Message", "MessageResponse", "ProblemError",
+    "ProtocolError", "RealtimeClientSecret", "ResponseCompleted", "ResponseStarted", "SafetyAnnotation",
+    "SpeechResponse", "StreamError", "StreamEvent", "TextContentPart", "Tool", "ToolCall", "ToolCallDelta",
+    "TranscriptionResponse", "TransportError", "Usage", "UsageReport", "__version__", "image_data_url",
+    "realtime_subprotocols",
 ]

@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <curl/curl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -27,6 +28,9 @@
 #define CHAT_PATH "/api/inference/v1/chat/completions"
 #define STREAM_PATH "/api/inference/v1/chat/completions/stream"
 #define EMBEDDINGS_PATH "/api/inference/v1/embeddings"
+#define IMAGES_PATH "/api/inference/v1/images/generations"
+#define TRANSCRIPTIONS_PATH "/api/inference/v1/audio/transcriptions"
+#define SPEECH_PATH "/api/inference/v1/audio/speech"
 #define MAX_WAIT_SECONDS 60
 #define MAX_KEY_CHARS 255
 #define MAX_REQUEST_ID_CHARS 128
@@ -237,6 +241,8 @@ typedef struct transfer {
     char *request_id;
     char *content_type;
     int64_t retry_after;
+    /* A speech response's X-Gateway-Usage-* values (GW_SPEECH_USAGE_HEADERS order). */
+    char *usage_headers[GW_SPEECH_USAGE_HEADERS];
 
     /* A non-streaming or error body. */
     gw_buffer content;
@@ -265,6 +271,10 @@ static void transfer_reset_head(transfer *t) {
     gw_free(t->request_id);
     gw_free(t->content_type);
     t->request_id = t->content_type = NULL;
+    for (int i = 0; i < GW_SPEECH_USAGE_HEADERS; i++) {
+        gw_free(t->usage_headers[i]);
+        t->usage_headers[i] = NULL;
+    }
     t->retry_after = -1;
 }
 
@@ -334,7 +344,18 @@ static size_t on_header(char *data, size_t size, size_t count, void *user) {
     size_t value_length = (size_t)(end - value);
     size_t name_length = (size_t)(colon - data);
     char **slot = NULL;
-    if (name_length == 12 && starts_with_ci(data, name_length, "x-request-id")) {
+    static const char usage_prefix[] = "x-gateway-usage-";
+    static const char *const usage_names[GW_SPEECH_USAGE_HEADERS] = {
+        "input-tokens", "output-tokens", "audio-output-tokens", "characters", "quality", "completeness"};
+    if (name_length > sizeof usage_prefix - 1 && starts_with_ci(data, name_length, usage_prefix)) {
+        const char *suffix = data + sizeof usage_prefix - 1;
+        size_t suffix_length = name_length - (sizeof usage_prefix - 1);
+        for (int i = 0; i < GW_SPEECH_USAGE_HEADERS; i++) {
+            if (strlen(usage_names[i]) == suffix_length && starts_with_ci(suffix, suffix_length, usage_names[i])) {
+                slot = &t->usage_headers[i];
+            }
+        }
+    } else if (name_length == 12 && starts_with_ci(data, name_length, "x-request-id")) {
         slot = &t->request_id;
     } else if (name_length == 12 && starts_with_ci(data, name_length, "content-type")) {
         slot = &t->content_type;
@@ -757,9 +778,9 @@ static gw_status execute_spec(gw_client *client, const gw_http_request *spec, co
     return status;
 }
 
-/** A JSON POST that sends an Idempotency-Key: chat, streams and embeddings. */
-static gw_status execute(gw_client *client, const char *path, yyjson_mut_doc *body, const gw_call_options *options,
-                         bool stream, transfer *t, gw_error **error) {
+/** A JSON POST that sends an Idempotency-Key and accepts `accept`. */
+static gw_status execute_json(gw_client *client, const char *path, yyjson_mut_doc *body, const char *accept,
+                              const gw_call_options *options, bool stream, transfer *t, gw_error **error) {
     if (!client || !body) {
         memset(t, 0, sizeof *t);
         t->retry_after = -1;
@@ -784,13 +805,19 @@ static gw_status execute(gw_client *client, const char *path, yyjson_mut_doc *bo
         .body = json,
         .body_length = json_length,
         .content_type = "application/json",
-        .accept = "application/json, text/event-stream",
+        .accept = accept,
         .idempotent = true,
         .limit = 0,
     };
     gw_status status = execute_spec(client, &spec, options, stream, t, error);
     gw_free(json);
     return status;
+}
+
+/** A JSON POST that sends an Idempotency-Key: chat, streams, embeddings and images. */
+static gw_status execute(gw_client *client, const char *path, yyjson_mut_doc *body, const gw_call_options *options,
+                         bool stream, transfer *t, gw_error **error) {
+    return execute_json(client, path, body, "application/json, text/event-stream", options, stream, t, error);
 }
 
 gw_status gw_http_send(gw_client *client, const gw_http_request *spec, const gw_call_options *options,
@@ -879,6 +906,195 @@ GW_API gw_status gw_embeddings(gw_client *client, const gw_embedding_request *re
                                            &status, message, sizeof message);
         if (status != GW_OK) {
             gw_fail(error, status, "%s", status == GW_E_NOMEM ? "out of memory" : message);
+        }
+    }
+    transfer_free(&t);
+    return status;
+}
+
+GW_API gw_status gw_image_generations(gw_client *client, const gw_image_request *request,
+                                      const gw_call_options *options, gw_image_response **out, gw_error **error) {
+    if (out) {
+        *out = NULL;
+    }
+    if (!out || !request) {
+        if (error) {
+            *error = NULL;
+        }
+        return gw_fail(error, GW_E_CONFIG, "request and out are required");
+    }
+    transfer t;
+    gw_status status = execute(client, IMAGES_PATH, request->doc, options, false, &t, error);
+    if (status == GW_OK) {
+        char message[256];
+        *out = gw_image_response_parse(t.content.data ? t.content.data : "", t.content.length, t.request_id, &status,
+                                       message, sizeof message);
+        if (status != GW_OK) {
+            gw_fail(error, status, "%s", status == GW_E_NOMEM ? "out of memory" : message);
+        }
+    }
+    transfer_free(&t);
+    return status;
+}
+
+/* ----------------------------------------------------------------- audio */
+
+/** Whether the `needle_length` bytes at `needle` occur in the `length` bytes at `data`. */
+static bool contains_bytes(const void *data, size_t length, const char *needle, size_t needle_length) {
+    const unsigned char *bytes = data;
+    for (size_t i = 0; needle_length <= length && i <= length - needle_length; i++) {
+        if (bytes[i] == (unsigned char)needle[0] && memcmp(bytes + i, needle, needle_length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool append_text(gw_buffer *body, const char *text) { return gw_buffer_append(body, text, strlen(text)); }
+
+/** A text part of a form: its name and value. */
+static bool append_field(gw_buffer *body, const char *boundary, const char *name, const char *value) {
+    return append_text(body, "--") && append_text(body, boundary) &&
+           append_text(body, "\r\nContent-Disposition: form-data; name=\"") && append_text(body, name) &&
+           append_text(body, "\"\r\n\r\n") && append_text(body, value) && append_text(body, "\r\n");
+}
+
+/**
+ * A number in its shortest decimal form that reads back as `value` ("0.5",
+ * "1"), with a '.' whatever the locale. `value` is finite and in [0, 1].
+ */
+static void shortest_decimal(double value, char out[32]) {
+    for (int digits = 0; digits <= 17; digits++) {
+        snprintf(out, 32, "%.*f", digits, value);
+        if (strtod(out, NULL) == value) {
+            break;
+        }
+    }
+    for (char *c = out; *c; c++) {
+        if (*c != '-' && (*c < '0' || *c > '9')) {
+            *c = '.';
+        }
+    }
+}
+
+/**
+ * The multipart form of a transcription: its text fields, response_format
+ * json, then the clip under the file name escaped as the HTML standard's
+ * form encoding does (" as %22, CR as %0D, LF as %0A). The boundary is random
+ * and occurs nowhere in the form's content.
+ */
+static gw_status transcription_form(const gw_transcription_request *request, gw_buffer *body, char content_type[96],
+                                    gw_error **error) {
+    char temperature[32] = "";
+    if (request->has_temperature) {
+        shortest_decimal(request->temperature, temperature);
+    }
+    const char *names[] = {"model", "language", "prompt", "temperature", "user", "response_format"};
+    const char *values[] = {request->model, request->language, request->prompt,
+                            request->has_temperature ? temperature : NULL, request->user, "json"};
+    size_t count = sizeof names / sizeof names[0];
+    char boundary[64];
+    bool found = false;
+    for (int attempt = 0; attempt < 8 && !found; attempt++) {
+        memcpy(boundary, "----gateway-", 12);
+        if (!gw_random_hex(boundary + 12, 16)) {
+            return gw_fail(error, GW_E_TRANSPORT, "no randomness for a multipart boundary");
+        }
+        size_t n = strlen(boundary);
+        found = !contains_bytes(request->data, request->length, boundary, n) &&
+                !contains_bytes(request->filename, strlen(request->filename), boundary, n);
+        for (size_t i = 0; i < count && found; i++) {
+            found = !values[i] || !contains_bytes(values[i], strlen(values[i]), boundary, n);
+        }
+    }
+    if (!found) {
+        return gw_fail(error, GW_E_CONFIG, "no multipart boundary fits this clip");
+    }
+    bool ok = true;
+    for (size_t i = 0; i < count && ok; i++) {
+        ok = !values[i] || append_field(body, boundary, names[i], values[i]);
+    }
+    ok = ok && append_text(body, "--") && append_text(body, boundary) &&
+         append_text(body, "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    for (const char *c = request->filename; *c && ok; c++) {
+        ok = *c == '"' ? append_text(body, "%22")
+             : *c == '\r' ? append_text(body, "%0D")
+             : *c == '\n' ? append_text(body, "%0A")
+                          : gw_buffer_append(body, c, 1);
+    }
+    ok = ok && append_text(body, "\"\r\nContent-Type: application/octet-stream\r\n\r\n") &&
+         (!request->length || gw_buffer_append(body, request->data, request->length)) &&
+         append_text(body, "\r\n--") && append_text(body, boundary) && append_text(body, "--\r\n");
+    if (!ok) {
+        return gw_fail(error, GW_E_NOMEM, "out of memory");
+    }
+    snprintf(content_type, 96, "multipart/form-data; boundary=%s", boundary);
+    return GW_OK;
+}
+
+GW_API gw_status gw_audio_transcriptions(gw_client *client, const gw_transcription_request *request,
+                                         const gw_call_options *options, gw_transcription_response **out,
+                                         gw_error **error) {
+    if (out) {
+        *out = NULL;
+    }
+    if (error) {
+        *error = NULL;
+    }
+    if (!client || !out || !request) {
+        return gw_fail(error, GW_E_CONFIG, "client, request and out are required");
+    }
+    /* Built once, so every retry resends the same form. */
+    gw_buffer body = {0};
+    char content_type[96];
+    gw_status status = transcription_form(request, &body, content_type, error);
+    if (status != GW_OK) {
+        gw_buffer_free(&body);
+        return status;
+    }
+    gw_http_request spec = {
+        .get = false,
+        .path = TRANSCRIPTIONS_PATH,
+        .body = body.data,
+        .body_length = body.length,
+        .content_type = content_type,
+        .accept = "application/json",
+        .idempotent = true,
+        .limit = 0,
+    };
+    transfer t;
+    status = execute_spec(client, &spec, options, false, &t, error);
+    if (status == GW_OK) {
+        char message[256];
+        *out = gw_transcription_response_parse(t.content.data ? t.content.data : "", t.content.length, t.request_id,
+                                               &status, message, sizeof message);
+        if (status != GW_OK) {
+            gw_fail(error, status, "%s", status == GW_E_NOMEM ? "out of memory" : message);
+        }
+    }
+    transfer_free(&t);
+    gw_buffer_free(&body);
+    return status;
+}
+
+GW_API gw_status gw_audio_speech(gw_client *client, const gw_speech_request *request, const gw_call_options *options,
+                                 gw_speech_response **out, gw_error **error) {
+    if (out) {
+        *out = NULL;
+    }
+    if (!out || !request) {
+        if (error) {
+            *error = NULL;
+        }
+        return gw_fail(error, GW_E_CONFIG, "request and out are required");
+    }
+    transfer t;
+    gw_status status = execute_json(client, SPEECH_PATH, request->doc, "audio/*, application/problem+json", options,
+                                    false, &t, error);
+    if (status == GW_OK) {
+        *out = gw_speech_response_take(&t.content, &t.request_id, &t.content_type, t.usage_headers);
+        if (!*out) {
+            status = gw_fail(error, GW_E_NOMEM, "out of memory");
         }
     }
     transfer_free(&t);
@@ -984,3 +1200,7 @@ GW_API void gw_stream_free(gw_stream *stream) {
         gw_free(stream);
     }
 }
+
+/* -------------------------------------------------------------- realtime */
+
+const char *gw_client_base_url(const gw_client *client) { return client ? client->base_url : NULL; }

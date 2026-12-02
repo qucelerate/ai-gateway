@@ -21,16 +21,54 @@ pub enum Role {
 
 /// One message of a chat request. An assistant message that called tools
 /// carries its [`ToolCall`]s (an empty content is then sent as null); a
-/// [`Role::Tool`] message answers one of them by `tool_call_id`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// [`Role::Tool`] message answers one of them by `tool_call_id`. A user
+/// message may carry [`ContentPart`]s, text and images (D-036), instead of
+/// a string: see [`Message::user_parts`]. A user message may also carry
+/// audio clips (D-038): see [`ContentPart::audio`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: Role,
-    #[serde(deserialize_with = "null_as_empty")]
+    /// The message's text. Not sent when `content_parts` is non-empty.
     pub content: String,
-    #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// User messages only: the content as parts, sent as an array in place
+    /// of `content` when non-empty.
+    pub content_parts: Vec<ContentPart>,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Content {
+            Text(String),
+            Parts(Vec<ContentPart>),
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            role: Role,
+            #[serde(default)]
+            content: Option<Content>,
+            #[serde(default)]
+            tool_calls: Vec<ToolCall>,
+            #[serde(default)]
+            tool_call_id: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let (content, content_parts) = match wire.content {
+            None => (String::new(), Vec::new()),
+            Some(Content::Text(text)) => (text, Vec::new()),
+            Some(Content::Parts(parts)) => (String::new(), parts),
+        };
+        Ok(Self {
+            role: wire.role,
+            content,
+            tool_calls: wire.tool_calls,
+            tool_call_id: wire.tool_call_id,
+            content_parts,
+        })
+    }
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -42,7 +80,9 @@ impl Serialize for Message {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("role", &self.role)?;
-        if self.content.is_empty() && !self.tool_calls.is_empty() {
+        if !self.content_parts.is_empty() {
+            map.serialize_entry("content", &self.content_parts)?;
+        } else if self.content.is_empty() && !self.tool_calls.is_empty() {
             map.serialize_entry("content", &())?;
         } else {
             map.serialize_entry("content", &self.content)?;
@@ -64,6 +104,7 @@ impl Message {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            content_parts: Vec::new(),
         }
     }
     pub fn system(content: impl Into<String>) -> Self {
@@ -74,6 +115,25 @@ impl Message {
     }
     pub fn user(content: impl Into<String>) -> Self {
         Self::new(Role::User, content)
+    }
+    /// A user message made of parts, text and images (D-036):
+    ///
+    /// ```
+    /// use qucelerate_ai_gateway::{ContentPart, Message};
+    /// # let png: Vec<u8> = Vec::new();
+    /// let message = Message::user_parts(vec![
+    ///     ContentPart::text("What is in this picture?"),
+    ///     ContentPart::image("image/png", &png),
+    /// ]);
+    /// ```
+    ///
+    /// A model alias whose deployments do not all take images refuses the
+    /// request (`images_unsupported`).
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            content_parts: parts,
+            ..Self::new(Role::User, String::new())
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content)
@@ -93,6 +153,141 @@ impl Message {
             ..Self::new(Role::Tool, content)
         }
     }
+}
+
+/// One part of a user message's content (D-036), OpenAI-shaped. Text parts
+/// are joined with newlines; an image goes inline as a base64 `data:` URL
+/// (PNG, JPEG, GIF or WebP, at most 3.75 MB decoded and 8,000 pixels a
+/// side, at most 20 per request). The gateway never fetches URLs.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrl,
+    },
+    /// An audio clip (D-038): base64 WAV or MP3, at most 25 MB decoded and
+    /// 4 per request. A model alias whose deployments do not all take audio
+    /// refuses the request (`audio_input_unsupported`).
+    InputAudio {
+        input_audio: InputAudio,
+    },
+}
+
+/// An audio part's clip: base64 (no `data:` prefix) and its format.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct InputAudio {
+    pub data: String,
+    /// Must match the clip's bytes.
+    pub format: AudioFormat,
+}
+
+/// The format of an audio part's clip.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioFormat {
+    Wav,
+    Mp3,
+}
+
+/// An image part's image: a base64 `data:` URL and an optional detail.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ImageUrl {
+    /// `data:image/<png|jpeg|gif|webp>;base64,...`; the declared type must
+    /// match the image's bytes.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ImageDetail>,
+}
+
+/// OpenAI-family providers' image detail; other providers ignore it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageDetail {
+    Auto,
+    Low,
+    High,
+}
+
+impl ContentPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+    /// An image given as a `data:` URL you built.
+    pub fn image_url(url: impl Into<String>) -> Self {
+        Self::ImageUrl {
+            image_url: ImageUrl {
+                url: url.into(),
+                detail: None,
+            },
+        }
+    }
+    /// An image from its bytes and media type (`image/png`, `image/jpeg`,
+    /// `image/gif` or `image/webp`), sent as a base64 `data:` URL.
+    pub fn image(media_type: &str, bytes: &[u8]) -> Self {
+        Self::image_url(image_data_url(media_type, bytes))
+    }
+    /// An audio clip from its bytes (D-038), sent base64-encoded:
+    ///
+    /// ```
+    /// use qucelerate_ai_gateway::{AudioFormat, ContentPart, Message};
+    /// # let wav: Vec<u8> = Vec::new();
+    /// let message = Message::user_parts(vec![
+    ///     ContentPart::text("What does the speaker ask?"),
+    ///     ContentPart::audio(AudioFormat::Wav, &wav),
+    /// ]);
+    /// ```
+    pub fn audio(format: AudioFormat, bytes: &[u8]) -> Self {
+        Self::input_audio(encode_base64(bytes), format)
+    }
+    /// An audio clip given as base64 you encoded (no `data:` prefix).
+    pub fn input_audio(data: impl Into<String>, format: AudioFormat) -> Self {
+        Self::InputAudio {
+            input_audio: InputAudio {
+                data: data.into(),
+                format,
+            },
+        }
+    }
+    /// Sets an image part's detail; any other part is returned unchanged.
+    pub fn detail(mut self, detail: ImageDetail) -> Self {
+        if let Self::ImageUrl { image_url } = &mut self {
+            image_url.detail = Some(detail);
+        }
+        self
+    }
+}
+
+/// `data:<media_type>;base64,<bytes>`, the form an image part's URL takes.
+pub fn image_data_url(media_type: &str, bytes: &[u8]) -> String {
+    format!("data:{media_type};base64,{}", encode_base64(bytes))
+}
+
+/// Standard, padded base64.
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut url = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                url.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            } else {
+                url.push('=');
+            }
+        }
+    }
+    url
 }
 
 /// A call the model made to one of the request's tools, OpenAI-shaped.
@@ -299,6 +494,275 @@ impl EmbeddingRequest {
     }
 }
 
+/// The encoding of generated images.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageOutputFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+/// `POST /api/inference/v1/images/generations` (D-037). `size` and
+/// `quality` are in the provider's own terms (`1024x1024`, `16:9`; `high`,
+/// `standard`, `2K`) and must be ones the alias's route lists; unset, the
+/// route's defaults apply.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ImageGenerationRequest {
+    /// An image model alias offered to the caller, such as `image-default`.
+    pub model: String,
+    /// At most 32,000 characters.
+    pub prompt: String,
+    /// 1 to 4 images; 1 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// PNG when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<ImageOutputFormat>,
+    /// The end user, used where no `Gateway-End-User` header is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl ImageGenerationRequest {
+    pub fn new(model: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            prompt: prompt.into(),
+            n: None,
+            size: None,
+            quality: None,
+            output_format: None,
+            user: None,
+        }
+    }
+    pub fn n(mut self, n: u32) -> Self {
+        self.n = Some(n);
+        self
+    }
+    pub fn size(mut self, size: impl Into<String>) -> Self {
+        self.size = Some(size.into());
+        self
+    }
+    pub fn quality(mut self, quality: impl Into<String>) -> Self {
+        self.quality = Some(quality.into());
+        self
+    }
+    pub fn output_format(mut self, output_format: ImageOutputFormat) -> Self {
+        self.output_format = Some(output_format);
+        self
+    }
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+}
+
+/// `POST /api/inference/v1/audio/transcriptions` (D-038): the clip and the
+/// options, sent as a multipart form. The gateway recognises the clip
+/// (FLAC, MP3, MP4/M4A, Ogg, WAV or WebM, at most 25 MB) by its bytes; the
+/// file name is passed on as given and otherwise ignored.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TranscriptionRequest {
+    /// A transcription model alias offered to the caller.
+    pub model: String,
+    /// The clip's bytes, sent exactly as given.
+    pub file: Vec<u8>,
+    /// The form's file name; `audio` when empty.
+    pub file_name: String,
+    /// The language spoken, an ISO-639-1 code such as `en`.
+    pub language: Option<String>,
+    /// Text to guide the transcript's style or vocabulary, at most 4,096
+    /// characters.
+    pub prompt: Option<String>,
+    /// 0 to 1.
+    pub temperature: Option<f64>,
+    /// The end user, used where no `Gateway-End-User` header is sent.
+    pub user: Option<String>,
+}
+
+impl TranscriptionRequest {
+    pub fn new(
+        model: impl Into<String>,
+        file: impl Into<Vec<u8>>,
+        file_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            file: file.into(),
+            file_name: file_name.into(),
+            language: None,
+            prompt: None,
+            temperature: None,
+            user: None,
+        }
+    }
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
+    pub fn temperature(mut self, temperature: f64) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+
+    /// The form's text fields, in order; `response_format` is always
+    /// `json`.
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields = vec![("model", self.model.clone())];
+        if let Some(language) = &self.language {
+            fields.push(("language", language.clone()));
+        }
+        if let Some(prompt) = &self.prompt {
+            fields.push(("prompt", prompt.clone()));
+        }
+        if let Some(temperature) = self.temperature {
+            // Display is the shortest form that reads back, never an exponent.
+            fields.push(("temperature", temperature.to_string()));
+        }
+        if let Some(user) = &self.user {
+            fields.push(("user", user.clone()));
+        }
+        fields.push(("response_format", "json".to_owned()));
+        fields
+    }
+
+    /// The multipart body and its content type, with a boundary from
+    /// `boundary` that occurs nowhere in the form's values.
+    pub(crate) fn form(&self, mut boundary: impl FnMut() -> String) -> (String, Vec<u8>) {
+        let fields = self.fields();
+        let file_name = if self.file_name.is_empty() {
+            "audio".to_owned()
+        } else {
+            self.file_name
+                .replace('"', "%22")
+                .replace('\r', "%0D")
+                .replace('\n', "%0A")
+        };
+        let boundary = loop {
+            let candidate = boundary();
+            let needle = candidate.as_bytes();
+            let occurs = |haystack: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+            if !occurs(&self.file)
+                && !occurs(file_name.as_bytes())
+                && !fields.iter().any(|(_, value)| occurs(value.as_bytes()))
+            {
+                break candidate;
+            }
+        };
+        let mut body = Vec::with_capacity(self.file.len() + 512);
+        for (name, value) in &fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&self.file);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    }
+}
+
+/// A fresh multipart boundary: `----gateway-` and 32 random hex digits.
+pub(crate) fn random_boundary() -> String {
+    format!("----gateway-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The encoding of generated speech.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechFormat {
+    Mp3,
+    Opus,
+    Aac,
+    Flac,
+    Wav,
+    /// Raw 16-bit little-endian samples.
+    Pcm,
+}
+
+/// `POST /api/inference/v1/audio/speech` (D-038): text to speak.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SpeechRequest {
+    /// A speech model alias offered to the caller.
+    pub model: String,
+    /// The text to speak, 1 to 4,096 characters.
+    pub input: String,
+    /// One of the provider's voices (`alloy`, `nova` for OpenAI; `Kore`,
+    /// `Puck` for Gemini).
+    pub voice: String,
+    /// How to speak (`gpt-4o-mini-tts` only; Gemini deployments refuse it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// 0.25 to 4 (OpenAI only; Gemini deployments refuse it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    /// MP3 when unset; Gemini deployments return `wav` or `pcm` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<SpeechFormat>,
+    /// The end user, used where no `Gateway-End-User` header is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl SpeechRequest {
+    pub fn new(
+        model: impl Into<String>,
+        input: impl Into<String>,
+        voice: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            input: input.into(),
+            voice: voice.into(),
+            instructions: None,
+            speed: None,
+            response_format: None,
+            user: None,
+        }
+    }
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+    pub fn speed(mut self, speed: f64) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+    pub fn response_format(mut self, response_format: SpeechFormat) -> Self {
+        self.response_format = Some(response_format);
+        self
+    }
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+}
+
 /// How the gateway counted the usage it reports.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -335,6 +799,25 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
     #[serde(default)]
     pub other_tokens: Option<u64>,
+    /// Image generation only: the images returned. `None` on every other
+    /// operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u64>,
+    /// Of `input_tokens`, those that were audio (D-038). `None` where none
+    /// were counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input_tokens: Option<u64>,
+    /// Of `output_tokens`, those that were audio: speech from a model
+    /// priced by tokens (D-038). `None` where none were counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_tokens: Option<u64>,
+    /// Transcription only: the seconds of audio heard, rounded up (D-038).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<u64>,
+    /// Speech only: the characters of `input` spoken, as the gateway counts
+    /// them (Unicode scalar values) (D-038).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
     pub quality: UsageQuality,
     pub completeness: UsageCompleteness,
 }
@@ -427,6 +910,139 @@ pub struct EmbeddingResponse {
     /// The `X-Request-Id` response header.
     #[serde(default, skip_deserializing)]
     pub request_id: Option<String>,
+}
+
+/// One generated image, base64 in `b64_json`; [`GeneratedImage::bytes`]
+/// decodes it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct GeneratedImage {
+    pub b64_json: String,
+    /// The prompt the model drew from, where it rewrote the request's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_prompt: Option<String>,
+}
+
+impl GeneratedImage {
+    /// The image's bytes, decoded from `b64_json` (standard base64).
+    pub fn bytes(&self) -> Result<Vec<u8>, crate::Error> {
+        decode_base64(&self.b64_json)
+            .ok_or_else(|| crate::Error::Decode("b64_json is not valid base64".into()))
+    }
+}
+
+/// An image generation response: the images, in order.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ImageGenerationResponse {
+    /// When the images were made, in Unix seconds.
+    pub created: i64,
+    pub model: String,
+    pub data: Vec<GeneratedImage>,
+    /// `usage.images` counts the images returned.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// The `X-Request-Id` response header.
+    #[serde(default, skip_deserializing)]
+    pub request_id: Option<String>,
+}
+
+/// A transcription: the text heard.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct TranscriptionResponse {
+    pub text: String,
+    /// `usage.audio_seconds` counts the audio heard, or the tokens where
+    /// the model is priced by them.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// The `X-Request-Id` response header.
+    #[serde(default, skip_deserializing)]
+    pub request_id: Option<String>,
+}
+
+/// Generated speech: the audio, exactly as the gateway sent it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SpeechResponse {
+    pub audio: bytes::Bytes,
+    /// The response's `Content-Type`, such as `audio/mpeg` or `audio/wav`.
+    pub content_type: Option<String>,
+    /// Read from the `X-Gateway-Usage-*` response headers; `None` when the
+    /// gateway sent none. A header that is absent or does not parse leaves
+    /// its counter `None` (quality `unknown`, completeness `unavailable`).
+    pub usage: Option<Usage>,
+    /// The `X-Request-Id` response header.
+    pub request_id: Option<String>,
+}
+
+impl Usage {
+    /// Speech usage from its `X-Gateway-Usage-*` headers, given as a
+    /// lookup by lower-case header name.
+    pub(crate) fn from_headers<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
+        let count = |name: &str| header(name).and_then(|value| value.trim().parse::<u64>().ok());
+        let input_tokens = count("x-gateway-usage-input-tokens");
+        let output_tokens = count("x-gateway-usage-output-tokens");
+        let audio_output_tokens = count("x-gateway-usage-audio-output-tokens");
+        let characters = count("x-gateway-usage-characters");
+        fn enumerated<T: serde::de::DeserializeOwned>(value: Option<&str>) -> Option<T> {
+            serde_json::from_value(serde_json::Value::String(value?.trim().to_owned())).ok()
+        }
+        let quality: Option<UsageQuality> = enumerated(header("x-gateway-usage-quality"));
+        let completeness: Option<UsageCompleteness> =
+            enumerated(header("x-gateway-usage-completeness"));
+        if input_tokens.is_none()
+            && output_tokens.is_none()
+            && audio_output_tokens.is_none()
+            && characters.is_none()
+            && quality.is_none()
+            && completeness.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens: None,
+            reasoning_tokens: None,
+            other_tokens: None,
+            images: None,
+            audio_input_tokens: None,
+            audio_output_tokens,
+            audio_seconds: None,
+            characters,
+            quality: quality.unwrap_or(UsageQuality::Unknown),
+            completeness: completeness.unwrap_or(UsageCompleteness::Unavailable),
+        })
+    }
+}
+
+/// Standard base64, padded or not; `None` on any other character.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// `response.started`: the first event of a stream.
@@ -650,4 +1266,379 @@ pub struct BatchList {
     pub data: Vec<Batch>,
     #[serde(default)]
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn string_content_is_unchanged() {
+        let message = Message::user("hi");
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            json!({"role": "user", "content": "hi"})
+        );
+    }
+
+    #[test]
+    fn parts_go_as_a_content_array() {
+        let message = Message::user_parts(vec![
+            ContentPart::text("What is this?"),
+            ContentPart::image("image/png", b"\x89PNG").detail(ImageDetail::Low),
+        ]);
+        let wire = json!({"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw==", "detail": "low"}},
+        ]});
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        let back: Message = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, message);
+    }
+
+    #[test]
+    fn image_without_detail_omits_it() {
+        let part = ContentPart::image_url("data:image/gif;base64,R0lG");
+        assert_eq!(
+            serde_json::to_value(&part).unwrap(),
+            json!({"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lG"}})
+        );
+        assert_eq!(
+            ContentPart::text("x").detail(ImageDetail::High),
+            ContentPart::text("x")
+        );
+    }
+
+    #[test]
+    fn data_url_base64_pads() {
+        assert_eq!(image_data_url("image/png", b""), "data:image/png;base64,");
+        assert_eq!(
+            image_data_url("image/png", b"f"),
+            "data:image/png;base64,Zg=="
+        );
+        assert_eq!(
+            image_data_url("image/png", b"fo"),
+            "data:image/png;base64,Zm8="
+        );
+        assert_eq!(
+            image_data_url("image/png", b"foo"),
+            "data:image/png;base64,Zm9v"
+        );
+        assert_eq!(
+            image_data_url("image/webp", &[0xff, 0xfe, 0xfd, 0x00]),
+            "data:image/webp;base64,//79AA=="
+        );
+    }
+
+    #[test]
+    fn image_request_sends_only_set_options() {
+        let request = ImageGenerationRequest::new("image-default", "A lighthouse");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"model": "image-default", "prompt": "A lighthouse"})
+        );
+        let request = request
+            .n(2)
+            .size("1024x1024")
+            .quality("high")
+            .output_format(ImageOutputFormat::Webp)
+            .user("user-42");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"model": "image-default", "prompt": "A lighthouse", "n": 2,
+                   "size": "1024x1024", "quality": "high", "output_format": "webp",
+                   "user": "user-42"})
+        );
+    }
+
+    #[test]
+    fn generated_image_decodes_its_bytes() {
+        for bytes in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            &[0xff, 0xfe, 0xfd, 0x00],
+        ] {
+            let url = image_data_url("image/png", bytes);
+            let b64 = url.trim_start_matches("data:image/png;base64,");
+            let image: GeneratedImage = serde_json::from_value(json!({"b64_json": b64})).unwrap();
+            assert_eq!(image.bytes().unwrap(), bytes);
+            assert_eq!(image.revised_prompt, None);
+        }
+        let unpadded: GeneratedImage = serde_json::from_value(json!({"b64_json": "Zm8"})).unwrap();
+        assert_eq!(unpadded.bytes().unwrap(), b"fo");
+        for bad in ["Zm9v!", "Z", "Zm9-"] {
+            let image: GeneratedImage = serde_json::from_value(json!({"b64_json": bad})).unwrap();
+            assert!(
+                matches!(image.bytes(), Err(crate::Error::Decode(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_response_reads_usage_images() {
+        let response: ImageGenerationResponse = serde_json::from_value(json!({
+            "created": 1764547200, "model": "image-default",
+            "data": [{"b64_json": "iVBORw0KGgo=", "revised_prompt": "A lighthouse at dusk"}],
+            "usage": {"input_tokens": null, "output_tokens": null, "images": 1,
+                      "quality": "exact", "completeness": "complete", "future": true},
+            "future": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            response.data[0].revised_prompt.as_deref(),
+            Some("A lighthouse at dusk")
+        );
+        assert_eq!(response.data[0].bytes().unwrap(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(response.usage.unwrap().images, Some(1));
+    }
+
+    #[test]
+    fn usage_without_images_omits_it() {
+        let usage: Usage = serde_json::from_value(json!({
+            "input_tokens": 3, "quality": "exact", "completeness": "complete"
+        }))
+        .unwrap();
+        assert_eq!(usage.images, None);
+        assert!(
+            serde_json::to_value(&usage)
+                .unwrap()
+                .get("images")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn null_and_absent_content_read_as_empty() {
+        let message: Message =
+            serde_json::from_value(json!({"role": "assistant", "content": null})).unwrap();
+        assert_eq!(message.content, "");
+        assert!(message.content_parts.is_empty());
+        let message: Message = serde_json::from_value(json!({"role": "assistant"})).unwrap();
+        assert_eq!(message.content, "");
+    }
+
+    #[test]
+    fn audio_part_base64_encodes_the_clip() {
+        let message = Message::user_parts(vec![
+            ContentPart::text("What does the speaker ask?"),
+            ContentPart::audio(AudioFormat::Wav, b"RIFF\x00\xff"),
+            ContentPart::input_audio("SUQz", AudioFormat::Mp3),
+        ]);
+        let wire = json!({"role": "user", "content": [
+            {"type": "text", "text": "What does the speaker ask?"},
+            {"type": "input_audio", "input_audio": {"data": "UklGRgD/", "format": "wav"}},
+            {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}}
+        ]});
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Message>(wire).unwrap(), message);
+        assert_eq!(
+            ContentPart::audio(AudioFormat::Wav, b"x").detail(ImageDetail::High),
+            ContentPart::input_audio("eA==", AudioFormat::Wav)
+        );
+    }
+
+    /// The form split at `boundary`: each part's head and bytes.
+    fn form_parts(body: &[u8], boundary: &str) -> Vec<(String, Vec<u8>)> {
+        let delimiter = format!("\r\n--{boundary}");
+        let body = [b"\r\n".as_slice(), body].concat();
+        let mut parts = Vec::new();
+        let mut rest = &body[..];
+        loop {
+            let at = rest
+                .windows(delimiter.len())
+                .position(|window| window == delimiter.as_bytes())
+                .unwrap();
+            if at > 0 || !parts.is_empty() {
+                let part = &rest[..at];
+                let split = part.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                parts.push((
+                    String::from_utf8(part[2..split].to_vec()).unwrap(),
+                    part[split + 4..].to_vec(),
+                ));
+            }
+            rest = &rest[at + delimiter.len()..];
+            if rest == b"--\r\n" {
+                return parts;
+            }
+        }
+    }
+
+    #[test]
+    fn transcription_form_sends_fields_and_the_clip_intact() {
+        let clip: Vec<u8> = (0..=255u8).chain(*b"\r\n--\r\n").collect();
+        let request =
+            TranscriptionRequest::new("transcribe-default", clip.clone(), "a\"b\r\nc é.wav")
+                .language("en")
+                .prompt("Gateway")
+                .temperature(0.5)
+                .user("user-42");
+        let (content_type, body) = request.form(|| "B0".to_owned());
+        assert_eq!(content_type, "multipart/form-data; boundary=B0");
+        let parts = form_parts(&body, "B0");
+        let fields: Vec<_> = parts[..parts.len() - 1]
+            .iter()
+            .map(|(head, value)| (head.as_str(), String::from_utf8(value.clone()).unwrap()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "Content-Disposition: form-data; name=\"model\"",
+                    "transcribe-default".into()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"language\"",
+                    "en".into()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"prompt\"",
+                    "Gateway".into()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"temperature\"",
+                    "0.5".into()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"user\"",
+                    "user-42".into()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"response_format\"",
+                    "json".into()
+                ),
+            ]
+        );
+        let (head, bytes) = parts.last().unwrap();
+        assert_eq!(
+            head,
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a%22b%0D%0Ac é.wav\"\r\n\
+             Content-Type: application/octet-stream"
+        );
+        assert_eq!(bytes, &clip);
+    }
+
+    #[test]
+    fn transcription_form_defaults_and_numbers() {
+        let request = TranscriptionRequest::new("m", Vec::new(), "");
+        let (_, body) = request.form(|| "B".to_owned());
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("filename=\"audio\""), "{text}");
+        assert!(!text.contains("temperature"), "{text}");
+        for (temperature, wire) in [(0.0, "0"), (1.0, "1"), (0.25, "0.25"), (1e-7, "0.0000001")] {
+            let (_, body) = request
+                .clone()
+                .temperature(temperature)
+                .form(|| "B".to_owned());
+            let needle = format!("name=\"temperature\"\r\n\r\n{wire}\r\n");
+            assert!(String::from_utf8(body).unwrap().contains(&needle), "{wire}");
+        }
+    }
+
+    #[test]
+    fn transcription_boundary_never_occurs_in_the_form() {
+        let request = TranscriptionRequest::new("m", b"xx--B1yy".to_vec(), "B2.wav").prompt("B3");
+        let mut candidates = ["B1", "B2", "B3", "B4"].into_iter();
+        let (content_type, _) = request.form(|| candidates.next().unwrap().to_owned());
+        assert_eq!(content_type, "multipart/form-data; boundary=B4");
+        let (first, second) = (random_boundary(), random_boundary());
+        assert_ne!(first, second);
+        assert_eq!(first.len(), "----gateway-".len() + 32);
+        assert!(first.starts_with("----gateway-"));
+    }
+
+    #[test]
+    fn speech_request_sends_only_set_options() {
+        let request = SpeechRequest::new("speech-default", "Hello.", "alloy");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"model": "speech-default", "input": "Hello.", "voice": "alloy"})
+        );
+        let request = request
+            .instructions("Calm.")
+            .speed(0.75)
+            .response_format(SpeechFormat::Pcm)
+            .user("user-42");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"model": "speech-default", "input": "Hello.", "voice": "alloy",
+                   "instructions": "Calm.", "speed": 0.75, "response_format": "pcm",
+                   "user": "user-42"})
+        );
+    }
+
+    #[test]
+    fn speech_usage_reads_the_headers_sent() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| *value)
+            }
+        };
+        assert_eq!(Usage::from_headers(lookup(&[])), None);
+        assert_eq!(
+            Usage::from_headers(lookup(&[
+                ("x-gateway-usage-characters", "x"),
+                ("x-gateway-usage-quality", "perfect")
+            ])),
+            None
+        );
+        let usage = Usage::from_headers(lookup(&[
+            ("x-gateway-usage-characters", "13"),
+            ("x-gateway-usage-input-tokens", "-1"),
+            ("x-gateway-usage-quality", "estimated"),
+            ("x-gateway-usage-completeness", "partial"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&usage).unwrap(),
+            json!({"input_tokens": null, "output_tokens": null, "cached_input_tokens": null,
+                   "reasoning_tokens": null, "other_tokens": null, "characters": 13,
+                   "quality": "estimated", "completeness": "partial"})
+        );
+        let usage = Usage::from_headers(lookup(&[
+            ("x-gateway-usage-input-tokens", "9"),
+            ("x-gateway-usage-output-tokens", "420"),
+            ("x-gateway-usage-audio-output-tokens", "400"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.audio_output_tokens
+            ),
+            (Some(9), Some(420), Some(400))
+        );
+        assert_eq!(usage.quality, UsageQuality::Unknown);
+        assert_eq!(usage.completeness, UsageCompleteness::Unavailable);
+    }
+
+    #[test]
+    fn usage_reads_audio_counters() {
+        let response: TranscriptionResponse = serde_json::from_value(json!({
+            "text": "Hello.",
+            "usage": {"input_tokens": 40, "audio_input_tokens": 38, "audio_seconds": 3,
+                      "quality": "exact", "completeness": "complete"}
+        }))
+        .unwrap();
+        let usage = response.usage.unwrap();
+        assert_eq!(
+            (
+                usage.audio_input_tokens,
+                usage.audio_seconds,
+                usage.characters
+            ),
+            (Some(38), Some(3), None)
+        );
+        let response: TranscriptionResponse =
+            serde_json::from_value(json!({"text": "", "usage": null})).unwrap();
+        assert_eq!(response.usage, None);
+    }
 }

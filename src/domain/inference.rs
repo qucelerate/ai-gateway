@@ -9,6 +9,8 @@ use serde_json::{Map, Value};
 use std::{collections::HashSet, fmt, time::Duration};
 use uuid::Uuid;
 
+use super::media::{AudioInput, ImageInput};
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct CorrelationId(pub Uuid);
 
@@ -166,6 +168,12 @@ pub struct ChatMessage {
     /// name, and its arguments are a JSON object as text. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// The content in order, where it carries more than text (D-036): text,
+    /// images and audio clips (D-038). Empty for a text message, whose text is `content`. When
+    /// set, `content` is the parts' text joined, for what reads only text
+    /// (byte bounds, traces); adapters send the parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ContentPart>,
 }
 
 impl ChatMessage {
@@ -177,6 +185,88 @@ impl ChatMessage {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// The message's images, in order.
+    pub fn images(&self) -> impl Iterator<Item = &ImageInput> {
+        self.parts.iter().filter_map(|part| match part {
+            ContentPart::Image(image) => Some(image),
+            ContentPart::Text(_) | ContentPart::Audio(_) => None,
+        })
+    }
+
+    /// The message's audio clips, in order (D-038).
+    pub fn audio(&self) -> impl Iterator<Item = &AudioInput> {
+        self.parts.iter().filter_map(|part| match part {
+            ContentPart::Audio(audio) => Some(audio),
+            ContentPart::Text(_) | ContentPart::Image(_) => None,
+        })
+    }
+
+    /// The content as parts: the parts where set, else the text as one
+    /// part (none when the text is empty).
+    pub fn content_parts(&self) -> Vec<ContentPart> {
+        if !self.parts.is_empty() {
+            self.parts.clone()
+        } else if self.content.is_empty() {
+            Vec::new()
+        } else {
+            vec![ContentPart::Text(self.content.clone())]
+        }
+    }
+}
+
+/// One part of a message's content (D-036, D-038).
+#[derive(Clone, Eq, PartialEq)]
+pub enum ContentPart {
+    Text(String),
+    Image(ImageInput),
+    /// An audio clip (`input_audio`), WAV or MP3 (D-038).
+    Audio(AudioInput),
+}
+
+/// A part as stored (batch staging): tagged by its type.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StoredPart {
+    Text { text: String },
+    Image { image: ImageInput },
+    Audio { audio: AudioInput },
+}
+
+impl Serialize for ContentPart {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => StoredPart::Text { text: text.clone() },
+            Self::Image(image) => StoredPart::Image {
+                image: image.clone(),
+            },
+            Self::Audio(audio) => StoredPart::Audio {
+                audio: audio.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentPart {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match StoredPart::deserialize(deserializer)? {
+            StoredPart::Text { text } => Self::Text(text),
+            StoredPart::Image { image } => Self::Image(image),
+            StoredPart::Audio { audio } => Self::Audio(audio),
+        })
+    }
+}
+
+impl fmt::Debug for ContentPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f.write_str("Text(REDACTED)"),
+            Self::Image(image) => f.debug_tuple("Image").field(image).finish(),
+            Self::Audio(audio) => f.debug_tuple("Audio").field(audio).finish(),
         }
     }
 }
@@ -189,6 +279,7 @@ impl fmt::Debug for ChatMessage {
             .field("name", &self.name)
             .field("tool_call_id", &self.tool_call_id)
             .field("tool_calls", &self.tool_calls)
+            .field("parts", &self.parts)
             .finish()
     }
 }
@@ -269,6 +360,41 @@ impl ChatRequest {
                 .messages
                 .iter()
                 .any(|message| message.role == ChatRole::Tool || !message.tool_calls.is_empty())
+    }
+
+    /// Whether any message carries an image: only a deployment that takes
+    /// images can serve it (D-036).
+    pub fn uses_images(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.images().next().is_some())
+    }
+
+    /// Whether any message carries an audio clip: only a deployment that
+    /// takes audio can serve it (D-038).
+    pub fn uses_audio(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.audio().next().is_some())
+    }
+
+    /// The input tokens the request's audio clips may count, at most
+    /// (D-038).
+    pub fn audio_token_bound(&self) -> u64 {
+        self.messages
+            .iter()
+            .flat_map(ChatMessage::audio)
+            .map(AudioInput::token_bound)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The input tokens the request's images may count, at most (D-036).
+    pub fn image_token_bound(&self) -> u64 {
+        self.messages
+            .iter()
+            .flat_map(ChatMessage::images)
+            .map(ImageInput::token_bound)
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -464,6 +590,35 @@ pub struct Usage {
     other_tokens: Option<TokenCounter>,
     quality: UsageQuality,
     completeness: UsageCompleteness,
+    /// The images an image generation call returned (D-037); absent for
+    /// every other operation, and left out of the serialized form when
+    /// absent, so other usage keeps its fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<TokenCounter>,
+    /// Audio counters (D-038), each absent unless reported and left out of
+    /// the serialized form when absent, so other usage keeps its
+    /// fingerprint. See [`AudioCounters`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_input_tokens: Option<TokenCounter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_output_tokens: Option<TokenCounter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_seconds: Option<TokenCounter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    characters: Option<TokenCounter>,
+}
+
+/// A call's audio counters (D-038). Audio input and output tokens are the
+/// part of the input and output tokens that was audio, where the provider
+/// tells them apart; seconds are the audio a transcription heard and
+/// characters the text speech spoke, which per-second and per-character
+/// prices charge.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AudioCounters {
+    pub input_tokens: Option<TokenCounter>,
+    pub output_tokens: Option<TokenCounter>,
+    pub seconds: Option<TokenCounter>,
+    pub characters: Option<TokenCounter>,
 }
 
 impl<'de> Deserialize<'de> for Usage {
@@ -480,6 +635,16 @@ impl<'de> Deserialize<'de> for Usage {
             other_tokens: Option<TokenCounter>,
             quality: UsageQuality,
             completeness: UsageCompleteness,
+            #[serde(default)]
+            images: Option<TokenCounter>,
+            #[serde(default)]
+            audio_input_tokens: Option<TokenCounter>,
+            #[serde(default)]
+            audio_output_tokens: Option<TokenCounter>,
+            #[serde(default)]
+            audio_seconds: Option<TokenCounter>,
+            #[serde(default)]
+            characters: Option<TokenCounter>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let usage = Self::from_counters(
@@ -489,13 +654,23 @@ impl<'de> Deserialize<'de> for Usage {
             wire.reasoning_tokens,
             wire.other_tokens,
             wire.completeness,
-        );
+        )
+        .with_images(wire.images)
+        .with_audio(AudioCounters {
+            input_tokens: wire.audio_input_tokens,
+            output_tokens: wire.audio_output_tokens,
+            seconds: wire.audio_seconds,
+            characters: wire.characters,
+        });
         if usage.quality != wire.quality || usage.completeness != wire.completeness {
             return Err(serde::de::Error::custom(
                 "usage quality or completeness is inconsistent",
             ));
         }
+        // Complete usage counts its tokens, or its units: images (D-037),
+        // seconds or characters (D-038).
         if usage.completeness == UsageCompleteness::Complete
+            && !usage.counts_units()
             && [usage.input_tokens, usage.output_tokens]
                 .iter()
                 .any(Option::is_none)
@@ -508,6 +683,23 @@ impl<'de> Deserialize<'de> for Usage {
     }
 }
 
+/// The quality of usage made of `counters`: unknown if any is unknown (or
+/// none is present), else estimated if any is, else exact.
+fn quality_of(counters: &[Option<TokenCounter>]) -> UsageQuality {
+    counters.iter().flatten().map(TokenCounter::quality).fold(
+        if counters.iter().all(Option::is_none) {
+            UsageQuality::Unknown
+        } else {
+            UsageQuality::Exact
+        },
+        |quality, next| match (quality, next) {
+            (UsageQuality::Unknown, _) | (_, UsageQuality::Unknown) => UsageQuality::Unknown,
+            (UsageQuality::Estimated, _) | (_, UsageQuality::Estimated) => UsageQuality::Estimated,
+            _ => UsageQuality::Exact,
+        },
+    )
+}
+
 impl Usage {
     fn from_counters(
         input_tokens: Option<TokenCounter>,
@@ -517,27 +709,13 @@ impl Usage {
         other_tokens: Option<TokenCounter>,
         completeness: UsageCompleteness,
     ) -> Self {
-        let counters = [
+        let quality = quality_of(&[
             input_tokens,
             output_tokens,
             cached_input_tokens,
             reasoning_tokens,
             other_tokens,
-        ];
-        let quality = counters.iter().flatten().map(TokenCounter::quality).fold(
-            if counters.iter().all(Option::is_none) {
-                UsageQuality::Unknown
-            } else {
-                UsageQuality::Exact
-            },
-            |quality, next| match (quality, next) {
-                (UsageQuality::Unknown, _) | (_, UsageQuality::Unknown) => UsageQuality::Unknown,
-                (UsageQuality::Estimated, _) | (_, UsageQuality::Estimated) => {
-                    UsageQuality::Estimated
-                }
-                _ => UsageQuality::Exact,
-            },
-        );
+        ]);
         Self {
             input_tokens,
             output_tokens,
@@ -546,7 +724,125 @@ impl Usage {
             other_tokens,
             quality,
             completeness,
+            images: None,
+            audio_input_tokens: None,
+            audio_output_tokens: None,
+            audio_seconds: None,
+            characters: None,
         }
+    }
+
+    /// The usage's quality: its counters' together.
+    fn requalify(mut self) -> Self {
+        self.quality = quality_of(&[
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_input_tokens,
+            self.reasoning_tokens,
+            self.other_tokens,
+            self.images,
+            self.audio_input_tokens,
+            self.audio_output_tokens,
+            self.audio_seconds,
+            self.characters,
+        ]);
+        self
+    }
+
+    /// The same usage with `images` counted, its quality taking theirs.
+    fn with_images(mut self, images: Option<TokenCounter>) -> Self {
+        self.images = images;
+        self.requalify()
+    }
+
+    /// The same usage with `audio` counted (D-038), its quality taking
+    /// theirs. Counters already set and absent from `audio` are kept.
+    pub fn with_audio(mut self, audio: AudioCounters) -> Self {
+        self.audio_input_tokens = audio.input_tokens.or(self.audio_input_tokens);
+        self.audio_output_tokens = audio.output_tokens.or(self.audio_output_tokens);
+        self.audio_seconds = audio.seconds.or(self.audio_seconds);
+        self.characters = audio.characters.or(self.characters);
+        self.requalify()
+    }
+
+    /// The same usage, partial (D-038): a transcription or speech call
+    /// priced by tokens whose provider reported none cannot settle, and is
+    /// left for reconciliation with its hold, not charged nothing.
+    pub fn without_tokens_partial(mut self) -> Self {
+        if self.input_tokens.is_none() && self.output_tokens.is_none() {
+            self.completeness = UsageCompleteness::Partial;
+        }
+        self
+    }
+
+    /// Whether the usage counts units other than tokens (images, seconds or
+    /// characters), which complete usage may count instead of tokens.
+    fn counts_units(&self) -> bool {
+        self.images.is_some() || self.audio_seconds.is_some() || self.characters.is_some()
+    }
+
+    /// Usage of a transcription or speech call (D-038): the tokens the
+    /// provider reports, where it reports them, and `audio`. Whisper and
+    /// `tts-1` report no tokens and are priced by the second and the
+    /// character, which the gateway measures; the token-priced models
+    /// report their tokens and audio tokens.
+    pub fn audio(
+        input_tokens: Option<TokenCounter>,
+        output_tokens: Option<TokenCounter>,
+        audio: AudioCounters,
+    ) -> Self {
+        Self::from_counters(
+            input_tokens,
+            output_tokens,
+            None,
+            None,
+            None,
+            UsageCompleteness::Complete,
+        )
+        .with_audio(audio)
+    }
+
+    /// The audio part of the input tokens (D-038).
+    pub fn audio_input_tokens(&self) -> Option<TokenCounter> {
+        self.audio_input_tokens
+    }
+    /// The audio part of the output tokens (D-038).
+    pub fn audio_output_tokens(&self) -> Option<TokenCounter> {
+        self.audio_output_tokens
+    }
+    /// Seconds of audio a transcription heard (D-038).
+    pub fn audio_seconds(&self) -> Option<TokenCounter> {
+        self.audio_seconds
+    }
+    /// Characters a speech call spoke (D-038).
+    pub fn characters(&self) -> Option<TokenCounter> {
+        self.characters
+    }
+
+    /// Usage of an image generation call (D-037): the `images` it returned
+    /// and the tokens the provider reports, where it reports them. Imagen,
+    /// Bedrock's image models and DALL·E report none, and are priced per
+    /// image; `gpt-image-1` and Gemini's image models report text input and
+    /// image output tokens.
+    pub fn images(
+        images: u64,
+        input_tokens: Option<TokenCounter>,
+        output_tokens: Option<TokenCounter>,
+    ) -> Self {
+        Self::from_counters(
+            input_tokens,
+            output_tokens,
+            None,
+            None,
+            None,
+            UsageCompleteness::Complete,
+        )
+        .with_images(Some(TokenCounter::exact(images)))
+    }
+
+    /// The images an image generation call returned (D-037).
+    pub fn image_count(&self) -> Option<TokenCounter> {
+        self.images
     }
 
     pub fn unavailable() -> Self {
@@ -871,6 +1167,11 @@ pub enum ResponseError {
     InvalidIndices,
     EmptyVector,
     NonFiniteVector,
+    /// An image generation response without images, or with one whose data
+    /// is not base64 (D-037).
+    InvalidImage,
+    /// A speech response without audio (D-038).
+    InvalidAudio,
 }
 impl fmt::Display for ResponseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1297,7 +1598,7 @@ mod stream_validation_tests {
             http_status: None,
             provider_code: None,
             retry_after: None,
-            partial_usage: Some(complete_usage),
+            partial_usage: Some(Box::new(complete_usage)),
             not_sent: false,
         };
         assert_eq!(
@@ -1348,7 +1649,8 @@ pub struct ProviderError {
     http_status: Option<u16>,
     provider_code: Option<String>,
     retry_after: Option<Duration>,
-    partial_usage: Option<Usage>,
+    /// Boxed: usage is large, and errors travel in every result.
+    partial_usage: Option<Box<Usage>>,
     /// The request provably never reached the provider (the connection was
     /// never established), so trying again cannot run it twice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1380,7 +1682,7 @@ impl<'de> Deserialize<'de> for ProviderError {
             http_status: wire.http_status,
             provider_code: wire.provider_code,
             retry_after: wire.retry_after,
-            partial_usage: wire.partial_usage,
+            partial_usage: wire.partial_usage.map(Box::new),
             not_sent: wire.not_sent,
         };
         error.validate().map_err(serde::de::Error::custom)?;
@@ -1422,7 +1724,7 @@ impl ProviderError {
         if usage.completeness() != UsageCompleteness::Partial {
             return Err(UsageError::InvalidErrorUsage);
         }
-        self.partial_usage = Some(usage);
+        self.partial_usage = Some(Box::new(usage));
         Ok(self)
     }
     pub fn from_parts(
@@ -1441,7 +1743,7 @@ impl ProviderError {
             http_status,
             provider_code,
             retry_after,
-            partial_usage,
+            partial_usage: partial_usage.map(Box::new),
             not_sent: false,
         };
         error.validate()?;
@@ -1477,7 +1779,7 @@ impl ProviderError {
         self.retry_after
     }
     pub fn partial_usage(&self) -> Option<Usage> {
-        self.partial_usage
+        self.partial_usage.as_deref().copied()
     }
     pub fn validate(&self) -> Result<(), UsageError> {
         if self
@@ -1644,6 +1946,530 @@ impl fmt::Debug for EmbeddingResponse {
                 "data",
                 &format_args!("[{} vectors redacted]", self.data.len()),
             )
+            .field("usage", &self.usage)
+            .finish()
+    }
+}
+
+/// The file format generated images come back in (D-037).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "png" => Some(Self::Png),
+            "jpeg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            _ => None,
+        }
+    }
+
+    /// The format's media type (`image/png`, ...).
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+}
+
+/// An image generation request as a client sends it (D-037): the size and
+/// quality as asked for, either or both left to the route's default.
+#[derive(Clone, Debug)]
+pub struct ImageRequest {
+    pub prompt: String,
+    pub n: u32,
+    pub size: Option<String>,
+    pub quality: Option<String>,
+    pub output_format: ImageFormat,
+}
+
+/// An image generation request (D-037). The size and quality are the ones
+/// the route's options resolved the request to, in the provider's terms, so
+/// every deployment the request may reach is sent the same. As for
+/// embeddings, the model is the context's deployment's.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ImageGenerationRequest {
+    pub prompt: String,
+    /// How many images, 1 to 4.
+    pub n: u32,
+    pub size: String,
+    pub quality: String,
+    pub output_format: ImageFormat,
+}
+
+impl fmt::Debug for ImageGenerationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageGenerationRequest")
+            .field(
+                "prompt",
+                &format_args!("[{} bytes redacted]", self.prompt.len()),
+            )
+            .field("n", &self.n)
+            .field("size", &self.size)
+            .field("quality", &self.quality)
+            .field("output_format", &self.output_format)
+            .finish()
+    }
+}
+
+/// One generated image (D-037): its base64 data as the provider returned it
+/// (the response carries it on as is), and what the gateway read from the
+/// decoded bytes for traces, which never keep the data: the type and size
+/// when the bytes are a PNG, JPEG, GIF or WebP whole in its structure
+/// (`media::sniff`), the byte count and SHA-256 always.
+#[derive(Clone, PartialEq)]
+pub struct GeneratedImage {
+    b64_json: String,
+    media_type: Option<super::media::ImageMediaType>,
+    bytes: u64,
+    width: u32,
+    height: u32,
+    sha256: [u8; 32],
+    revised_prompt: Option<String>,
+}
+
+impl GeneratedImage {
+    /// An image from its standard base64 data. Data that does not decode,
+    /// or decodes to nothing, is refused.
+    pub fn from_base64(
+        b64_json: String,
+        revised_prompt: Option<String>,
+    ) -> Result<Self, ResponseError> {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(b64_json.as_bytes())
+            .map_err(|_| ResponseError::InvalidImage)?;
+        if data.is_empty() {
+            return Err(ResponseError::InvalidImage);
+        }
+        let sniffed = super::media::sniff(&data);
+        Ok(Self {
+            media_type: sniffed.map(|(media_type, _, _)| media_type),
+            bytes: data.len() as u64,
+            width: sniffed.map_or(0, |(_, width, _)| width),
+            height: sniffed.map_or(0, |(_, _, height)| height),
+            sha256: sha2::Sha256::digest(&data).into(),
+            b64_json,
+            revised_prompt: revised_prompt.filter(|prompt| !prompt.is_empty()),
+        })
+    }
+
+    pub fn b64_json(&self) -> &str {
+        &self.b64_json
+    }
+    /// The type the bytes are, if the gateway could read them.
+    pub fn media_type(&self) -> Option<super::media::ImageMediaType> {
+        self.media_type
+    }
+    /// The decoded size, in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    /// Width and height in pixels; zero where the bytes could not be read.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn sha256_hex(&self) -> String {
+        self.sha256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+    /// The prompt the provider drew from, where it rewrote the request's
+    /// (DALL·E 3).
+    pub fn revised_prompt(&self) -> Option<&str> {
+        self.revised_prompt.as_deref()
+    }
+}
+
+impl fmt::Debug for GeneratedImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedImage")
+            .field("media_type", &self.media_type)
+            .field("bytes", &self.bytes)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+/// An image generation response (D-037).
+#[derive(Clone, PartialEq)]
+pub struct ImageGenerationResponse {
+    provider_request_id: Option<String>,
+    model: String,
+    /// When the provider made the images, in Unix seconds (the provider's
+    /// `created`, or the time the response arrived).
+    created: i64,
+    images: Vec<GeneratedImage>,
+    usage: Option<UsageSnapshot>,
+}
+
+impl ImageGenerationResponse {
+    pub fn new(
+        provider_request_id: Option<String>,
+        model: String,
+        created: i64,
+        images: Vec<GeneratedImage>,
+        usage: Option<UsageSnapshot>,
+    ) -> Result<Self, ResponseError> {
+        if model.trim().is_empty() {
+            return Err(ResponseError::EmptyModel);
+        }
+        if images.is_empty() {
+            return Err(ResponseError::InvalidImage);
+        }
+        if usage
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.finality() != UsageFinality::Final)
+        {
+            return Err(ResponseError::UsageMustBeFinal);
+        }
+        Ok(Self {
+            provider_request_id,
+            model,
+            created,
+            images,
+            usage,
+        })
+    }
+    pub fn provider_request_id(&self) -> Option<&str> {
+        self.provider_request_id.as_deref()
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn created(&self) -> i64 {
+        self.created
+    }
+    pub fn images(&self) -> &[GeneratedImage] {
+        &self.images
+    }
+    pub fn usage(&self) -> Option<UsageSnapshot> {
+        self.usage
+    }
+}
+
+impl fmt::Debug for ImageGenerationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageGenerationResponse")
+            .field("model", &self.model)
+            .field("images", &self.images)
+            .field("usage", &self.usage)
+            .finish()
+    }
+}
+
+/// A transcription request (D-038): the clip, checked and measured, and
+/// what the client asked for. As for embeddings, the model is the context's
+/// deployment's. The provider is always asked for JSON; a client asking for
+/// `text` gets the transcript as plain text from the gateway.
+#[derive(Clone, PartialEq)]
+pub struct TranscriptionRequest {
+    pub audio: AudioInput,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub temperature: Option<f32>,
+}
+
+impl TranscriptionRequest {
+    /// The file name the clip is sent under: `audio` and its format's
+    /// extension, which OpenAI reads the format from.
+    pub fn file_name(&self) -> String {
+        format!("audio.{}", self.audio.format().as_str())
+    }
+}
+
+impl fmt::Debug for TranscriptionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionRequest")
+            .field("audio", &self.audio)
+            .field("language", &self.language)
+            .field("prompt", &self.prompt.as_ref().map(|_| "REDACTED"))
+            .field("temperature", &self.temperature)
+            .finish()
+    }
+}
+
+/// A transcription response (D-038): the transcript and usage.
+#[derive(Clone, PartialEq)]
+pub struct TranscriptionResponse {
+    provider_request_id: Option<String>,
+    model: String,
+    text: String,
+    usage: Option<UsageSnapshot>,
+}
+
+impl TranscriptionResponse {
+    pub fn new(
+        provider_request_id: Option<String>,
+        model: String,
+        text: String,
+        usage: Option<UsageSnapshot>,
+    ) -> Result<Self, ResponseError> {
+        if model.trim().is_empty() {
+            return Err(ResponseError::EmptyModel);
+        }
+        if usage
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.finality() != UsageFinality::Final)
+        {
+            return Err(ResponseError::UsageMustBeFinal);
+        }
+        Ok(Self {
+            provider_request_id,
+            model,
+            text,
+            usage,
+        })
+    }
+    pub fn provider_request_id(&self) -> Option<&str> {
+        self.provider_request_id.as_deref()
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn usage(&self) -> Option<UsageSnapshot> {
+        self.usage
+    }
+    /// The same response with `usage`, as the gateway completed it (the
+    /// seconds it measured where the provider reported none).
+    pub fn with_usage(mut self, usage: Option<UsageSnapshot>) -> Self {
+        self.usage = usage;
+        self
+    }
+}
+
+impl fmt::Debug for TranscriptionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionResponse")
+            .field("model", &self.model)
+            .field(
+                "text",
+                &format_args!("[{} bytes redacted]", self.text.len()),
+            )
+            .field("usage", &self.usage)
+            .finish()
+    }
+}
+
+/// The audio format speech is returned in (D-038).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechFormat {
+    #[default]
+    Mp3,
+    Opus,
+    Aac,
+    Flac,
+    Wav,
+    /// Raw 16-bit little-endian mono samples at 24 kHz, no header.
+    Pcm,
+}
+
+impl SpeechFormat {
+    pub const ALL: [Self; 6] = [
+        Self::Mp3,
+        Self::Opus,
+        Self::Aac,
+        Self::Flac,
+        Self::Wav,
+        Self::Pcm,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Opus => "opus",
+            Self::Aac => "aac",
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::Pcm => "pcm",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|format| format.as_str() == value)
+    }
+
+    /// The response's `Content-Type`. Opus comes in an Ogg container.
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::Mp3 => "audio/mpeg",
+            Self::Opus => "audio/ogg",
+            Self::Aac => "audio/aac",
+            Self::Flac => "audio/flac",
+            Self::Wav => "audio/wav",
+            Self::Pcm => "audio/pcm",
+        }
+    }
+}
+
+/// The sample rate of speech returned as `pcm` (and of Gemini's speech,
+/// whatever the format): 24 kHz, 16-bit, mono.
+pub const SPEECH_PCM_SAMPLE_RATE: u32 = 24_000;
+
+/// A speech request (D-038): text to speak, in a voice and format. As for
+/// embeddings, the model is the context's deployment's.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct SpeechRequest {
+    pub input: String,
+    pub voice: String,
+    pub instructions: Option<String>,
+    pub speed: Option<f32>,
+    pub response_format: SpeechFormat,
+    /// Whether the deployment serving this attempt is priced by the
+    /// character (`tts-1`-like), set per attempt from its price: such a
+    /// model returns the audio alone and is never asked to stream for its
+    /// tokens. Not part of the public request.
+    pub priced_by_character: bool,
+}
+
+impl SpeechRequest {
+    /// The characters spoken, as per-character prices count them.
+    pub fn characters(&self) -> u64 {
+        self.input.chars().count() as u64
+    }
+}
+
+impl fmt::Debug for SpeechRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeechRequest")
+            .field(
+                "input",
+                &format_args!("[{} bytes redacted]", self.input.len()),
+            )
+            .field("voice", &self.voice)
+            .field(
+                "instructions",
+                &self.instructions.as_ref().map(|_| "REDACTED"),
+            )
+            .field("speed", &self.speed)
+            .field("response_format", &self.response_format)
+            .finish()
+    }
+}
+
+/// A speech response (D-038): the audio, in the format asked for, and what
+/// the gateway read from it for traces: its size, SHA-256 and, where the
+/// format says it, its duration.
+#[derive(Clone, PartialEq)]
+pub struct SpeechResponse {
+    provider_request_id: Option<String>,
+    model: String,
+    format: SpeechFormat,
+    audio: bytes::Bytes,
+    duration_ms: Option<u64>,
+    sha256: [u8; 32],
+    usage: Option<UsageSnapshot>,
+}
+
+impl SpeechResponse {
+    pub fn new(
+        provider_request_id: Option<String>,
+        model: String,
+        format: SpeechFormat,
+        audio: bytes::Bytes,
+        usage: Option<UsageSnapshot>,
+    ) -> Result<Self, ResponseError> {
+        use sha2::Digest as _;
+        if model.trim().is_empty() {
+            return Err(ResponseError::EmptyModel);
+        }
+        if audio.is_empty() {
+            return Err(ResponseError::InvalidAudio);
+        }
+        if usage
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.finality() != UsageFinality::Final)
+        {
+            return Err(ResponseError::UsageMustBeFinal);
+        }
+        let duration_ms = match format {
+            SpeechFormat::Pcm => Some(
+                (audio.len() as u64 / 2).saturating_mul(1000) / u64::from(SPEECH_PCM_SAMPLE_RATE),
+            ),
+            SpeechFormat::Aac => None,
+            _ => super::media::sniff_audio(&audio)
+                .filter(|(_, _, source)| *source == super::media::DurationSource::Container)
+                .map(|(_, duration, _)| duration),
+        };
+        Ok(Self {
+            provider_request_id,
+            model,
+            format,
+            sha256: sha2::Sha256::digest(&audio).into(),
+            audio,
+            duration_ms,
+            usage,
+        })
+    }
+    pub fn provider_request_id(&self) -> Option<&str> {
+        self.provider_request_id.as_deref()
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn format(&self) -> SpeechFormat {
+        self.format
+    }
+    pub fn audio(&self) -> &bytes::Bytes {
+        &self.audio
+    }
+    /// The audio's length, where its format says it (not AAC).
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+    pub fn sha256_hex(&self) -> String {
+        self.sha256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+    pub fn usage(&self) -> Option<UsageSnapshot> {
+        self.usage
+    }
+    /// The same response with `usage`, as the gateway completed it (the
+    /// characters it counted).
+    pub fn with_usage(mut self, usage: Option<UsageSnapshot>) -> Self {
+        self.usage = usage;
+        self
+    }
+}
+
+impl fmt::Debug for SpeechResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeechResponse")
+            .field("model", &self.model)
+            .field("format", &self.format)
+            .field("bytes", &self.audio.len())
+            .field("duration_ms", &self.duration_ms)
             .field("usage", &self.usage)
             .finish()
     }

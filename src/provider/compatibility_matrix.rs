@@ -24,8 +24,8 @@ use crate::{
         catalog::{CatalogOperation, ProviderFamily},
         inference::{
             ChatMessage, ChatRequest, ChatRole, CorrelationId, DeploymentModelReference,
-            EmbeddingRequest, InferenceContext, ProviderAttemptIdempotencyKey,
-            ProviderErrorCategory,
+            EmbeddingRequest, ImageFormat, ImageGenerationRequest, InferenceContext,
+            ProviderAttemptIdempotencyKey, ProviderErrorCategory,
         },
     },
     provider::InferenceProviderAdapter,
@@ -161,10 +161,11 @@ impl Provider {
 
 fn context(family: ProviderFamily, operation: CatalogOperation) -> InferenceContext {
     // Bedrock picks an embedding model's request body by its identifier.
-    let model = if family == ProviderFamily::Bedrock && operation == CatalogOperation::Embeddings {
-        "amazon.titan-embed-text-v2:0"
-    } else {
-        "model"
+    let model = match (family, operation) {
+        (ProviderFamily::Bedrock, CatalogOperation::Embeddings) => "amazon.titan-embed-text-v2:0",
+        // And an image model's by its identifier (D-037).
+        (ProviderFamily::Bedrock, CatalogOperation::ImageGeneration) => "amazon.nova-canvas-v1:0",
+        _ => "model",
     };
     InferenceContext::new(
         CorrelationId::new(),
@@ -175,6 +176,43 @@ fn context(family: ProviderFamily, operation: CatalogOperation) -> InferenceCont
     .with_provider_family(family.as_str())
 }
 
+fn image_request() -> ImageGenerationRequest {
+    ImageGenerationRequest {
+        prompt: "a lighthouse".to_owned(),
+        n: 1,
+        size: "1024x1024".to_owned(),
+        quality: "standard".to_owned(),
+        output_format: ImageFormat::Png,
+    }
+}
+
+/// A one-second clip (D-038).
+fn transcription_request() -> crate::domain::inference::TranscriptionRequest {
+    crate::domain::inference::TranscriptionRequest {
+        audio: crate::domain::media::AudioInput::new(
+            super::audio::wav_from_pcm(&[0; 48_000]),
+            None,
+        )
+        .unwrap(),
+        language: None,
+        prompt: None,
+        temperature: None,
+    }
+}
+
+/// Speech every family that speaks can serve: WAV, no speed or
+/// instructions.
+fn speech_request() -> crate::domain::inference::SpeechRequest {
+    crate::domain::inference::SpeechRequest {
+        input: "hello".to_owned(),
+        voice: "alloy".to_owned(),
+        instructions: None,
+        speed: None,
+        response_format: crate::domain::inference::SpeechFormat::Wav,
+        priced_by_character: false,
+    }
+}
+
 fn chat_request() -> ChatRequest {
     ChatRequest {
         messages: vec![ChatMessage {
@@ -183,6 +221,7 @@ fn chat_request() -> ChatRequest {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         }],
         temperature: None,
         max_tokens: Some(4),
@@ -206,6 +245,16 @@ async fn call(
             };
             adapter.embeddings(context, request).await.err()
         }
+        CatalogOperation::ImageGeneration => adapter
+            .generate_images(context, image_request())
+            .await
+            .err(),
+        CatalogOperation::Transcription => adapter
+            .transcribe(context, transcription_request())
+            .await
+            .err(),
+        CatalogOperation::Speech => adapter.speak(context, speech_request()).await.err(),
+        CatalogOperation::Realtime => adapter.connect_realtime(context).await.err(),
         // A batch is a provider job, not one adapter call (D-021).
         CatalogOperation::ChatBatch | CatalogOperation::EmbeddingsBatch => {
             unreachable!("batch operations are not single calls")
@@ -319,9 +368,8 @@ async fn gemini_on_agent_platform_serves_every_operation_and_lists_models() {
     };
     for operation in CatalogOperation::ALL
         .into_iter()
-        .filter(|operation| !operation.is_batch())
+        .filter(|operation| !operation.is_batch() && family.supports(*operation))
     {
-        assert!(family.supports(operation));
         let provider = Provider::start();
         let adapter = adapter_for(&provider);
         let error = match operation {
@@ -337,6 +385,16 @@ async fn gemini_on_agent_platform_serves_every_operation_and_lists_models() {
                 .embeddings(in_context("text-embedding-005"), embed())
                 .await
                 .err(),
+            CatalogOperation::ImageGeneration => adapter
+                .generate_images(in_context("imagen-4.0-generate-001"), image_request())
+                .await
+                .err(),
+            CatalogOperation::Speech => adapter
+                .speak(in_context("gemini-2.5-flash-preview-tts"), speech_request())
+                .await
+                .err(),
+            CatalogOperation::Transcription => unreachable!("Gemini does not transcribe"),
+            CatalogOperation::Realtime => unreachable!("Gemini Live is not served yet"),
             CatalogOperation::ChatBatch | CatalogOperation::EmbeddingsBatch => {
                 unreachable!("batch operations are not single calls")
             }

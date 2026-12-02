@@ -293,6 +293,7 @@ pub async fn check(
                 ((SELECT count(*) FROM gateway.accounting_reservation r
                   WHERE r.organization_id = p.organization_id AND r.batch_id IS NULL
                     AND r.state IN ('reserved', 'claimed')
+                    AND COALESCE(r.realtime_response, 0) = 0
                     AND (p.scope_kind = 'organization'
                          OR (p.scope_kind = 'team' AND r.team_id = p.team_id)
                          OR (p.scope_kind = 'service-account'
@@ -372,7 +373,7 @@ pub async fn check(
                      OR (p.scope_kind = 'service-account'
                          AND r.service_account_id = p.service_account_id)
                      OR (p.scope_kind = 'api-key' AND r.api_key_id = p.api_key_id))
-                AND r.created_at >= to_timestamp(clock.top - 60)
+                AND r.created_at >= to_timestamp(clock.top - 3900)
                 AND floor(extract(epoch FROM COALESCE(r.tokens_counted_at, r.created_at)))
                     >= clock.top - 60), 0)::BIGINT
          FROM gateway.rate_limit_policy p

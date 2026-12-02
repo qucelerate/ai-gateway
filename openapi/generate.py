@@ -18,7 +18,20 @@ PATHS = {
     "/api/inference/v1/chat/completions",
     "/api/inference/v1/chat/completions/stream",
     "/api/inference/v1/embeddings",
+    # Image generation (D-037): added to 1.0.0 compatibly.
+    "/api/inference/v1/images/generations",
+    # Audio (D-038): added to 1.0.0 compatibly.
+    "/api/inference/v1/audio/transcriptions",
+    "/api/inference/v1/audio/speech",
 }
+# Realtime voice (D-039): added to 1.0.0 compatibly. The session is a
+# WebSocket (a GET answered 101), and client secrets take no idempotency key.
+REALTIME_PATH = "/api/inference/v1/realtime"
+REALTIME_SECRETS_PATH = "/api/inference/v1/realtime/client_secrets"
+REALTIME_PATHS = {REALTIME_PATH, REALTIME_SECRETS_PATH}
+# The audio speech returns: its body is the audio, not JSON (D-038).
+SPEECH_PATH = "/api/inference/v1/audio/speech"
+SPEECH_CONTENT = {"audio/mpeg", "audio/ogg", "audio/aac", "audio/flac", "audio/wav", "audio/pcm"}
 # Files and batches (D-021): added to 1.0.0 compatibly.
 BATCH_PATHS = {
     "/api/inference/v1/files",
@@ -164,7 +177,10 @@ def _validate_schema(
         # Response schemas stay open so v1 can add fields compatibly, but the
         # checked-in examples and fixtures must name only documented fields:
         # an object schema without additionalProperties is treated as closed.
-        if schema.get("additionalProperties", False if closed else True) is False:
+        # A bare oneOf/anyOf wrapper names no properties and closes nothing.
+        describes_object = "properties" in schema or schema.get("type") == "object"
+        default = False if closed and describes_object else True
+        if schema.get("additionalProperties", default) is False:
             unknown = set(value) - set(properties)
             if unknown:
                 _fail(f"{path}: unknown properties {sorted(unknown)!r}")
@@ -322,16 +338,36 @@ def _check_examples(value: Any) -> None:
 
 def validate(document: dict, *, root: Path | None = None) -> None:
     assert document.get("openapi") == "3.1.0"
-    assert set(document.get("paths", {})) == PATHS | BATCH_PATHS
+    assert set(document.get("paths", {})) == PATHS | BATCH_PATHS | REALTIME_PATHS
     schemas = document["components"]["schemas"]
     responses = document["components"]["responses"]
-    for request_name in ("ChatRequest", "EmbeddingRequest"):
+    for request_name in (
+        "ChatRequest",
+        "EmbeddingRequest",
+        "ImageGenerationRequest",
+        "TranscriptionRequest",
+        "SpeechRequest",
+        "RealtimeClientSecretRequest",
+    ):
         model = schemas[request_name]["properties"]["model"]
         assert model == {"type": "string", "minLength": 1, "maxLength": 128}
     assert "WWW-Authenticate" in document["components"]["headers"]
     root = ROOT if root is None else Path(root)
 
     for path, item in document["paths"].items():
+        if path in REALTIME_PATHS:
+            method, = item
+            operation = item[method]
+            assert {"gatewayApiKey": []} in operation["security"]
+            assert operation["responses"]["401"]["$ref"] == "#/components/responses/Problem401"
+            assert operation["responses"]["404"]["$ref"] == "#/components/responses/Problem404"
+            if path == REALTIME_PATH:
+                assert method == "get"
+                assert "101" in operation["responses"]
+            else:
+                assert method == "post"
+                assert "application/json" in operation["responses"]["200"]["content"]
+            continue
         if path in BATCH_PATHS:
             for method, operation in item.items():
                 assert method in {"get", "post"}
@@ -380,6 +416,9 @@ def validate(document: dict, *, root: Path | None = None) -> None:
                 _fail("SSE response example must link a fixture with x-fixture")
             for fixture_path in fixture_paths:
                 validate_sse_stream(fixture_path.read_text(), operation, document)
+        elif path == SPEECH_PATH:
+            assert set(operation["responses"]["200"]["content"]) == SPEECH_CONTENT
+            assert "X-Gateway-Usage-Characters" in operation["responses"]["200"]["headers"]
         else:
             assert "application/json" in operation["responses"]["200"]["content"]
     assert "WWW-Authenticate" in responses["Problem401"]["headers"]

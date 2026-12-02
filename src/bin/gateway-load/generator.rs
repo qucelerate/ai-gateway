@@ -38,8 +38,9 @@ const STREAM_PATH: &str = "/api/inference/v1/chat/completions/stream";
 const EMBED_PATH: &str = "/api/inference/v1/embeddings";
 /// Prompts are split into messages of at most this many bytes (as long
 /// conversations are), and kept, with room for the JSON around them, within
-/// the gateway's default inference body limit
-/// (`GATEWAY_INFERENCE_MAX_BODY_BYTES`, 4 MiB).
+/// the gateway's inference body limit as it was before images raised the
+/// default (`GATEWAY_INFERENCE_MAX_BODY_BYTES`, 4 MiB then, 20 MiB now), so
+/// load profiles stay comparable.
 const MAX_TEXT_BYTES: usize = 100_000;
 const MAX_BODY_BYTES: usize = 4_000_000;
 

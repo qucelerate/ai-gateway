@@ -62,6 +62,10 @@ catalog_enum! {
         Embeddings => "embeddings",
         ChatBatch => "chat_batch",
         EmbeddingsBatch => "embeddings_batch",
+        ImageGeneration => "image_generation",
+        Transcription => "transcription",
+        Speech => "speech",
+        Realtime => "realtime",
     }
 }
 
@@ -70,11 +74,15 @@ impl CatalogOperation {
     /// chat (D-020): a streamed request takes the alias's `chat` route.
     /// `chat_stream` remains a variant only so releases stored before D-020
     /// still read, and route as they did.
-    pub const DECLARED: [Self; 4] = [
+    pub const DECLARED: [Self; 8] = [
         Self::Chat,
         Self::Embeddings,
         Self::ChatBatch,
         Self::EmbeddingsBatch,
+        Self::ImageGeneration,
+        Self::Transcription,
+        Self::Speech,
+        Self::Realtime,
     ];
 
     /// The batch operation (D-021) whose lines are requests of `self`.
@@ -82,7 +90,15 @@ impl CatalogOperation {
         match self {
             Self::Chat => Some(Self::ChatBatch),
             Self::Embeddings => Some(Self::EmbeddingsBatch),
-            Self::ChatStream | Self::ChatBatch | Self::EmbeddingsBatch => None,
+            // Image generation (D-037), transcription and speech (D-038)
+            // and realtime sessions (D-039) have no batch operation.
+            Self::ChatStream
+            | Self::ChatBatch
+            | Self::EmbeddingsBatch
+            | Self::ImageGeneration
+            | Self::Transcription
+            | Self::Speech
+            | Self::Realtime => None,
         }
     }
 
@@ -118,10 +134,23 @@ impl ProviderFamily {
             }
             return self.supports_batch() && self.supports(operation.unbatched());
         }
-        !matches!(
-            (self, operation),
-            (Self::Anthropic, CatalogOperation::Embeddings)
-        )
+        match operation {
+            // The families whose adapters generate images (D-037).
+            CatalogOperation::ImageGeneration => matches!(
+                self,
+                Self::OpenAi | Self::AzureOpenAi | Self::Gemini | Self::Bedrock
+            ),
+            // The families whose adapters transcribe and speak (D-038).
+            CatalogOperation::Transcription => matches!(self, Self::OpenAi | Self::AzureOpenAi),
+            CatalogOperation::Speech => {
+                matches!(self, Self::OpenAi | Self::AzureOpenAi | Self::Gemini)
+            }
+            // The families whose adapters open realtime sessions (D-039):
+            // OpenAI's Realtime events. Gemini Live speaks another protocol.
+            CatalogOperation::Realtime => matches!(self, Self::OpenAi | Self::AzureOpenAi),
+            CatalogOperation::Embeddings => self != Self::Anthropic,
+            _ => true,
+        }
     }
 
     /// Whether the family's adapter runs provider batch jobs.
@@ -253,11 +282,158 @@ pub struct CapabilityManifest {
     /// keep their digest.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tools: bool,
+    /// Whether the deployment takes images in chat messages (D-036). Only
+    /// chat capabilities may; false, the default, refuses requests that
+    /// carry images. Omitted from the manifest when false, so releases
+    /// without it keep their digest.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub images: bool,
+    /// The sizes and qualities an image generation deployment takes
+    /// (D-037), the first its default. Required on an `image_generation`
+    /// capability and refused on any other; omitted from the manifest when
+    /// empty, so releases without it keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_options: Vec<ImageOption>,
+    /// Whether the deployment takes audio clips in chat messages (D-038).
+    /// Only chat capabilities may, and never on a family whose API hears no
+    /// audio (Anthropic, Bedrock) or a Gemini partner model or endpoint;
+    /// false, the default, refuses requests that carry audio. Omitted from
+    /// the manifest when false, so releases without it keep their digest.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub audio_input: bool,
+    /// A realtime session's limits (D-039): how long a session may last and
+    /// the most input one response may read. Only a `realtime` capability
+    /// may set them; one that does not takes [`RealtimeLimits::default`].
+    /// Omitted from the manifest when unset, so releases without it keep
+    /// their digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<RealtimeLimits>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+/// The limits of a realtime deployment's sessions (D-039).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealtimeLimits {
+    /// The longest a session may last, in seconds; the gateway closes it
+    /// then. OpenAI ends its own sessions after 60 minutes.
+    #[serde(default = "RealtimeLimits::default_session_seconds")]
+    pub max_session_seconds: u32,
+    /// The most input tokens one response may read: the conversation the
+    /// model hears, text and audio, cached or not. Each response's hold
+    /// covers the conversation so far up to this bound, so it should be the
+    /// model's context window (32,768 tokens for `gpt-realtime`).
+    #[serde(default = "RealtimeLimits::default_input_tokens")]
+    pub max_input_tokens: u32,
+}
+
+impl RealtimeLimits {
+    pub const DEFAULT_SESSION_SECONDS: u32 = 30 * 60;
+    pub const DEFAULT_INPUT_TOKENS: u32 = 32_768;
+    /// OpenAI's own session limit.
+    pub const MAX_SESSION_SECONDS: u32 = 60 * 60;
+    pub const MAX_INPUT_TOKENS: u32 = 2_000_000;
+
+    fn default_session_seconds() -> u32 {
+        Self::DEFAULT_SESSION_SECONDS
+    }
+
+    fn default_input_tokens() -> u32 {
+        Self::DEFAULT_INPUT_TOKENS
+    }
+
+    /// Whether both limits are in range.
+    pub fn is_valid(&self) -> bool {
+        (1..=Self::MAX_SESSION_SECONDS).contains(&self.max_session_seconds)
+            && (1..=Self::MAX_INPUT_TOKENS).contains(&self.max_input_tokens)
+    }
+}
+
+impl Default for RealtimeLimits {
+    fn default() -> Self {
+        Self {
+            max_session_seconds: Self::DEFAULT_SESSION_SECONDS,
+            max_input_tokens: Self::DEFAULT_INPUT_TOKENS,
+        }
+    }
+}
+
+/// One size and quality an image generation deployment takes (D-037), in
+/// its provider's own terms (`1024x1024`, `high`; `standard` where the
+/// provider has one quality).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageOption {
+    pub size: String,
+    pub quality: String,
+    /// The most output tokens one image of this size and quality can take,
+    /// from the provider's documentation, where the provider bills image
+    /// output by tokens (`gpt-image-1`, Gemini's image models). Required on
+    /// every option of a deployment priced by tokens: the reservation holds
+    /// `n` times it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+}
+
+impl ImageOption {
+    /// Whether this option is `size` and `quality`.
+    pub fn is(&self, size: &str, quality: &str) -> bool {
+        self.size == size && self.quality == quality
+    }
+}
+
+/// A per-image price (D-037): what one image of a size and quality costs,
+/// in money units (`MONEY_SCALE` of the currency's smallest unit).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePrice {
+    pub size: String,
+    pub quality: String,
+    pub minor_per_image: i64,
+}
+
+/// The option an image request takes from `options` (D-037): the first
+/// matching whichever of `size` and `quality` it names, or the first (the
+/// default) when it names neither. `None` when none matches.
+pub fn select_image_option<'a>(
+    options: &'a [ImageOption],
+    size: Option<&str>,
+    quality: Option<&str>,
+) -> Option<&'a ImageOption> {
+    options.iter().find(|option| {
+        size.is_none_or(|size| option.size == size)
+            && quality.is_none_or(|quality| option.quality == quality)
+    })
+}
+
+/// The per-image price of `size` and `quality` in `prices`, if listed.
+pub fn image_price(prices: &[ImagePrice], size: &str, quality: &str) -> Option<i64> {
+    prices
+        .iter()
+        .find(|price| price.size == size && price.quality == quality)
+        .map(|price| price.minor_per_image)
+}
+
+/// Whether `model` names an image generation model (D-037): OpenAI's
+/// `gpt-image-*` and `dall-e-*`, Google's `imagen-*` and Gemini image models
+/// (`gemini-2.5-flash-image`), Amazon's Nova Canvas and Titan Image
+/// Generator. None of them answers chat, so auto-offer never offers them
+/// as chat; nor does it offer them for image generation, whose sizes and
+/// prices an admin sets.
+pub fn is_image_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    ["-image", "dall-e", "imagen-", "nova-canvas", "titan-image"]
+        .iter()
+        .any(|marker| model.contains(marker))
+}
+
+/// The most sizes and qualities one deployment may list.
+pub const MAX_IMAGE_OPTIONS: usize = 32;
+/// The most output tokens an image option may bound one image at.
+pub const MAX_IMAGE_OUTPUT_TOKENS: u32 = 1_000_000;
 
 /// The wire API a deployment's tool calls travel over (D-032): its family's,
 /// except on a Gemini (Agent Platform) account, where a partner model is
@@ -420,6 +596,24 @@ pub fn tool_call_ids(family: &str, model: &str) -> Option<ToolCallIds> {
         .map(|family| ToolWire::of(family, model).call_ids())
 }
 
+/// Whether `model` on `family` certainly reads images, so an automatic offer
+/// may set its chat capability to take them (D-036). No listing says so;
+/// every Claude model reads images (on Anthropic's API, Bedrock and Azure AI
+/// Foundry), as does every Gemini chat model. Others are left for an admin.
+pub fn takes_images(family: ProviderFamily, model: &str) -> bool {
+    match family {
+        // Agent Platform names Google's models with or without `google/`,
+        // and partner Claude models `anthropic/claude-…`.
+        ProviderFamily::Gemini => {
+            let model = model.strip_prefix("google/").unwrap_or(model);
+            (model.starts_with("gemini-") && !model.contains("embedding"))
+                || model.starts_with("anthropic/claude-")
+        }
+        ProviderFamily::AzureAiFoundry => model.starts_with("claude-"),
+        _ => takes_tools(family, model),
+    }
+}
+
 /// Whether `model` on `family` certainly takes function tools, so an
 /// automatic offer may set its chat capability to take them (D-032). No
 /// provider's model listing says which models take tools; every Claude
@@ -475,6 +669,45 @@ pub struct PriceManifest {
     pub source: String,
     pub source_version: String,
     pub confidence: String,
+    /// Per-image prices of an `image_generation` deployment (D-037), one for
+    /// each size and quality its capability lists; empty where it is priced
+    /// by tokens. Refused on any other operation; omitted from the manifest
+    /// when empty, so releases without it keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_prices: Vec<ImagePrice>,
+    /// An audio input token's price (D-038), on chat and transcription:
+    /// audio tokens a provider reports apart from text are charged at it.
+    /// Zero, the default, charges them at the input price. Omitted from the
+    /// manifest when zero, as are the three below, so releases without them
+    /// keep their digest.
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub audio_input_minor_per_token: i64,
+    /// An audio output token's price (D-038), on speech; zero charges audio
+    /// output tokens at the output price.
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub audio_output_minor_per_token: i64,
+    /// What one second of audio in costs (D-038), on transcription priced by
+    /// duration (Whisper).
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub minor_per_second: i64,
+    /// What one character of text costs (D-038), on speech priced by
+    /// characters (`tts-1`).
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub minor_per_character: i64,
+}
+
+fn is_zero_price(value: &i64) -> bool {
+    *value == 0
+}
+
+impl PriceManifest {
+    /// Whether the price has a unit other than tokens (D-037, D-038): per
+    /// image, second or character. Price overrides replace token prices
+    /// only, so none applies to such a price; nor do price sync and
+    /// adoption, which compare token prices.
+    pub fn priced_by_unit(&self) -> bool {
+        !self.image_prices.is_empty() || self.minor_per_second > 0 || self.minor_per_character > 0
+    }
 }
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -769,8 +1002,41 @@ impl CatalogManifest {
                 {
                     return Err(CatalogError::InvalidGraph);
                 }
-                // Tools are a chat feature (D-032).
+                // Tools are a chat feature (D-032), and a realtime session's
+                // (D-039).
                 if capability.tools
+                    && !matches!(
+                        operation,
+                        CatalogOperation::Chat
+                            | CatalogOperation::ChatStream
+                            | CatalogOperation::ChatBatch
+                            | CatalogOperation::Realtime
+                    )
+                {
+                    return Err(CatalogError::InvalidGraph);
+                }
+                validate_image_options(operation, capability)?;
+                validate_audio_input(*family, deployment, operation, capability)?;
+                // Transcription, speech (D-038) and realtime responses
+                // (D-039) reserve no reasoning.
+                if capability.reasoning_allowance_tokens > 0
+                    && matches!(
+                        operation,
+                        CatalogOperation::Transcription
+                            | CatalogOperation::Speech
+                            | CatalogOperation::Realtime
+                    )
+                {
+                    return Err(CatalogError::InvalidGraph);
+                }
+                // Realtime limits belong to realtime capabilities (D-039).
+                if let Some(limits) = &capability.realtime {
+                    if operation != CatalogOperation::Realtime || !limits.is_valid() {
+                        return Err(CatalogError::InvalidGraph);
+                    }
+                }
+                // Images are a chat feature (D-036).
+                if capability.images
                     && !matches!(
                         operation,
                         CatalogOperation::Chat
@@ -814,13 +1080,15 @@ impl CatalogManifest {
             if family.prices_unreported_usage(price) {
                 return Err(CatalogError::InvalidGraph);
             }
-            if !deployment_manifest
+            let Some(capability) = deployment_manifest
                 .capabilities
                 .iter()
-                .any(|capability| capability.operation() == price.operation)
-            {
+                .find(|capability| capability.operation() == price.operation)
+            else {
                 return Err(CatalogError::InvalidGraph);
-            }
+            };
+            validate_image_prices(operation, capability, price)?;
+            validate_audio_prices(operation, price)?;
             if [
                 price.input_minor_per_token,
                 price.output_minor_per_token,
@@ -920,6 +1188,226 @@ impl CatalogManifest {
             }
         }
         Ok(())
+    }
+}
+
+/// An `image_generation` capability's sizes and qualities (D-037): at least
+/// one, each listed once, with any output token bound in range; no other
+/// operation has them. Image generation reserves no reasoning and takes no
+/// tools or images in its request.
+fn validate_image_options(
+    operation: CatalogOperation,
+    capability: &CapabilityManifest,
+) -> Result<(), CatalogError> {
+    if operation != CatalogOperation::ImageGeneration {
+        return if capability.image_options.is_empty() {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidGraph)
+        };
+    }
+    let options = &capability.image_options;
+    if options.is_empty()
+        || options.len() > MAX_IMAGE_OPTIONS
+        || capability.reasoning_allowance_tokens != 0
+    {
+        return Err(CatalogError::InvalidGraph);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for option in options {
+        valid_string(&option.size, 32)?;
+        valid_string(&option.quality, 32)?;
+        if option
+            .output_tokens
+            .is_some_and(|tokens| tokens == 0 || tokens > MAX_IMAGE_OUTPUT_TOKENS)
+            || !seen.insert((option.size.as_str(), option.quality.as_str()))
+        {
+            return Err(CatalogError::InvalidGraph);
+        }
+    }
+    Ok(())
+}
+
+/// An `image_generation` price (D-037) is in one of two modes. Per image:
+/// one positive price for each size and quality the capability lists, and
+/// no other; output tokens, if the price charges them, need each option's
+/// bound. By tokens (no per-image prices): every option bounds its output
+/// tokens and the price charges output. Other operations have no per-image
+/// prices.
+fn validate_image_prices(
+    operation: CatalogOperation,
+    capability: &CapabilityManifest,
+    price: &PriceManifest,
+) -> Result<(), CatalogError> {
+    if operation != CatalogOperation::ImageGeneration {
+        return if price.image_prices.is_empty() {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidGraph)
+        };
+    }
+    let options = &capability.image_options;
+    let bounded = options.iter().all(|option| option.output_tokens.is_some());
+    if price.image_prices.is_empty() {
+        return if bounded && price.output_minor_per_token > 0 {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidGraph)
+        };
+    }
+    let mut priced = std::collections::HashSet::new();
+    for image in &price.image_prices {
+        if image.minor_per_image <= 0
+            || !options
+                .iter()
+                .any(|option| option.is(&image.size, &image.quality))
+            || !priced.insert((image.size.as_str(), image.quality.as_str()))
+        {
+            return Err(CatalogError::InvalidGraph);
+        }
+    }
+    if priced.len() != options.len() || (price.output_minor_per_token > 0 && !bounded) {
+        return Err(CatalogError::InvalidGraph);
+    }
+    Ok(())
+}
+
+/// Whether a capability may take audio in chat (D-038): a chat capability,
+/// on a family whose chat API hears audio. Anthropic's and Bedrock's do
+/// not, nor do Gemini partner models and endpoints (their APIs are not
+/// Gemini's); their adapters refuse audio rather than drop it.
+fn validate_audio_input(
+    family: ProviderFamily,
+    deployment: &DeploymentManifest,
+    operation: CatalogOperation,
+    capability: &CapabilityManifest,
+) -> Result<(), CatalogError> {
+    if !capability.audio_input {
+        return Ok(());
+    }
+    let chat = matches!(
+        operation,
+        CatalogOperation::Chat | CatalogOperation::ChatStream | CatalogOperation::ChatBatch
+    );
+    let hears = match family {
+        ProviderFamily::Anthropic | ProviderFamily::Bedrock => false,
+        ProviderFamily::Gemini => ToolWire::of(family, &deployment.model) == ToolWire::Gemini,
+        ProviderFamily::OpenAi
+        | ProviderFamily::AzureOpenAi
+        | ProviderFamily::AzureAiFoundry
+        | ProviderFamily::OpenAiCompatible => true,
+    };
+    if chat && hears {
+        Ok(())
+    } else {
+        Err(CatalogError::InvalidGraph)
+    }
+}
+
+/// The audio price dimensions (D-038), each on the operations it bills:
+/// audio input tokens on chat and transcription, audio output tokens and
+/// characters on speech, seconds on transcription. A transcription is
+/// priced by the second or by tokens in; speech by the character or by
+/// tokens out.
+fn validate_audio_prices(
+    operation: CatalogOperation,
+    price: &PriceManifest,
+) -> Result<(), CatalogError> {
+    let dimensions = [
+        price.audio_input_minor_per_token,
+        price.audio_output_minor_per_token,
+        price.minor_per_second,
+        price.minor_per_character,
+    ];
+    if dimensions.iter().any(|value| *value < 0) {
+        return Err(CatalogError::InvalidGraph);
+    }
+    let chat = matches!(
+        operation,
+        CatalogOperation::Chat | CatalogOperation::ChatStream | CatalogOperation::ChatBatch
+    );
+    let allowed = |value: i64, ok: bool| value == 0 || ok;
+    let transcription = operation == CatalogOperation::Transcription;
+    let speech = operation == CatalogOperation::Speech;
+    // A realtime response hears and speaks audio, at its own rates (D-039).
+    let realtime = operation == CatalogOperation::Realtime;
+    if !allowed(
+        price.audio_input_minor_per_token,
+        chat || transcription || realtime,
+    ) || !allowed(price.audio_output_minor_per_token, speech || realtime)
+        || !allowed(price.minor_per_second, transcription)
+        || !allowed(price.minor_per_character, speech)
+    {
+        return Err(CatalogError::InvalidGraph);
+    }
+    let priced = match operation {
+        CatalogOperation::Transcription => {
+            price.minor_per_second > 0
+                || price.input_minor_per_token > 0
+                || price.audio_input_minor_per_token > 0
+        }
+        CatalogOperation::Speech => {
+            price.minor_per_character > 0
+                || price.output_minor_per_token > 0
+                || price.audio_output_minor_per_token > 0
+        }
+        // A realtime session is priced by tokens, in and out (D-039).
+        CatalogOperation::Realtime => {
+            (price.input_minor_per_token > 0 || price.audio_input_minor_per_token > 0)
+                && (price.output_minor_per_token > 0 || price.audio_output_minor_per_token > 0)
+        }
+        _ => true,
+    };
+    if priced {
+        Ok(())
+    } else {
+        Err(CatalogError::InvalidGraph)
+    }
+}
+
+/// Whether `model` names a speech to text or text to speech model (D-038):
+/// OpenAI's `whisper-*`, `tts-*`, `*-transcribe` and `*-tts`, and Gemini's
+/// `*-tts` models. None answers chat, so auto-offer never offers them as
+/// chat; nor does it offer them for transcription or speech, whose prices
+/// (per second, per character) no listing gives.
+pub fn is_audio_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("whisper")
+        || model.starts_with("tts-")
+        || model.contains("-tts")
+        || model.contains("transcribe")
+}
+
+/// Whether `model` names a realtime model (D-039): OpenAI's
+/// `gpt-realtime*` and `gpt-4o*-realtime-preview*`. None answers chat
+/// completions, so auto-offer never offers them as chat; an offer for one
+/// on OpenAI or Azure OpenAI is a `realtime` route.
+pub fn is_realtime_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("realtime")
+}
+
+/// Whether `model` on `family` certainly hears audio in chat, so an
+/// automatic offer may set its chat capability to take it (D-038). OpenAI's
+/// audio models (`gpt-4o-audio-preview`, `gpt-4o-mini-audio-preview`,
+/// `gpt-audio`) and Gemini's chat models do; nothing else is assumed.
+pub fn takes_audio_input(family: ProviderFamily, model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    match family {
+        ProviderFamily::OpenAi | ProviderFamily::AzureOpenAi => {
+            (lower.starts_with("gpt-") && lower.contains("audio"))
+                && !lower.contains("realtime")
+                && !is_audio_model(&lower)
+        }
+        ProviderFamily::Gemini => {
+            let lower = lower.strip_prefix("google/").unwrap_or(&lower);
+            lower.starts_with("gemini-")
+                && !lower.contains("embedding")
+                && !lower.contains("live")
+                && !is_image_model(lower)
+                && !is_audio_model(lower)
+                && ToolWire::of(family, model) == ToolWire::Gemini
+        }
+        _ => false,
     }
 }
 
@@ -1078,6 +1566,9 @@ mod tests {
         value["prices"][0]["operation"] = operation.as_str().into();
         value["prices"][0]["cached_input_minor_per_token"] = 0.into();
         value["routes"][0]["operation"] = operation.as_str().into();
+        if operation == CatalogOperation::ImageGeneration {
+            value["deployments"][0]["capabilities"][0]["image_options"] = serde_json::json!([{"size": "1024x1024", "quality": "high", "output_tokens": 4160}]);
+        }
         value
     }
 
@@ -1529,6 +2020,36 @@ mod tests {
             "amazon.nova-pro-v1:0"
         ));
         assert!(!takes_tools(ProviderFamily::OpenAi, "gpt-4o"));
+        // Images (D-036): Claude everywhere it is served, and Gemini's chat
+        // models, never its embedding models.
+        assert!(takes_images(ProviderFamily::Anthropic, "claude-haiku-4-5"));
+        assert!(takes_images(
+            ProviderFamily::Bedrock,
+            "us.anthropic.claude-sonnet-4-6"
+        ));
+        assert!(takes_images(
+            ProviderFamily::AzureAiFoundry,
+            "claude-sonnet-4-6"
+        ));
+        assert!(takes_images(ProviderFamily::Gemini, "gemini-2.5-flash"));
+        assert!(!takes_images(
+            ProviderFamily::Gemini,
+            "gemini-embedding-001"
+        ));
+        assert!(takes_images(
+            ProviderFamily::Gemini,
+            "google/gemini-3-pro-preview"
+        ));
+        assert!(takes_images(
+            ProviderFamily::Gemini,
+            "anthropic/claude-sonnet-4-5@20250929"
+        ));
+        assert!(!takes_images(ProviderFamily::Gemini, "endpoints/123"));
+        assert!(!takes_images(ProviderFamily::OpenAi, "gpt-4o"));
+        assert!(!takes_images(
+            ProviderFamily::Bedrock,
+            "amazon.nova-pro-v1:0"
+        ));
         let none = ChatRequest {
             tool_choice: Some(ToolChoice::None),
             ..Default::default()
@@ -1638,5 +2159,563 @@ mod tests {
             parse(&embeddings),
             Err(CatalogError::InvalidGraph)
         ));
+    }
+
+    #[test]
+    fn images_are_a_chat_capability_left_out_of_the_digest_when_off() {
+        let (_, without) =
+            CatalogManifest::parse(&serde_json::to_vec(&manifest()).unwrap()).unwrap();
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        assert!(
+            value["deployments"][0]["capabilities"][0]
+                .get("images")
+                .is_none()
+        );
+        value["deployments"][0]["capabilities"][0]["images"] = false.into();
+        let (_, explicit_off) =
+            CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(without, explicit_off);
+        value["deployments"][0]["capabilities"][0]["images"] = true.into();
+        let (_, with) = CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_ne!(without, with);
+        let mut embeddings = single_route(
+            ProviderFamily::OpenAi,
+            CatalogOperation::Embeddings,
+            ChatInputCountMode::Unsupported,
+        );
+        embeddings["deployments"][0]["capabilities"][0]["images"] = true.into();
+        assert!(matches!(
+            parse(&embeddings),
+            Err(CatalogError::InvalidGraph)
+        ));
+    }
+
+    #[test]
+    fn image_generation_options_and_prices_are_checked_and_absent_elsewhere() {
+        use serde_json::json;
+        let image = || {
+            single_route(
+                ProviderFamily::OpenAi,
+                CatalogOperation::ImageGeneration,
+                ChatInputCountMode::Unsupported,
+            )
+        };
+        // By tokens: every option bounds its output and output is priced.
+        assert!(parse(&image()).is_ok());
+        let mut unbounded = image();
+        unbounded["deployments"][0]["capabilities"][0]["image_options"] =
+            json!([{"size": "1024x1024", "quality": "high"}]);
+        assert!(matches!(parse(&unbounded), Err(CatalogError::InvalidGraph)));
+        let mut free_output = image();
+        free_output["prices"][0]["output_minor_per_token"] = 0.into();
+        assert!(matches!(
+            parse(&free_output),
+            Err(CatalogError::InvalidGraph)
+        ));
+        // Per image: exactly one positive price per option.
+        let mut per_image = unbounded.clone();
+        per_image["prices"][0]["output_minor_per_token"] = 0.into();
+        per_image["prices"][0]["image_prices"] =
+            json!([{"size": "1024x1024", "quality": "high", "minor_per_image": 4_000_000}]);
+        assert!(parse(&per_image).is_ok());
+        let mut extra = per_image.clone();
+        extra["prices"][0]["image_prices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"size": "512x512", "quality": "high", "minor_per_image": 1}));
+        assert!(matches!(parse(&extra), Err(CatalogError::InvalidGraph)));
+        let mut missing = per_image.clone();
+        missing["deployments"][0]["capabilities"][0]["image_options"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"size": "512x512", "quality": "high"}));
+        assert!(matches!(parse(&missing), Err(CatalogError::InvalidGraph)));
+        let mut zero = per_image.clone();
+        zero["prices"][0]["image_prices"][0]["minor_per_image"] = 0.into();
+        assert!(matches!(parse(&zero), Err(CatalogError::InvalidGraph)));
+        // Per image with output tokens priced too needs their bounds.
+        let mut both = per_image.clone();
+        both["prices"][0]["output_minor_per_token"] = 1.into();
+        assert!(matches!(parse(&both), Err(CatalogError::InvalidGraph)));
+        // Options are required, unique and reserve no reasoning.
+        let mut none = image();
+        none["deployments"][0]["capabilities"][0]["image_options"] = json!([]);
+        assert!(matches!(parse(&none), Err(CatalogError::InvalidGraph)));
+        let mut twice = image();
+        let option = twice["deployments"][0]["capabilities"][0]["image_options"][0].clone();
+        twice["deployments"][0]["capabilities"][0]["image_options"]
+            .as_array_mut()
+            .unwrap()
+            .push(option);
+        assert!(matches!(parse(&twice), Err(CatalogError::InvalidGraph)));
+        let mut reasoning = image();
+        reasoning["deployments"][0]["capabilities"][0]["reasoning_allowance_tokens"] = 8.into();
+        assert!(matches!(parse(&reasoning), Err(CatalogError::InvalidGraph)));
+        // Neither field on another operation, and chat keeps its digest.
+        let mut chat = serde_json::to_value(manifest()).unwrap();
+        assert!(
+            chat["deployments"][0]["capabilities"][0]
+                .get("image_options")
+                .is_none()
+        );
+        assert!(chat["prices"][0].get("image_prices").is_none());
+        chat["deployments"][0]["capabilities"][0]["image_options"] =
+            json!([{"size": "1024x1024", "quality": "high", "output_tokens": 1}]);
+        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph)));
+        let mut chat = serde_json::to_value(manifest()).unwrap();
+        chat["prices"][0]["image_prices"] =
+            json!([{"size": "1024x1024", "quality": "high", "minor_per_image": 1}]);
+        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph)));
+        // Only the families whose adapters generate images.
+        for family in ProviderFamily::ALL {
+            assert_eq!(
+                family.supports(CatalogOperation::ImageGeneration),
+                matches!(
+                    family,
+                    ProviderFamily::OpenAi
+                        | ProviderFamily::AzureOpenAi
+                        | ProviderFamily::Gemini
+                        | ProviderFamily::Bedrock
+                ),
+                "{}",
+                family.as_str()
+            );
+        }
+        assert_eq!(CatalogOperation::ImageGeneration.batched(), None);
+        assert!(CatalogOperation::DECLARED.contains(&CatalogOperation::ImageGeneration));
+    }
+
+    #[test]
+    fn image_models_are_recognized_by_name() {
+        for model in [
+            "gpt-image-1",
+            "gpt-image-1-mini",
+            "dall-e-3",
+            "imagen-4.0-generate-001",
+            "models/imagen-3.0-generate-002",
+            "gemini-2.5-flash-image",
+            "gemini-3-pro-image-preview",
+            "amazon.nova-canvas-v1:0",
+            "amazon.titan-image-generator-v2:0",
+        ] {
+            assert!(is_image_model(model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gemini-2.5-flash",
+            "amazon.nova-pro-v1:0",
+            "amazon.titan-embed-text-v2:0",
+            "text-embedding-3-small",
+        ] {
+            assert!(!is_image_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn an_image_request_takes_the_first_option_matching_what_it_names() {
+        let option = |size: &str, quality: &str| ImageOption {
+            size: size.into(),
+            quality: quality.into(),
+            output_tokens: None,
+        };
+        let options = [
+            option("1024x1024", "medium"),
+            option("1024x1024", "high"),
+            option("1536x1024", "high"),
+        ];
+        let pick = |size, quality| select_image_option(&options, size, quality).cloned();
+        assert_eq!(pick(None, None), Some(options[0].clone()));
+        assert_eq!(pick(None, Some("high")), Some(options[1].clone()));
+        assert_eq!(pick(Some("1536x1024"), None), Some(options[2].clone()));
+        assert_eq!(
+            pick(Some("1024x1024"), Some("high")),
+            Some(options[1].clone())
+        );
+        assert_eq!(pick(Some("1536x1024"), Some("medium")), None);
+        assert_eq!(pick(Some("256x256"), None), None);
+        let prices = [ImagePrice {
+            size: "1024x1024".into(),
+            quality: "high".into(),
+            minor_per_image: 7,
+        }];
+        assert_eq!(image_price(&prices, "1024x1024", "high"), Some(7));
+        assert_eq!(image_price(&prices, "1024x1024", "medium"), None);
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    /// One deployment of `family` and `model` for `operation`, its
+    /// capability's audio flag and its price's fields as given.
+    fn single(
+        family: &str,
+        model: &str,
+        operation: &str,
+        audio_input: bool,
+        prices: serde_json::Value,
+    ) -> Result<(), CatalogError> {
+        let mut price = serde_json::json!({"deployment":"d","operation":operation,
+            "input_minor_per_token":0,"output_minor_per_token":0,
+            "cached_input_minor_per_token":0,"reasoning_minor_per_token":0,
+            "other_minor_per_token":0,"currency":"USD","source":"operator",
+            "source_version":"1","confidence":"known"});
+        for (key, value) in prices.as_object().unwrap() {
+            price[key] = value.clone();
+        }
+        let value = serde_json::json!({
+            "release":{"version":"1"},
+            "providers":[{"adapter_instance_key":"k","family":family}],
+            "deployments":[{"name":"d","model":model,"location":null,"adapter_instance_key":"k",
+                "capabilities":[{"operation":operation,"max_input_bytes":131072,
+                    "max_output_tokens":4096,"max_tokens_per_byte":1,"tokenizer":"configured",
+                    "reservation_ttl_seconds":300,"chat_input_count_mode":"unsupported",
+                    "audio_input":audio_input}]}],
+            "prices":[price],
+            "routes":[{"alias":"a","operation":operation,"deployment":"d"}]
+        });
+        CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).map(|_| ())
+    }
+
+    #[test]
+    fn audio_operations_belong_to_the_families_that_serve_them() {
+        let second = serde_json::json!({"minor_per_second": 100});
+        let character = serde_json::json!({"minor_per_character": 2});
+        assert!(
+            single(
+                "openai",
+                "whisper-1",
+                "transcription",
+                false,
+                second.clone()
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "azure-openai",
+                "whisper",
+                "transcription",
+                false,
+                second.clone()
+            )
+            .is_ok()
+        );
+        assert!(single("gemini", "gemini-x", "transcription", false, second.clone()).is_err());
+        assert!(single("anthropic", "claude", "transcription", false, second).is_err());
+        assert!(single("openai", "tts-1", "speech", false, character.clone()).is_ok());
+        assert!(
+            single(
+                "gemini",
+                "gemini-2.5-flash-preview-tts",
+                "speech",
+                false,
+                character.clone()
+            )
+            .is_ok()
+        );
+        assert!(single("bedrock", "x", "speech", false, character).is_err());
+    }
+
+    #[test]
+    fn audio_prices_fit_their_operation() {
+        // Unpriced transcription and speech are refused.
+        assert!(
+            single(
+                "openai",
+                "whisper-1",
+                "transcription",
+                false,
+                serde_json::json!({})
+            )
+            .is_err()
+        );
+        assert!(single("openai", "tts-1", "speech", false, serde_json::json!({})).is_err());
+        // Per second only on transcription, per character only on speech.
+        assert!(
+            single(
+                "openai",
+                "tts-1",
+                "speech",
+                false,
+                serde_json::json!({"minor_per_second": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            single(
+                "openai",
+                "whisper-1",
+                "transcription",
+                false,
+                serde_json::json!({"minor_per_character": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt",
+                "chat",
+                false,
+                serde_json::json!({"input_minor_per_token": 1, "minor_per_second": 1})
+            )
+            .is_err()
+        );
+        // Audio tokens: in on chat and transcription, out on speech.
+        assert!(
+            single(
+                "openai",
+                "gpt-4o-transcribe",
+                "transcription",
+                false,
+                serde_json::json!({"audio_input_minor_per_token": 6})
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt-4o-mini-tts",
+                "speech",
+                false,
+                serde_json::json!({"audio_output_minor_per_token": 50})
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt-4o-mini-tts",
+                "speech",
+                false,
+                serde_json::json!({"output_minor_per_token": 1, "audio_input_minor_per_token": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt",
+                "chat",
+                false,
+                serde_json::json!({"input_minor_per_token": 1, "audio_output_minor_per_token": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt",
+                "chat",
+                false,
+                serde_json::json!({"input_minor_per_token": 1, "audio_input_minor_per_token": -1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn audio_in_chat_is_refused_where_no_adapter_hears_it() {
+        let price = serde_json::json!({"input_minor_per_token": 1});
+        assert!(
+            single(
+                "openai",
+                "gpt-4o-audio-preview",
+                "chat",
+                true,
+                price.clone()
+            )
+            .is_ok()
+        );
+        assert!(single("gemini", "gemini-2.5-flash", "chat", true, price.clone()).is_ok());
+        assert!(single("anthropic", "claude", "chat", true, price.clone()).is_err());
+        assert!(single("bedrock", "anthropic.claude", "chat", true, price.clone()).is_err());
+        assert!(
+            single(
+                "openai",
+                "whisper-1",
+                "transcription",
+                true,
+                serde_json::json!({"minor_per_second": 1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn audio_models_and_listeners_are_named_by_their_models() {
+        for model in [
+            "whisper-1",
+            "tts-1-hd",
+            "gpt-4o-mini-tts",
+            "gpt-4o-transcribe",
+            "gemini-2.5-flash-preview-tts",
+        ] {
+            assert!(is_audio_model(model), "{model}");
+        }
+        assert!(!is_audio_model("gpt-4o"));
+        assert!(takes_audio_input(
+            ProviderFamily::OpenAi,
+            "gpt-4o-audio-preview"
+        ));
+        assert!(takes_audio_input(
+            ProviderFamily::OpenAi,
+            "gpt-4o-mini-audio-preview"
+        ));
+        assert!(!takes_audio_input(
+            ProviderFamily::OpenAi,
+            "gpt-4o-realtime-audio"
+        ));
+        assert!(!takes_audio_input(ProviderFamily::OpenAi, "gpt-4o"));
+        assert!(takes_audio_input(
+            ProviderFamily::Gemini,
+            "gemini-2.5-flash"
+        ));
+        assert!(!takes_audio_input(
+            ProviderFamily::Gemini,
+            "gemini-2.5-flash-preview-tts"
+        ));
+        assert!(!takes_audio_input(
+            ProviderFamily::Gemini,
+            "text-embedding-005"
+        ));
+        assert!(!takes_audio_input(
+            ProviderFamily::Anthropic,
+            "claude-sonnet"
+        ));
+    }
+
+    #[test]
+    fn unset_audio_fields_leave_the_digest_as_it_was() {
+        let value = serde_json::json!({"operation":"chat","max_input_bytes":1,
+            "max_output_tokens":1,"max_tokens_per_byte":1,"tokenizer":"configured",
+            "reservation_ttl_seconds":1,"chat_input_count_mode":"unsupported"});
+        let capability: CapabilityManifest = serde_json::from_value(value).unwrap();
+        let written = serde_json::to_value(&capability).unwrap();
+        assert!(written.get("audio_input").is_none());
+    }
+
+    /// A one-deployment manifest of `operation` on `family`, its capability
+    /// changed by `capability` and its price by `prices`.
+    fn realtime(
+        family: &str,
+        operation: &str,
+        capability: serde_json::Value,
+        prices: serde_json::Value,
+    ) -> Result<(), CatalogError> {
+        let mut value = serde_json::json!({
+            "release":{"version":"1"},
+            "providers":[{"adapter_instance_key":"k","family":family}],
+            "deployments":[{"name":"d","model":"gpt-realtime","location":null,
+                "adapter_instance_key":"k",
+                "capabilities":[{"operation":operation,"max_input_bytes":131072,
+                    "max_output_tokens":4096,"max_tokens_per_byte":1,"tokenizer":"configured",
+                    "reservation_ttl_seconds":300,"chat_input_count_mode":"unsupported"}]}],
+            "prices":[{"deployment":"d","operation":operation,
+                "input_minor_per_token":1,"output_minor_per_token":2,
+                "cached_input_minor_per_token":0,"reasoning_minor_per_token":0,
+                "other_minor_per_token":0,"currency":"USD","source":"operator",
+                "source_version":"1","confidence":"known"}],
+            "routes":[{"alias":"a","operation":operation,"deployment":"d"}]
+        });
+        for (key, field) in capability.as_object().unwrap() {
+            value["deployments"][0]["capabilities"][0][key] = field.clone();
+        }
+        for (key, field) in prices.as_object().unwrap() {
+            value["prices"][0][key] = field.clone();
+        }
+        CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).map(|_| ())
+    }
+
+    #[test]
+    fn realtime_belongs_to_openai_and_azure_with_its_own_limits() {
+        let none = serde_json::json!({});
+        let audio = serde_json::json!({"audio_input_minor_per_token": 10,
+                                       "audio_output_minor_per_token": 20});
+        let limits = serde_json::json!({"realtime":
+            {"max_session_seconds": 600, "max_input_tokens": 32768}});
+        assert!(realtime("openai", "realtime", none.clone(), audio.clone()).is_ok());
+        assert!(realtime("azure-openai", "realtime", limits.clone(), audio.clone()).is_ok());
+        assert!(
+            realtime(
+                "openai",
+                "realtime",
+                serde_json::json!({"tools": true}),
+                none.clone()
+            )
+            .is_ok()
+        );
+        for family in [
+            "gemini",
+            "anthropic",
+            "bedrock",
+            "azure-ai-foundry",
+            "openai-compatible",
+        ] {
+            assert!(
+                realtime(family, "realtime", none.clone(), none.clone()).is_err(),
+                "{family}"
+            );
+        }
+        // Limits only on realtime, and within their range.
+        assert!(realtime("openai", "chat", limits, none.clone()).is_err());
+        for (seconds, tokens) in [(0, 100), (3601, 100), (60, 0), (60, 2_000_001)] {
+            let limits = serde_json::json!({"realtime":
+                {"max_session_seconds": seconds, "max_input_tokens": tokens}});
+            assert!(realtime("openai", "realtime", limits, none.clone()).is_err());
+        }
+        // No reasoning allowance; priced both ways; audio prices are
+        // realtime's as well as chat's and speech's.
+        assert!(
+            realtime(
+                "openai",
+                "realtime",
+                serde_json::json!({"reasoning_allowance_tokens": 100}),
+                none.clone()
+            )
+            .is_err()
+        );
+        assert!(
+            realtime(
+                "openai",
+                "realtime",
+                none.clone(),
+                serde_json::json!({"input_minor_per_token": 0, "audio_input_minor_per_token": 0})
+            )
+            .is_err()
+        );
+        assert!(
+            realtime(
+                "openai",
+                "realtime",
+                none.clone(),
+                serde_json::json!({"output_minor_per_token": 0, "audio_output_minor_per_token": 0})
+            )
+            .is_err()
+        );
+        assert!(
+            realtime(
+                "openai",
+                "realtime",
+                none.clone(),
+                serde_json::json!({"input_minor_per_token": 0, "output_minor_per_token": 0,
+                               "audio_input_minor_per_token": 3,
+                               "audio_output_minor_per_token": 4})
+            )
+            .is_ok()
+        );
+        assert!(
+            realtime(
+                "openai",
+                "chat",
+                none,
+                serde_json::json!({"audio_output_minor_per_token": 4})
+            )
+            .is_err()
+        );
+        assert!(is_realtime_model("gpt-realtime-mini"));
+        assert!(!is_realtime_model("gpt-4o-mini"));
     }
 }

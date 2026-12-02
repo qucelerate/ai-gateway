@@ -130,6 +130,18 @@ pub struct DocumentPrice {
     pub source: String,
     pub source_version: String,
     pub confidence: String,
+    /// Absent (empty) unless set (D-037).
+    #[serde(default)]
+    pub image_prices: Vec<crate::domain::catalog::ImagePrice>,
+    /// Each absent (zero) unless set (D-038).
+    #[serde(default)]
+    pub audio_input_minor_per_token: i64,
+    #[serde(default)]
+    pub audio_output_minor_per_token: i64,
+    #[serde(default)]
+    pub minor_per_second: i64,
+    #[serde(default)]
+    pub minor_per_character: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -146,6 +158,18 @@ pub struct DocumentCapability {
     /// Absent (false) unless set (D-032).
     #[serde(default)]
     pub tools: bool,
+    /// Absent (false) unless set (D-036).
+    #[serde(default)]
+    pub images: bool,
+    /// Absent (empty) unless set (D-037).
+    #[serde(default)]
+    pub image_options: Vec<crate::domain::catalog::ImageOption>,
+    /// Absent (false) unless set (D-038).
+    #[serde(default)]
+    pub audio_input: bool,
+    /// Absent unless set, on a realtime capability only (D-039).
+    #[serde(default)]
+    pub realtime: Option<crate::domain::catalog::RealtimeLimits>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -244,6 +268,19 @@ impl ConfigDocument {
             // only where a conversation's calls can go back to any of them:
             // Gemini's ids carry thought signatures no other provider takes.
             let tools = rows().all(|row| row.tools);
+            // Likewise images: only where every deployment takes them (D-036).
+            let images = rows().all(|row| row.images);
+            // And audio (D-038).
+            let audio_input = rows().all(|row| row.audio_input);
+            // A realtime session lasts no longer than any deployment allows,
+            // and each response is held at the largest input bound (D-039).
+            let realtime =
+                rows()
+                    .map(|row| row.realtime.unwrap_or_default())
+                    .reduce(|route, row| crate::domain::catalog::RealtimeLimits {
+                        max_session_seconds: route.max_session_seconds.min(row.max_session_seconds),
+                        max_input_tokens: route.max_input_tokens.max(row.max_input_tokens),
+                    });
             // A dialect unknown until called (an endpoint's) or of a family
             // the gateway does not know may differ from any other, itself
             // included, so it counts as mixed on a route of several.
@@ -261,6 +298,7 @@ impl ConfigDocument {
                 Default::default(),
                 crate::domain::catalog::ToolOptionRefusals::or,
             );
+            let image_options = route_image_options(&candidates);
             for candidate in &mut candidates {
                 let row = &mut candidate.row;
                 row.max_input_bytes = max_input_bytes.unwrap_or(row.max_input_bytes);
@@ -271,8 +309,14 @@ impl ConfigDocument {
                 row.reasoning_allowance_tokens =
                     reasoning_allowance_tokens.unwrap_or(row.reasoning_allowance_tokens);
                 row.tools = tools;
+                row.images = images;
+                row.audio_input = audio_input;
+                if row.operation == CatalogOperation::Realtime.as_str() {
+                    row.realtime = realtime;
+                }
                 row.mixed_tool_call_ids = mixed_tool_call_ids;
                 row.tool_option_refusals = tool_option_refusals;
+                row.image_options = image_options.clone();
             }
         }
         // The limits above are the configured route's, whatever is left of
@@ -390,6 +434,17 @@ impl ConfigDocument {
             chat_input_count_mode: capability.chat_input_count_mode.clone(),
             reasoning_allowance_tokens: capability.reasoning_allowance_tokens,
             tools: capability.tools,
+            images: capability.images,
+            image_options: capability.image_options.clone(),
+            image_prices: price.image_prices.clone(),
+            audio_input: capability.audio_input,
+            audio_prices: crate::domain::accounting::AudioPrices {
+                audio_input_minor_per_token: price.audio_input_minor_per_token,
+                audio_output_minor_per_token: price.audio_output_minor_per_token,
+                minor_per_second: price.minor_per_second,
+                minor_per_character: price.minor_per_character,
+            },
+            realtime: capability.realtime,
             mixed_tool_call_ids: false,
             tool_option_refusals: crate::domain::catalog::ToolOptionRefusals::of(
                 &route.family,
@@ -397,6 +452,39 @@ impl ConfigDocument {
             ),
         }
     }
+}
+
+/// The image options a route of several deployments takes (D-037): those
+/// every deployment lists, in its preferred deployment's order (so its
+/// default stays the route's where every deployment has it), each bounded
+/// at the most output tokens any deployment bounds it at.
+fn route_image_options(candidates: &[RouteCandidate]) -> Vec<crate::domain::catalog::ImageOption> {
+    let Some(preferred) = candidates
+        .iter()
+        .min_by_key(|candidate| (candidate.priority, std::cmp::Reverse(candidate.weight)))
+    else {
+        return Vec::new();
+    };
+    preferred
+        .row
+        .image_options
+        .iter()
+        .filter_map(|option| {
+            let mut bound = option.output_tokens;
+            for candidate in candidates {
+                let theirs = candidate
+                    .row
+                    .image_options
+                    .iter()
+                    .find(|other| other.is(&option.size, &option.quality))?;
+                bound = bound.max(theirs.output_tokens);
+            }
+            Some(crate::domain::catalog::ImageOption {
+                output_tokens: bound,
+                ..option.clone()
+            })
+        })
+        .collect()
 }
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {

@@ -142,6 +142,65 @@ impl TraceCapture {
         .await
     }
 
+    /// The capture of image generation `request` (D-037) when its
+    /// organization traces it.
+    pub async fn begin_image_generation(
+        &self,
+        identity: &VerifiedIdentity,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Option<Capture> {
+        self.begin_traced(identity, false, || {
+            serde_json::to_value(
+                crate::domain::trace_content::TracedImageGenerationRequest::from(request),
+            )
+            .unwrap_or(Value::Null)
+        })
+        .await
+    }
+
+    /// The capture of transcription `request` (D-038) when its organization
+    /// traces it: the clip's metadata, never its bytes.
+    pub async fn begin_transcription(
+        &self,
+        identity: &VerifiedIdentity,
+        request: &crate::domain::inference::TranscriptionRequest,
+    ) -> Option<Capture> {
+        self.begin_traced(identity, false, || {
+            serde_json::to_value(
+                crate::domain::trace_content::TracedTranscriptionRequest::from(request),
+            )
+            .unwrap_or(Value::Null)
+        })
+        .await
+    }
+
+    /// The capture of speech `request` (D-038) when its organization traces
+    /// it.
+    pub async fn begin_speech(
+        &self,
+        identity: &VerifiedIdentity,
+        request: &crate::domain::inference::SpeechRequest,
+    ) -> Option<Capture> {
+        self.begin_traced(identity, false, || {
+            serde_json::to_value(crate::domain::trace_content::TracedSpeechRequest::from(
+                request,
+            ))
+            .unwrap_or(Value::Null)
+        })
+        .await
+    }
+
+    /// The capture of one realtime response (D-039) when its organization
+    /// traces it: `request` is what the gateway keeps of its input (the
+    /// user's transcripts, never audio), made only when content is kept.
+    pub async fn begin_realtime(
+        &self,
+        identity: &VerifiedIdentity,
+        request: impl FnOnce() -> Value,
+    ) -> Option<Capture> {
+        self.begin_traced(identity, false, request).await
+    }
+
     /// The capture of a request, its traced form made by `request` only when
     /// content is kept. `streams` says its response may arrive as events.
     async fn begin_traced(
@@ -335,6 +394,70 @@ impl Capture {
         let finished_at = Utc::now();
         let response = response.and_then(|response| {
             serde_json::to_value(TracedEmbeddingResponse::from(response)).ok()
+        });
+        self.record(trace_id, response, false, finished_at);
+    }
+
+    /// Records a finished image generation request with `response`, if
+    /// any: each image's type, size and digest, never its data (D-037).
+    pub fn finish_image_generation(
+        self,
+        trace_id: Uuid,
+        response: Option<&crate::domain::inference::ImageGenerationResponse>,
+    ) {
+        let finished_at = Utc::now();
+        let response = response.and_then(|response| {
+            serde_json::to_value(
+                crate::domain::trace_content::TracedImageGenerationResponse::from(response),
+            )
+            .ok()
+        });
+        self.record(trace_id, response, false, finished_at);
+    }
+
+    /// Records a finished transcription with `response`, if any: the
+    /// transcript (D-038).
+    pub fn finish_transcription(
+        self,
+        trace_id: Uuid,
+        response: Option<&crate::domain::inference::TranscriptionResponse>,
+    ) {
+        let finished_at = Utc::now();
+        let response = response.and_then(|response| {
+            serde_json::to_value(
+                crate::domain::trace_content::TracedTranscriptionResponse::from(response),
+            )
+            .ok()
+        });
+        self.record(trace_id, response, false, finished_at);
+    }
+
+    /// Records a finished realtime response (D-039) with what it said, its
+    /// text and transcripts, never its audio; `first_event` when its first
+    /// event arrived.
+    pub fn finish_realtime(
+        mut self,
+        trace_id: Uuid,
+        response: Option<Value>,
+        first_event: Option<DateTime<Utc>>,
+    ) {
+        self.first_event_at = first_event.or(self.first_event_at);
+        self.record(trace_id, response, false, Utc::now());
+    }
+
+    /// Records finished speech with `response`, if any: the audio's format,
+    /// size, duration and digest, never the audio (D-038).
+    pub fn finish_speech(
+        self,
+        trace_id: Uuid,
+        response: Option<&crate::domain::inference::SpeechResponse>,
+    ) {
+        let finished_at = Utc::now();
+        let response = response.and_then(|response| {
+            serde_json::to_value(crate::domain::trace_content::TracedSpeechResponse::from(
+                response,
+            ))
+            .ok()
         });
         self.record(trace_id, response, false, finished_at);
     }

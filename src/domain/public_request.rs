@@ -11,8 +11,10 @@ use serde_json::Value;
 use super::inference::{ChatChoice, EmbeddingResponse, FinishReason};
 
 use super::inference::{
-    ChatMessage, ChatRequest, ChatRole, EmbeddingRequest, ToolCall, ToolChoice, ToolDefinition,
+    ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, ToolCall, ToolChoice,
+    ToolDefinition,
 };
+use super::media::{AudioInput, ImageDetail, ImageInput, MAX_AUDIO_CLIPS, MAX_IMAGES};
 
 pub const MAX_MESSAGES: usize = 128;
 pub const MAX_EMBEDDINGS: usize = 128;
@@ -57,15 +59,26 @@ pub struct ChatBody {
 #[serde(deny_unknown_fields)]
 pub struct PublicMessage {
     pub role: String,
-    /// Required, except on an assistant message that makes tool calls.
+    /// Required, except on an assistant message that makes tool calls:
+    /// text, or an array of content parts (D-036).
     #[serde(default)]
-    pub content: Option<String>,
+    pub content: Option<PublicContent>,
     /// An assistant message's tool calls.
     #[serde(default)]
     pub tool_calls: Option<Vec<PublicToolCall>>,
     /// The call a `tool` message answers.
     #[serde(default)]
     pub tool_call_id: Option<String>,
+}
+
+/// A message's content: text, or parts in OpenAI's shape. Parts are read by
+/// hand so an unknown or malformed one is refused with a reason
+/// (`chat_content_invalid`) rather than as an unreadable body.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum PublicContent {
+    Text(String),
+    Parts(Vec<Value>),
 }
 
 /// The only tool type: `function`.
@@ -143,6 +156,296 @@ pub struct EmbeddingBody {
     pub user: Option<String>,
 }
 
+/// An image generation request body (D-037).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageGenerationBody {
+    pub model: String,
+    pub prompt: String,
+    /// How many images, 1 to [`MAX_GENERATED_IMAGES`]; one when absent.
+    #[serde(default)]
+    pub n: Option<u64>,
+    /// In the provider's terms (`1024x1024`, `16:9`); the route's default
+    /// when absent.
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    /// `png` (the default), `jpeg` or `webp`.
+    #[serde(default)]
+    pub output_format: Option<String>,
+    /// As on chat (D-028).
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// The longest image prompt, in characters (D-037).
+pub const MAX_IMAGE_PROMPT_CHARS: usize = 32_000;
+/// The most images one request may ask for.
+pub const MAX_GENERATED_IMAGES: u64 = 4;
+/// The longest size or quality, in bytes.
+pub const MAX_IMAGE_OPTION_BYTES: usize = 32;
+
+/// The alias and request `body` asks for, or why it is invalid: the detail
+/// of `image_request_invalid` (D-037).
+pub fn image_generation_request(
+    body: ImageGenerationBody,
+) -> Result<(String, crate::domain::inference::ImageRequest), &'static str> {
+    if body.model.trim().is_empty() || body.model.chars().count() > MAX_MODEL_ALIAS_CHARS {
+        return Err("model must be a model alias of 1 to 128 characters");
+    }
+    if body.prompt.trim().is_empty() || body.prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+        return Err("prompt must be 1 to 32000 characters");
+    }
+    let n = body.n.unwrap_or(1);
+    if !(1..=MAX_GENERATED_IMAGES).contains(&n) {
+        return Err("n must be 1 to 4");
+    }
+    let option = |value: &Option<String>| {
+        value.as_ref().is_none_or(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_IMAGE_OPTION_BYTES
+                && !value.chars().any(char::is_control)
+        })
+    };
+    if !option(&body.size) || !option(&body.quality) {
+        return Err("size and quality must each be 1 to 32 bytes");
+    }
+    let output_format = match body.output_format.as_deref() {
+        None => crate::domain::inference::ImageFormat::Png,
+        Some(format) => crate::domain::inference::ImageFormat::parse(format)
+            .ok_or("output_format must be png, jpeg or webp")?,
+    };
+    Ok((
+        body.model,
+        crate::domain::inference::ImageRequest {
+            prompt: body.prompt,
+            n: n as u32,
+            size: body.size,
+            quality: body.quality,
+            output_format,
+        },
+    ))
+}
+
+/// An image generation response (D-037): the images as base64, never URLs.
+#[derive(Debug, Serialize)]
+pub struct ImageGenerationBodyResponse {
+    pub created: i64,
+    pub model: String,
+    pub data: Vec<GeneratedImageItem>,
+    pub usage: Option<UsageResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeneratedImageItem {
+    pub b64_json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revised_prompt: Option<String>,
+}
+
+pub fn image_generation_response(
+    response: crate::domain::inference::ImageGenerationResponse,
+    public_model: &str,
+) -> ImageGenerationBodyResponse {
+    ImageGenerationBodyResponse {
+        created: response.created(),
+        model: public_model.to_owned(),
+        data: response
+            .images()
+            .iter()
+            .map(|image| GeneratedImageItem {
+                b64_json: image.b64_json().to_owned(),
+                revised_prompt: image.revised_prompt().map(str::to_owned),
+            })
+            .collect(),
+        usage: response.usage().map(|value| usage_response(value.usage())),
+    }
+}
+
+/// A transcription request's fields (D-038), as read from its multipart
+/// form: each text field once, the file's bytes once.
+#[derive(Debug, Default)]
+pub struct TranscriptionFields {
+    pub model: Option<String>,
+    pub file: Option<Vec<u8>>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub temperature: Option<String>,
+    pub response_format: Option<String>,
+    pub user: Option<String>,
+}
+
+/// How a transcription is returned (D-038).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TranscriptFormat {
+    /// `{"text", "usage"}`.
+    #[default]
+    Json,
+    /// The transcript alone, as `text/plain`.
+    Text,
+}
+
+/// The longest transcription prompt, in characters (D-038).
+pub const MAX_TRANSCRIPTION_PROMPT_CHARS: usize = 4_096;
+/// The longest language code, in bytes (ISO-639-1 is two; a few take a
+/// region).
+pub const MAX_LANGUAGE_BYTES: usize = 16;
+/// The longest speech input, in characters (D-038), OpenAI's limit.
+pub const MAX_SPEECH_INPUT_CHARS: usize = 4_096;
+/// The longest speech instructions, in characters.
+pub const MAX_SPEECH_INSTRUCTIONS_CHARS: usize = 4_096;
+/// The longest voice name, in bytes.
+pub const MAX_VOICE_BYTES: usize = 64;
+
+/// The alias, request and format `fields` ask for, or why they are
+/// invalid: the detail of `audio_request_invalid` (D-038).
+pub fn transcription_request(
+    fields: TranscriptionFields,
+) -> Result<
+    (
+        String,
+        crate::domain::inference::TranscriptionRequest,
+        TranscriptFormat,
+    ),
+    &'static str,
+> {
+    let model = fields.model.unwrap_or_default();
+    if model.trim().is_empty() || model.chars().count() > MAX_MODEL_ALIAS_CHARS {
+        return Err("model must be a model alias of 1 to 128 characters");
+    }
+    let Some(file) = fields.file else {
+        return Err("file is required");
+    };
+    let audio = super::media::AudioInput::new(file, None).map_err(|error| error.detail())?;
+    if let Some(language) = &fields.language {
+        if language.is_empty()
+            || language.len() > MAX_LANGUAGE_BYTES
+            || !language
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err("language must be a language code such as en");
+        }
+    }
+    if fields
+        .prompt
+        .as_ref()
+        .is_some_and(|prompt| prompt.chars().count() > MAX_TRANSCRIPTION_PROMPT_CHARS)
+    {
+        return Err("prompt must be at most 4096 characters");
+    }
+    let temperature = match fields.temperature.as_deref() {
+        None => None,
+        Some(value) => Some(
+            value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                .ok_or("temperature must be a number from 0 to 1")?,
+        ),
+    };
+    let format = match fields.response_format.as_deref() {
+        None | Some("json") => TranscriptFormat::Json,
+        Some("text") => TranscriptFormat::Text,
+        Some(_) => return Err("response_format must be json or text"),
+    };
+    Ok((
+        model,
+        crate::domain::inference::TranscriptionRequest {
+            audio,
+            language: fields.language,
+            prompt: fields.prompt.filter(|prompt| !prompt.is_empty()),
+            temperature,
+        },
+        format,
+    ))
+}
+
+/// A transcription's JSON response (D-038).
+#[derive(Debug, Serialize)]
+pub struct TranscriptionBodyResponse {
+    pub text: String,
+    pub usage: Option<UsageResponse>,
+}
+
+pub fn transcription_response(
+    response: &crate::domain::inference::TranscriptionResponse,
+) -> TranscriptionBodyResponse {
+    TranscriptionBodyResponse {
+        text: response.text().to_owned(),
+        usage: response.usage().map(|value| usage_response(value.usage())),
+    }
+}
+
+/// A speech request body (D-038).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechBody {
+    pub model: String,
+    pub input: String,
+    pub voice: String,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    /// `mp3` (the default), `opus`, `aac`, `flac`, `wav` or `pcm`.
+    #[serde(default)]
+    pub response_format: Option<String>,
+    /// As on chat (D-028).
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// The alias and request `body` asks for, or why it is invalid: the detail
+/// of `audio_request_invalid` (D-038).
+pub fn speech_request(
+    body: SpeechBody,
+) -> Result<(String, crate::domain::inference::SpeechRequest), &'static str> {
+    if body.model.trim().is_empty() || body.model.chars().count() > MAX_MODEL_ALIAS_CHARS {
+        return Err("model must be a model alias of 1 to 128 characters");
+    }
+    if body.input.trim().is_empty() || body.input.chars().count() > MAX_SPEECH_INPUT_CHARS {
+        return Err("input must be 1 to 4096 characters");
+    }
+    if body.voice.trim().is_empty()
+        || body.voice.len() > MAX_VOICE_BYTES
+        || body.voice.chars().any(char::is_control)
+    {
+        return Err("voice must be a voice name of 1 to 64 bytes");
+    }
+    if body
+        .instructions
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > MAX_SPEECH_INSTRUCTIONS_CHARS)
+    {
+        return Err("instructions must be at most 4096 characters");
+    }
+    if body
+        .speed
+        .is_some_and(|speed| !speed.is_finite() || !(0.25..=4.0).contains(&speed))
+    {
+        return Err("speed must be from 0.25 to 4");
+    }
+    let response_format = match body.response_format.as_deref() {
+        None => crate::domain::inference::SpeechFormat::Mp3,
+        Some(format) => crate::domain::inference::SpeechFormat::parse(format)
+            .ok_or("response_format must be mp3, opus, aac, flac, wav or pcm")?,
+    };
+    Ok((
+        body.model,
+        crate::domain::inference::SpeechRequest {
+            input: body.input,
+            voice: body.voice,
+            instructions: body.instructions.filter(|text| !text.is_empty()),
+            speed: body.speed,
+            response_format,
+            priced_by_character: false,
+        },
+    ))
+}
+
 /// Why a request body is outside the supported bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestBoundError {
@@ -156,6 +459,8 @@ pub enum RequestBoundError {
     /// Tools, tool choice, tool calls or tool results that break the rules
     /// of D-032; the detail says which.
     ChatToolsInvalid(&'static str),
+    /// Content parts that break the rules of D-036; the detail says which.
+    ChatContentInvalid(&'static str),
 }
 
 impl RequestBoundError {
@@ -170,6 +475,7 @@ impl RequestBoundError {
             Self::EmbeddingRequestOutOfBounds => "embedding_request_out_of_bounds",
             Self::EmbeddingInputBoundExceeded => "embedding_input_bound_exceeded",
             Self::ChatToolsInvalid(_) => "chat_tools_invalid",
+            Self::ChatContentInvalid(_) => "chat_content_invalid",
         }
     }
 }
@@ -223,6 +529,7 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
         ));
     }
     let mut messages = Vec::with_capacity(body.messages.len());
+    let mut media = MediaCount::default();
     // The calls of the latest assistant message not yet answered.
     let mut pending: Vec<String> = Vec::new();
     for message in body.messages {
@@ -243,9 +550,10 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
                 "a tool message, and only a tool message, has tool_call_id",
             ));
         }
-        let content = match message.content {
-            Some(content) => content,
-            None if !calls.is_empty() => String::new(),
+        let (content, parts) = match message.content {
+            Some(PublicContent::Text(content)) => (content, Vec::new()),
+            Some(PublicContent::Parts(parts)) => content_parts(parts, role, &mut media)?,
+            None if !calls.is_empty() => (String::new(), Vec::new()),
             None => return Err(RequestBoundError::ChatRequestOutOfBounds),
         };
         add(content.len())?;
@@ -295,6 +603,7 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
             name: None,
             tool_call_id: message.tool_call_id,
             tool_calls,
+            parts,
         });
     }
     if !pending.is_empty() {
@@ -337,6 +646,138 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
 
 fn tools_invalid(detail: &'static str) -> RequestBoundError {
     RequestBoundError::ChatToolsInvalid(detail)
+}
+
+fn content_invalid(detail: &'static str) -> RequestBoundError {
+    RequestBoundError::ChatContentInvalid(detail)
+}
+
+/// The images and audio clips a request carries so far.
+#[derive(Default)]
+struct MediaCount {
+    images: usize,
+    audio: usize,
+}
+
+/// A message's content parts (D-036, D-038), as its text and its parts.
+/// Text-only parts become plain text (joined by newlines), so they reach
+/// every provider as text always has; parts are kept only where there is an
+/// image or audio clip. `media` counts the request's so far.
+fn content_parts(
+    parts: Vec<Value>,
+    role: ChatRole,
+    media: &mut MediaCount,
+) -> Result<(String, Vec<ContentPart>), RequestBoundError> {
+    if parts.is_empty() {
+        return Err(content_invalid("content must not be an empty array"));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Value::Object(mut part) = part else {
+            return Err(content_invalid("a content part must be an object"));
+        };
+        let kind = part.remove("type");
+        match kind.as_ref().and_then(Value::as_str) {
+            Some("text") => {
+                let Some(Value::String(text)) = part.remove("text") else {
+                    return Err(content_invalid("a text part's text must be a string"));
+                };
+                if !part.is_empty() {
+                    return Err(content_invalid("a text part has only type and text"));
+                }
+                out.push(ContentPart::Text(text));
+            }
+            Some("image_url") => {
+                if role != ChatRole::User {
+                    return Err(content_invalid("only user messages carry images"));
+                }
+                let Some(Value::Object(mut image)) = part.remove("image_url") else {
+                    return Err(content_invalid(
+                        "an image_url part's image_url must be an object",
+                    ));
+                };
+                if !part.is_empty() {
+                    return Err(content_invalid(
+                        "an image_url part has only type and image_url",
+                    ));
+                }
+                let Some(Value::String(url)) = image.remove("url") else {
+                    return Err(content_invalid("an image_url's url must be a string"));
+                };
+                let detail = match image.remove("detail") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(detail)) => Some(ImageDetail::parse(&detail).ok_or(
+                        content_invalid("an image's detail must be auto, low or high"),
+                    )?),
+                    Some(_) => {
+                        return Err(content_invalid(
+                            "an image's detail must be auto, low or high",
+                        ));
+                    }
+                };
+                if !image.is_empty() {
+                    return Err(content_invalid("an image_url has only url and detail"));
+                }
+                media.images += 1;
+                if media.images > MAX_IMAGES {
+                    return Err(content_invalid("a request carries at most 20 images"));
+                }
+                let image = ImageInput::from_data_url(&url, detail)
+                    .map_err(|error| content_invalid(error.detail()))?;
+                out.push(ContentPart::Image(image));
+            }
+            // An audio clip (D-038): base64 WAV or MP3, checked and
+            // measured as an image is.
+            Some("input_audio") => {
+                if role != ChatRole::User {
+                    return Err(content_invalid("only user messages carry audio"));
+                }
+                let Some(Value::Object(mut audio)) = part.remove("input_audio") else {
+                    return Err(content_invalid(
+                        "an input_audio part's input_audio must be an object",
+                    ));
+                };
+                if !part.is_empty() {
+                    return Err(content_invalid(
+                        "an input_audio part has only type and input_audio",
+                    ));
+                }
+                let Some(Value::String(data)) = audio.remove("data") else {
+                    return Err(content_invalid("an input_audio's data must be a string"));
+                };
+                let Some(Value::String(format)) = audio.remove("format") else {
+                    return Err(content_invalid(
+                        "an input_audio's format must be wav or mp3",
+                    ));
+                };
+                if !audio.is_empty() {
+                    return Err(content_invalid("an input_audio has only data and format"));
+                }
+                media.audio += 1;
+                if media.audio > MAX_AUDIO_CLIPS {
+                    return Err(content_invalid("a request carries at most 4 audio clips"));
+                }
+                let audio = AudioInput::from_base64(&data, &format)
+                    .map_err(|error| content_invalid(error.detail()))?;
+                out.push(ContentPart::Audio(audio));
+            }
+            _ => {
+                return Err(content_invalid(
+                    "a content part's type must be text, image_url or input_audio",
+                ));
+            }
+        }
+    }
+    let text = out
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(text) => Some(text.as_str()),
+            ContentPart::Image(_) | ContentPart::Audio(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let has_media = out.iter().any(|part| !matches!(part, ContentPart::Text(_)));
+    Ok((text, if has_media { out } else { Vec::new() }))
 }
 
 /// A tool name every provider accepts.
@@ -487,6 +928,22 @@ pub struct UsageResponse {
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub other_tokens: Option<u64>,
+    /// Images generated (D-037); absent for every other operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<u64>,
+    /// Of `input_tokens`, those that were audio (D-038); absent where none
+    /// were counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_input_tokens: Option<u64>,
+    /// Of `output_tokens`, those that were audio (D-038).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_output_tokens: Option<u64>,
+    /// Seconds of audio transcribed, rounded up (D-038).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<u64>,
+    /// Characters spoken (D-038).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
     /// The wire values are lowercase, like every other value in the API; the
     /// domain enums' own serde form is internal.
     pub quality: &'static str,
@@ -558,6 +1015,11 @@ pub fn usage_response(usage: crate::domain::inference::Usage) -> UsageResponse {
         cached_input_tokens: value(usage.cached_input_tokens()),
         reasoning_tokens: value(usage.reasoning_tokens()),
         other_tokens: value(usage.other_tokens()),
+        images: value(usage.image_count()),
+        audio_input_tokens: value(usage.audio_input_tokens()),
+        audio_output_tokens: value(usage.audio_output_tokens()),
+        audio_seconds: value(usage.audio_seconds()),
+        characters: value(usage.characters()),
         quality: quality_value(usage.quality()),
         completeness: completeness_value(usage.completeness()),
     }
@@ -730,5 +1192,155 @@ mod tool_tests {
             .unwrap_err(),
             RequestBoundError::ChatInputBoundExceeded
         );
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clip() -> Vec<u8> {
+        crate::provider::audio::wav_from_pcm(&[0; 48_000])
+    }
+
+    fn fields(file: Option<Vec<u8>>) -> TranscriptionFields {
+        TranscriptionFields {
+            model: Some("whisper".into()),
+            file,
+            ..TranscriptionFields::default()
+        }
+    }
+
+    #[test]
+    fn transcription_fields_are_checked_and_measured() {
+        let (alias, request, format) = transcription_request(TranscriptionFields {
+            language: Some("en".into()),
+            prompt: Some(String::new()),
+            temperature: Some("0.2".into()),
+            response_format: Some("text".into()),
+            ..fields(Some(clip()))
+        })
+        .unwrap();
+        assert_eq!(alias, "whisper");
+        assert_eq!(format, TranscriptFormat::Text);
+        assert_eq!(request.audio.duration_ms(), 1000);
+        assert_eq!(request.prompt, None);
+        assert_eq!(request.temperature, Some(0.2));
+        for (bad, detail) in [
+            (fields(None), "file is required"),
+            (
+                TranscriptionFields {
+                    model: None,
+                    ..fields(Some(clip()))
+                },
+                "model must be a model alias of 1 to 128 characters",
+            ),
+            (
+                TranscriptionFields {
+                    language: Some("en us".into()),
+                    ..fields(Some(clip()))
+                },
+                "language must be a language code such as en",
+            ),
+            (
+                TranscriptionFields {
+                    temperature: Some("NaN".into()),
+                    ..fields(Some(clip()))
+                },
+                "temperature must be a number from 0 to 1",
+            ),
+            (
+                TranscriptionFields {
+                    prompt: Some("x".repeat(4097)),
+                    ..fields(Some(clip()))
+                },
+                "prompt must be at most 4096 characters",
+            ),
+        ] {
+            assert_eq!(transcription_request(bad).unwrap_err(), detail);
+        }
+        assert!(transcription_request(fields(Some(b"garbage".to_vec()))).is_err());
+    }
+
+    #[test]
+    fn speech_bodies_are_bounded() {
+        let body = |value: serde_json::Value| serde_json::from_value::<SpeechBody>(value).unwrap();
+        let (_, request) = speech_request(body(json!({
+            "model": "tts", "input": "héllo", "voice": "alloy", "instructions": ""
+        })))
+        .unwrap();
+        assert_eq!(request.characters(), 5);
+        assert_eq!(request.instructions, None);
+        assert_eq!(
+            request.response_format,
+            crate::domain::inference::SpeechFormat::Mp3
+        );
+        for bad in [
+            json!({"model": "tts", "input": " ", "voice": "alloy"}),
+            json!({"model": "tts", "input": "hi", "voice": ""}),
+            json!({"model": "tts", "input": "hi", "voice": "alloy", "speed": 0.2}),
+            json!({"model": "tts", "input": "hi", "voice": "alloy", "response_format": "m4a"}),
+            json!({"model": "", "input": "hi", "voice": "alloy"}),
+        ] {
+            assert!(speech_request(body(bad.clone())).is_err(), "{bad}");
+        }
+        assert!(
+            serde_json::from_value::<SpeechBody>(
+                json!({"model": "tts", "input": "hi", "voice": "a", "stream": true})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn chat_audio_parts_are_checked_and_kept_in_order() {
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, clip());
+        let part = |format: &str| json!({"type": "input_audio", "input_audio": {"data": data, "format": format}});
+        let body = |content: serde_json::Value, role: &str| {
+            serde_json::from_value::<ChatBody>(json!({
+                "model": "m", "messages": [{"role": role, "content": content}]
+            }))
+            .unwrap()
+        };
+        let (_, request) = chat_request(body(
+            json!([{"type": "text", "text": "What is said?"}, part("wav")]),
+            "user",
+        ))
+        .unwrap();
+        assert!(request.uses_audio());
+        assert_eq!(request.messages[0].content, "What is said?");
+        assert_eq!(request.audio_token_bound(), 64);
+        for (content, role) in [
+            (json!([part("mp3")]), "user"),
+            (json!([part("ogg")]), "user"),
+            (json!([part("wav")]), "system"),
+            (
+                json!([{"type": "input_audio", "input_audio": {"data": "!!", "format": "wav"}}]),
+                "user",
+            ),
+            (
+                json!([{"type": "input_audio", "input_audio": {"data": data, "format": "wav", "x": 1}}]),
+                "user",
+            ),
+            (
+                json!([
+                    part("wav"),
+                    part("wav"),
+                    part("wav"),
+                    part("wav"),
+                    part("wav")
+                ]),
+                "user",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    chat_request(body(content.clone(), role)),
+                    Err(RequestBoundError::ChatContentInvalid(_))
+                ),
+                "{content}"
+            );
+        }
     }
 }

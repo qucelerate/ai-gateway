@@ -565,7 +565,8 @@ pub struct TraceSummary {
     pub end_user: Option<String>,
     /// The public model alias the request named.
     pub alias: Option<String>,
-    /// `chat`, `chat_stream`, `embeddings`, `chat_batch` or `embeddings_batch`; `null` without catalog
+    /// `chat`, `chat_stream`, `embeddings`, `chat_batch`, `embeddings_batch`,
+    /// `image_generation`, `transcription`, `speech` or `realtime`; `null` without catalog
     /// provenance.
     pub operation: Option<String>,
     /// Admission to settlement, in milliseconds; `null` while pending or when

@@ -1,8 +1,8 @@
 # QuCelerate AI Gateway client (Java)
 
 A client for the [QuCelerate AI Gateway](https://gateway.qucelerate.com)
-inference API, contract 1.0.0: chat, streaming chat, and embeddings, each
-with a blocking and a `CompletableFuture` form. It is a transport wrapper;
+inference API, contract 1.0.0: chat, streaming chat, embeddings, image
+generation, transcription, speech, and realtime client secrets, each with a blocking and a `CompletableFuture` form. It is a transport wrapper;
 authorization, budgets, routing, and settlement stay on the gateway. It
 needs Java 17 or later and depends only on `java.net.http` and Jackson.
 
@@ -10,7 +10,7 @@ needs Java 17 or later and depends only on `java.net.http` and Jackson.
 <dependency>
   <groupId>com.qucelerate</groupId>
   <artifactId>qucelerate-ai-gateway</artifactId>
-  <version>2026.11.2</version>
+  <version>2026.12.0</version>
 </dependency>
 ```
 
@@ -37,6 +37,36 @@ try (ChatStream stream = client.chatStream(request)) {
 client.chatAsync(request).thenAccept(answer -> System.out.println(answer.content()));
 ```
 
+Image generation returns base64; `Image.bytes()` decodes it:
+
+```java
+ImageGenerationResponse images = client.imageGenerations(
+        new ImageGenerationRequest("image-default", "A lighthouse at dusk, watercolour")
+                .withSize("1024x1024").withOutputFormat("png"));
+Files.write(Path.of("lighthouse.png"), images.data().get(0).bytes());
+```
+
+Transcription sends the clip's bytes (FLAC, MP3, M4A, Ogg, WAV or WebM, at
+most 25 MB) as a multipart form; speech returns the audio bytes, their
+`contentType()`, and `usage()` read from the response headers (`null` when
+the gateway counted nothing). A chat message takes a WAV or MP3 clip as a
+part:
+
+```java
+TranscriptionResponse transcript = client.audioTranscriptions(
+        new TranscriptionRequest("transcribe-default", Files.readAllBytes(Path.of("memo.wav")), "memo.wav")
+                .withLanguage("en"));
+System.out.println(transcript.text());
+
+SpeechResponse speech = client.audioSpeech(
+        new SpeechRequest("speech-default", "Hello, world.", "alloy").withResponseFormat("mp3"));
+Files.write(Path.of("hello.mp3"), speech.audio());
+
+ChatRequest question = new ChatRequest("chat-audio", List.of(Message.userParts(
+        ContentPart.text("What does the speaker ask?"),
+        ContentPart.audio(Files.readAllBytes(Path.of("memo.wav")), "wav"))));
+```
+
 For reactive code, `stream.publisher(executor)` adapts a stream to a
 `java.util.concurrent.Flow.Publisher<StreamEvent>` that reads on the
 executor as its subscriber requests events and sends exactly one terminal
@@ -53,11 +83,103 @@ GATEWAY_URL=https://gateway.example.com GATEWAY_API_KEY=gw_... \
   java -cp "target/examples:target/classes:$(cat classpath.txt)" Chat chat-default "Say hello."
 ```
 
+## Realtime voice
+
+The gateway relays OpenAI's Realtime API as a WebSocket at
+`/api/inference/v1/realtime` (D-039). The client does not hold the session;
+it gives you the URI and the credentials, and any WebSocket library speaks
+the events (OpenAI Realtime events as JSON text frames). With the JDK's
+`java.net.http.WebSocket` and a server-side key:
+
+```java
+GatewayClient client = GatewayClient.builder("https://gateway.example.com")
+        .apiKey(System.getenv("GATEWAY_API_KEY"))
+        .build();
+CompletableFuture<JsonNode> done = new CompletableFuture<>();
+ObjectMapper json = new ObjectMapper();
+
+WebSocket.Builder builder = HttpClient.newHttpClient().newWebSocketBuilder();
+client.realtimeHeaders().forEach(builder::header);       // Authorization: Bearer gw_...
+WebSocket socket = builder.buildAsync(client.realtimeUri("voice"), new WebSocket.Listener() {
+    private final StringBuilder text = new StringBuilder();
+
+    @Override
+    public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+        text.append(data);
+        if (last) {
+            try {
+                JsonNode event = json.readTree(text.toString());
+                switch (event.path("type").asText()) {
+                    case "response.output_text.delta", "response.output_audio_transcript.delta" ->
+                            System.out.print(event.path("delta").asText());
+                    case "response.done" -> done.complete(event.path("response").path("usage"));
+                    case "error" -> done.completeExceptionally(new IllegalStateException(
+                            event.path("error").path("code").asText() + ": "
+                                    + event.path("error").path("message").asText()));
+                    default -> { }
+                }
+            } catch (IOException error) {
+                done.completeExceptionally(error);
+            }
+            text.setLength(0);
+        }
+        webSocket.request(1);
+        return null;
+    }
+
+    @Override
+    public void onError(WebSocket webSocket, Throwable error) {
+        done.completeExceptionally(error);
+    }
+}).join();
+
+socket.sendText("""
+        {"type":"session.update","session":{"type":"realtime","instructions":"Answer in one sentence."}}""", true).join();
+socket.sendText("""
+        {"type":"conversation.item.create","item":{"type":"message","role":"user",\
+        "content":[{"type":"input_text","text":"What is a gateway?"}]}}""", true).join();
+socket.sendText("{\"type\":\"response.create\"}", true).join();
+System.out.println("\nusage: " + done.join());
+socket.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+```
+
+Send audio as `input_audio_buffer.append` events (base64 PCM16 at 24 kHz by
+default) and play back `response.output_audio.delta`.
+
+A browser cannot set headers on a WebSocket and must never hold an API key.
+Your server mints a single-use client secret instead and hands `value` to the
+page. No `Idempotency-Key` is sent: a retried mint only makes another secret,
+and an unused one expires.
+
+```java
+RealtimeClientSecret secret = client.realtimeClientSecret("voice", 120, "user-42");
+// secret.value() (gwrt_...), secret.expiresAt() (Unix seconds), secret.model()
+```
+
+The page offers it as subprotocols beside `realtime`, in JavaScript
+`new WebSocket(url, ['realtime', 'gateway-client-secret.' + value])`.
+`GatewayClient.realtimeSubprotocols(secret.value())` returns that list, for
+example to try a secret from Java:
+
+```java
+List<String> protocols = GatewayClient.realtimeSubprotocols(secret.value());
+WebSocket browserLike = HttpClient.newHttpClient().newWebSocketBuilder()
+        .subprotocols(protocols.get(0), protocols.subList(1, protocols.size()).toArray(String[]::new))
+        .buildAsync(client.realtimeUri("voice"), listener)
+        .join();
+```
+
+A secret opens one session, on the alias it was minted for, within
+`expiresIn` seconds (10 to 600, 60 by default). An alias with no realtime
+route is refused with `realtime_unsupported`; see the gateway's realtime
+quickstart for close codes and what the gateway enforces.
+
 ## Behavior
 
-- **Idempotency.** Every call sends an `Idempotency-Key`: a generated UUID,
+- **Idempotency.** Every inference call sends an `Idempotency-Key`: a generated UUID,
   or `CallOptions.idempotencyKey(...)` when you set one. A retry of the call
-  reuses it, so the gateway never runs or charges the call twice.
+  reuses it, so the gateway never runs or charges the call twice. A realtime
+  client secret mint sends none; it is retried on the same codes.
 - **Retries.** The client retries automatically only when the gateway
   refused the request before reserving anything (`rate_limit_exceeded`,
   `concurrency_limit_exceeded`, `provider_circuit_open`), at most
@@ -86,11 +208,12 @@ GATEWAY_URL=https://gateway.example.com GATEWAY_API_KEY=gw_... \
 - **Limits.** A successful non-streaming body over 64 MiB fails with
   `DecodeException` (`Builder.maxResponseBytes`); an error body is read up
   to 1 MiB.
-- **Request IDs.** `ChatResponse.requestId()`, `EmbeddingResponse.requestId()`
-  and `ChatStream.requestId()` hold the `X-Request-Id` response header; quote
+- **Request IDs.** `ChatResponse.requestId()`, `EmbeddingResponse.requestId()`,
+  `ImageGenerationResponse.requestId()`, `TranscriptionResponse.requestId()`,
+  `SpeechResponse.requestId()`, `RealtimeClientSecret.requestId()` and `ChatStream.requestId()` hold the `X-Request-Id` response header; quote
   it when reporting a problem. `CallOptions.withRequestId` sends your own.
 - **Secrets.** The API key is never logged; `GatewayClient.toString()`
-  redacts it.
+  redacts it, as `RealtimeClientSecret.toString()` does the secret.
 
 ## Tests
 

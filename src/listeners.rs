@@ -350,7 +350,10 @@ pub async fn serve_tls(
     let config = certificate.server_config(&[b"h2", b"http/1.1"])?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let graceful = GracefulShutdown::new();
-    let builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    // Realtime sessions (D-039) open over HTTP/2 with an extended CONNECT
+    // (RFC 8441), as over HTTP/1.1 with an upgrade.
+    builder.http2().enable_connect_protocol();
     loop {
         let (stream, remote) = tokio::select! {
             accepted = listener.accept() => match accepted {

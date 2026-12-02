@@ -22,7 +22,7 @@ if(GATEWAY_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-set(GATEWAY_SOURCES src/common.c src/sse.c src/objects.c src/decode.c src/client.c src/batches.c)
+set(GATEWAY_SOURCES src/common.c src/sse.c src/objects.c src/decode.c src/client.c src/batches.c src/realtime.c)
 
 add_library(gateway_objects OBJECT ${GATEWAY_SOURCES} src/json.c)
 set_target_properties(gateway_objects PROPERTIES

@@ -79,10 +79,46 @@ for (const page of pages) {
 }
 
 function checkCurl(at, body) {
-  const commands = shellCommands(body).filter(command => /^\s*curl\b/.test(command));
+  const all = shellCommands(body);
+  const commands = all.filter(command => /^\s*curl\b/.test(command));
   // A fence that calls the gateway but yields no command was misparsed.
   if (commands.length === 0) return fail(at, 'shell example mentions curl but no curl command could be read');
-  for (const command of commands) checkCurlCommand(at, command);
+  // A body too large for an argument is written to a file by `printf`
+  // (a shell builtin) and sent as `@file`: its template is checked, each
+  // `%s` standing for base64 data.
+  const files = new Map();
+  for (const command of all) {
+    const written = /^\s*printf\s+'([^']*)'.*>\s*(\S+)\s*$/s.exec(command);
+    if (written) files.set(written[2], written[1].replaceAll('%s', 'AAAA'));
+  }
+  for (const command of commands) checkCurlCommand(at, command, files);
+}
+
+/** A multipart request's `-F name=value` fields (D-038): each a field the
+ * form's schema names, every required one present, a file sent as `@path`
+ * and a text field within its enum where it has one. */
+function checkForm(at, path, command, schema) {
+  const fields = [...command.matchAll(/(?:^|\s)(?:-F|--form(?:-string)?)\s+(?:"([^"]*)"|'([^']*)'|(\S+))/g)]
+    .map(match => match[1] ?? match[2] ?? match[3]);
+  if (fields.length === 0) return fail(at, `curl ${path} sends no -F form fields`);
+  const seen = new Set();
+  for (const field of fields) {
+    const [name, ...rest] = field.split('=');
+    const value = rest.join('=');
+    const property = schema.properties?.[name];
+    if (!property) {
+      fail(at, `curl ${path} sends form field ${name}, which the contract does not define`);
+      continue;
+    }
+    if (seen.has(name)) fail(at, `curl ${path} sends form field ${name} twice`);
+    seen.add(name);
+    const isFile = property.contentMediaType !== undefined;
+    if (isFile !== value.startsWith('@')) fail(at, `curl ${path} form field ${name} must ${isFile ? '' : 'not '}be a file (@path)`);
+    if (property.enum && !property.enum.includes(value)) fail(at, `curl ${path} form field ${name}=${value} is not one of ${property.enum.join(', ')}`);
+  }
+  for (const name of schema.required ?? []) {
+    if (!seen.has(name)) fail(at, `curl ${path} omits the required form field ${name}`);
+  }
 }
 
 /** A shell snippet's commands: split at newlines outside quotes, with
@@ -111,7 +147,7 @@ function shellCommands(body) {
   return commands.filter(command => command.trim());
 }
 
-function checkCurlCommand(at, command) {
+function checkCurlCommand(at, command, files = new Map()) {
   const path = /\$GATEWAY_BASE_URL(\/[^"'\s]*)/.exec(command)?.[1];
   // The method as curl decides it: -X/--request, else -I/-G, else POST for -d.
   const explicit = /(?:^|\s)(?:-X\s*|--request[\s=])["']?([A-Za-z]+)/.exec(command)?.[1];
@@ -125,8 +161,11 @@ function checkCurlCommand(at, command) {
     }
   }
   if (!headers.has('authorization')) fail(at, `curl ${path} sends no Authorization header`);
+  const form = operation.requestBody?.content?.['multipart/form-data']?.schema;
+  if (form) return checkForm(at, path, command, resolve(form));
   const schema = operation.requestBody?.content?.['application/json']?.schema;
-  const data = /(?:-d|--data(?:-raw|-binary)?)\s+'([^']*)'/.exec(command)?.[1];
+  const file = /(?:-d|--data(?:-binary)?)\s+@(\S+)/.exec(command)?.[1];
+  const data = /(?:-d|--data(?:-raw|-binary)?)\s+'([^']*)'/.exec(command)?.[1] ?? files.get(file);
   if (!schema) return;
   if (data === undefined) return fail(at, `curl ${path} sends no -d body`);
   let json;
@@ -152,12 +191,19 @@ function checkJson(at, body) {
     if (!chat(json)) fail(at, `chat response example does not match ChatResponse: ${errorsOf(chat)}`);
     return;
   }
+  // A realtime client secret (D-039): an object with `value` and
+  // `expires_at`.
+  if (json && typeof json === 'object' && !Array.isArray(json) && 'value' in json && 'expires_at' in json) {
+    const secret = schemaFor('RealtimeClientSecret');
+    if (!secret(json)) fail(at, `client secret example does not match RealtimeClientSecret: ${errorsOf(secret)}`);
+    return;
+  }
   // A problem document is the other response shape shown on its own: any
   // object using its fields is one, and is checked whole, so dropping a
   // required field fails rather than escaping the check.
   const problemFields = Object.keys(raw.components.schemas.Problem.properties ?? {});
   if (!json || typeof json !== 'object' || Array.isArray(json) || !Object.keys(json).some(key => problemFields.includes(key))) {
-    return fail(at, 'JSON example matches no schema the checks know (only problem documents are expected)');
+    return fail(at, 'JSON example matches no schema the checks know (only chat responses, realtime client secrets and problem documents are expected)');
   }
   const validate = schemaFor('Problem');
   if (!validate(json)) fail(at, `problem example does not match Problem: ${errorsOf(validate)}`);

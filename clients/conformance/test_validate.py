@@ -83,12 +83,91 @@ class ValidatorRejects(unittest.TestCase):
             target["status"] = 418
         validate.validate_case(mutated, DOCUMENT, SAME_KEY, STATUSES)
 
+    def test_a_transcription_form_that_differs_from_the_call(self) -> None:
+        mutated = case("31")
+        mutated["expect_request"]["multipart"]["fields"]["temperature"] = "0.50"
+        self.assert_rejected(mutated)
+        mutated = case("31")
+        del mutated["expect_request"]["multipart"]["fields"]["response_format"]
+        self.assert_rejected(mutated)
+        mutated = case("31")
+        mutated["expect_request"]["multipart"]["file"]["filename"] = 'memo "1".wav'
+        self.assert_rejected(mutated)
+        mutated = case("31")
+        mutated["call"]["body"]["response_format"] = "text"
+        mutated["expect_request"]["multipart"]["fields"]["response_format"] = "text"
+        self.assert_rejected(mutated)
+        mutated = case("31")
+        mutated["call"]["body"]["temperature"] = 3
+        mutated["expect_request"]["multipart"]["fields"]["temperature"] = "3"
+        self.assert_rejected(mutated)
+
+    def test_speech_audio_and_its_usage_headers(self) -> None:
+        mutated = case("33")
+        mutated["expect"]["result"]["usage"]["characters"] = 12
+        self.assert_rejected(mutated)
+        mutated = case("33")
+        mutated["responses"][0]["headers"]["x-gateway-usage-quality"] = "guessed"
+        self.assert_rejected(mutated)
+        mutated = case("33")
+        mutated["responses"][0]["headers"]["content-type"] = "application/json"
+        self.assert_rejected(mutated)
+        mutated = case("33")
+        mutated["expect"]["result"]["audio"] = "AAAA"
+        self.assert_rejected(mutated)
+        mutated = case("01")
+        mutated["responses"][0] = {"status": 200, "headers": {"content-type": "audio/mpeg"}, "base64": "AAAA"}
+        self.assert_rejected(mutated)
+
     def test_wrong_stream_events(self) -> None:
         mutated = case("07")
         mutated["expect"]["events"][0]["data"]["model"] = "other"
         self.assert_rejected(mutated)
         mutated = case("11")
         mutated["expect"]["error"] = {"kind": "protocol"}
+        self.assert_rejected(mutated)
+
+
+class RealtimeClientSecret(unittest.TestCase):
+    def assert_rejected(self, mutated: dict) -> None:
+        with self.assertRaises(validate.CaseError):
+            validate.validate_case(mutated, DOCUMENT, SAME_KEY, STATUSES)
+
+    def test_a_mint_sends_no_idempotency_key(self) -> None:
+        mutated = case("36")
+        mutated["expect_request"]["absent_headers"] = []
+        self.assert_rejected(mutated)
+        mutated = case("36")
+        mutated["expect_request"]["generated_idempotency_key"] = True
+        self.assert_rejected(mutated)
+        mutated = case("36")
+        mutated["call"]["idempotency_key"] = "mint-1"
+        self.assert_rejected(mutated)
+        mutated = case("37")
+        mutated["expect"]["same_idempotency_key"] = True
+        self.assert_rejected(mutated)
+
+    def test_a_mint_body_and_secret_follow_the_contract(self) -> None:
+        mutated = case("36")
+        mutated["call"]["body"]["expires_in"] = 601
+        mutated["expect_request"]["body"]["expires_in"] = 601
+        self.assert_rejected(mutated)
+        mutated = case("37")
+        mutated["call"]["body"]["user"] = None
+        mutated["expect_request"]["body"]["user"] = None
+        self.assert_rejected(mutated)
+        mutated = case("36")
+        del mutated["responses"][0]["json"]["expires_at"]
+        self.assert_rejected(mutated)
+        mutated = case("36")
+        mutated["expect"]["result"]["value"] = "gwrt_other"
+        self.assert_rejected(mutated)
+
+    def test_realtime_unsupported_is_a_404(self) -> None:
+        mutated = case("38")
+        mutated["responses"][0]["status"] = 400
+        mutated["responses"][0]["json"]["status"] = 400
+        mutated["expect"]["error"]["status"] = 400
         self.assert_rejected(mutated)
 
 

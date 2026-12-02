@@ -45,6 +45,7 @@ pub mod price_adoption;
 pub(crate) mod provider_resolver;
 pub(crate) mod provider_retry;
 pub mod rate_limits;
+pub mod realtime;
 pub mod reporting;
 pub mod retention;
 pub(crate) mod routing;
@@ -377,6 +378,10 @@ impl AppState {
 
     pub fn identity(&self) -> &IdentityStore {
         &self.identity
+    }
+    /// Browser client secrets for realtime sessions (D-039).
+    pub fn realtime_secrets(&self) -> crate::persistence::realtime::RealtimeSecretStore {
+        crate::persistence::realtime::RealtimeSecretStore::new(self.db.clone())
     }
     pub fn invitations(&self) -> crate::persistence::invitations::InvitationStore {
         crate::persistence::invitations::InvitationStore::new(self.db.clone())

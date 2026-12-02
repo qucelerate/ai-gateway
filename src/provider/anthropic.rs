@@ -19,9 +19,9 @@ use crate::{
     domain::discovery::{DiscoveredModel, ModelListBuilder},
     domain::inference::{
         ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent,
-        ChoiceFinished, FinishReason, InferenceContext, ProviderError, ProviderErrorCategory,
-        ResponseCompletion, ResponseStarted, SafeMetadata, StreamChoiceDelta, TokenCounter,
-        ToolCall, ToolCallDelta, ToolChoice, Usage, UsageSnapshot,
+        ChoiceFinished, ContentPart, FinishReason, InferenceContext, ProviderError,
+        ProviderErrorCategory, ResponseCompletion, ResponseStarted, SafeMetadata,
+        StreamChoiceDelta, TokenCounter, ToolCall, ToolCallDelta, ToolChoice, Usage, UsageSnapshot,
     },
 };
 
@@ -671,6 +671,9 @@ fn message_params(model: &str, request: &ChatRequest) -> Result<Value, ProviderE
         let is_result = message.role == ChatRole::Tool;
         match message.role {
             ChatRole::System => system.push(message.content.clone()),
+            ChatRole::User if !message.parts.is_empty() => {
+                messages.push(json!({"role": "user", "content": content_blocks(message)}))
+            }
             ChatRole::User => messages.push(json!({"role":"user","content":message.content})),
             ChatRole::Assistant if message.tool_calls.is_empty() => {
                 messages.push(json!({"role":"assistant","content":message.content}))
@@ -755,6 +758,30 @@ fn message_params(model: &str, request: &ChatRequest) -> Result<Value, ProviderE
         }
     }
     Ok(body)
+}
+
+/// A user message's parts as Anthropic content blocks (D-036): text, and
+/// each image as a base64 `image` block, in order. Anthropic refuses empty
+/// text blocks, so those are left out.
+fn content_blocks(message: &ChatMessage) -> Vec<Value> {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(text) if text.is_empty() => None,
+            ContentPart::Text(text) => Some(json!({"type": "text", "text": text})),
+            ContentPart::Image(image) => Some(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.media_type().as_str(),
+                                "data": image.base64(),
+            },
+            })),
+            // Refused before the body is built (`validate_text_request`).
+            ContentPart::Audio(_) => None,
+        })
+        .collect()
 }
 
 /// Anthropic's stop reason in the contract's terms: a stop to call tools is
@@ -919,6 +946,13 @@ fn parse_count_tokens(value: Value) -> Result<u64, ProviderError> {
 }
 
 pub(super) fn validate_text_request(request: &ChatRequest) -> Result<(), ProviderError> {
+    // Anthropic's API hears no audio (D-038): a request carrying a clip is
+    // refused before it is sent, never sent without it.
+    if request.uses_audio() {
+        return Err(ProviderError::not_sent(
+            ProviderErrorCategory::UnsupportedFeature,
+        ));
+    }
     let mut system_seen = false;
     for (index, message) in request.messages.iter().enumerate() {
         match message.role {
@@ -1005,6 +1039,7 @@ fn parse_response(value: Value, request_id: Option<String>) -> Result<ChatRespon
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason: reason,
         tool_calls,
@@ -1455,6 +1490,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),
@@ -1641,6 +1677,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::User,
@@ -1648,6 +1685,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
             ],
             temperature: Some(0.2),
@@ -1664,6 +1702,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: None,
             max_tokens: Some(1),
@@ -1688,6 +1727,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: None,
             max_tokens: Some(1),
@@ -1702,6 +1742,7 @@ mod tests {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         });
         assert!(
             adapter
@@ -1716,6 +1757,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: None,
             max_tokens: Some(1),
@@ -1875,6 +1917,7 @@ mod tests {
                         name: None,
                         tool_call_id: None,
                         tool_calls: Vec::new(),
+                        parts: Vec::new(),
                     }],
                     temperature: None,
                     max_tokens: Some(1),
@@ -1947,6 +1990,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::User,
@@ -1954,6 +1998,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
             ],
             temperature: Some(0.2),
@@ -2085,6 +2130,7 @@ mod tests {
                         name: None,
                         tool_call_id: None,
                         tool_calls: Vec::new(),
+                        parts: Vec::new(),
                     }],
                     temperature: None,
                     max_tokens: Some(3),
@@ -2388,6 +2434,22 @@ mod tests {
     use crate::provider::tools::tool_conversation;
 
     #[test]
+    fn images_map_to_base64_image_blocks_in_order() {
+        let request = crate::provider::tools::image_request();
+        let image = request.messages[0].images().next().unwrap().base64();
+        let body = message_params("claude-x", &request).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "What is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": image}},
+                {"type": "text", "text": "Be brief."}
+            ])
+        );
+    }
+
+    #[test]
     fn tools_map_to_tool_use_and_one_user_turn_of_results() {
         let body = message_params("claude-x", &tool_conversation()).unwrap();
         assert_eq!(
@@ -2549,5 +2611,36 @@ mod tests {
             event,
             ChatStreamEvent::ChoiceFinished(finished) if finished.finish_reason().0 == "tool_calls"
         )));
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use crate::domain::inference::{ChatMessage, ChatRequest, ChatRole, ContentPart};
+
+    /// Neither Anthropic nor Bedrock hears audio (D-038): a request with a
+    /// clip is refused before it is sent, never sent without it.
+    #[test]
+    fn audio_is_refused_unsent() {
+        let audio = crate::domain::media::AudioInput::new(
+            crate::provider::audio::wav_from_pcm(&[0; 4_800]),
+            None,
+        )
+        .unwrap();
+        let request = ChatRequest {
+            messages: vec![ChatMessage {
+                parts: vec![ContentPart::Text("hi".into()), ContentPart::Audio(audio)],
+                ..ChatMessage::text(ChatRole::User, "hi")
+            }],
+            ..Default::default()
+        };
+        let error = super::validate_text_request(&request).unwrap_err();
+        assert!(error.was_not_sent());
+        assert_eq!(
+            error.category(),
+            crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
+        );
+        let error = crate::provider::bedrock::validate_audio_for_tests(&request).unwrap_err();
+        assert!(error.was_not_sent());
     }
 }

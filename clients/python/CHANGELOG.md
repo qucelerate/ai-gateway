@@ -7,6 +7,59 @@ calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
 
+## Unreleased
+
+## 2026.12.0
+
+### Added
+
+- Image input (D-036): a user message's `content` may be a list of content parts, text and
+  images, instead of a string: `TextContentPart`, `ImageContentPart` (a base64 `data:` URL and
+  an optional `detail`; `ImageContentPart.from_bytes(data, media_type)` encodes the bytes) and
+  `image_data_url`. Dict messages may carry parts as dicts or these classes. String content is
+  sent as before. A model alias whose deployments do not take images refuses the request with
+  `images_unsupported`.
+- Image generation (D-037): `Client.image_generations(model, prompt, *, n=None, size=None,
+  quality=None, output_format=None, user=None, idempotency_key=None, request_id=None)` and
+  its `AsyncClient` counterpart call `POST /api/inference/v1/images/generations`, with an
+  `Idempotency-Key` and the same retry rule as every other call. They return an
+  `ImageGenerationResponse` (`created`, `model`, `data`, `usage`, `request_id`); each
+  `GeneratedImage` has `b64_json`, an optional `revised_prompt` and `bytes()`, which decodes
+  it, and `response.images` lists every image's bytes. `Usage` gains `images`, the images
+  returned, set on image generation only (None and left out of `to_dict()` elsewhere).
+  Refusals come as `ProblemError` with `image_request_invalid` or `image_options_unsupported`.
+- Audio (D-038): `Client.audio_transcriptions(model, file, *, filename=None, language=None,
+  prompt=None, temperature=None, user=None, idempotency_key=None, request_id=None)` sends
+  `POST /api/inference/v1/audio/transcriptions` as a multipart form (built once, so a retry
+  resends it unchanged; `response_format` is always `json`). `file` is the clip's bytes, a path,
+  or a binary file object, sent as is; `filename` defaults to its base name, else `audio`. It
+  returns a `TranscriptionResponse` (`text`, `usage`, `request_id`).
+  `Client.audio_speech(model, input, voice, *, instructions=None, speed=None,
+  response_format=None, user=None, idempotency_key=None, request_id=None)` calls
+  `POST /api/inference/v1/audio/speech` and returns a `SpeechResponse`: `audio` (the body's
+  bytes), `content_type`, `request_id`, and `usage` read from the `X-Gateway-Usage-*` headers
+  (None when none is sent; `to_dict()` gives `audio` as base64). Both have `AsyncClient`
+  counterparts, an `Idempotency-Key` and the usual retry rule.
+- Audio input in chat (D-038): `InputAudioContentPart` (`data` in base64, `format` `wav` or
+  `mp3`; `InputAudioContentPart.from_bytes(data, format)` encodes the bytes), sent as an
+  `input_audio` part. A model alias whose deployments do not take audio refuses it with
+  `audio_input_unsupported`.
+- `Usage` gains `audio_input_tokens`, `audio_output_tokens`, `audio_seconds` and `characters`,
+  each None and left out of `to_dict()` where not counted. `Usage.quality` and
+  `Usage.completeness` are typed `Optional[str]`: a speech call's usage has them None when the
+  gateway sent no such header. Audio refusals come as `ProblemError` with
+  `audio_request_invalid` or `audio_options_unsupported`.
+- Realtime voice (D-039): `Client.realtime_client_secret(model, *, expires_in=None, user=None,
+  request_id=None)` and its `AsyncClient` counterpart mint a single-use client secret
+  (`POST /api/inference/v1/realtime/client_secrets`) for a browser session, returning a
+  `RealtimeClientSecret` (`value`, `expires_at`, `model`, `request_id`; `repr` hides `value`).
+  The call sends no `Idempotency-Key` and is retried on the same codes as every call.
+  `realtime_url(model)` gives the session's `wss://` (or `ws://`) URL, `realtime_headers()` the
+  bearer header for a server, and `realtime_subprotocols(secret)` (a function, and a static
+  method on both clients) the subprotocols a secret is offered with. The client does not open
+  the WebSocket; the README shows a session with `websockets`. An alias with no realtime route
+  is refused with `realtime_unsupported`.
+
 ## 2026.11.2
 
 - No changes to this client; it is released with the gateway under the same version.

@@ -46,7 +46,8 @@ pub enum UsageDimension {
     Deployment,
     ProviderFamily,
     Location,
-    /// `chat`, `chat_stream`, `embeddings`, `chat_batch` or `embeddings_batch`.
+    /// `chat`, `chat_stream`, `embeddings`, `chat_batch`, `embeddings_batch`,
+    /// `image_generation`, `transcription`, `speech` or `realtime`.
     Operation,
     /// `succeeded`, `failed`, `pending`, `expired` (never reached the provider), `unknown` (closed by expiry after a claim) or `failed-over`.
     Status,

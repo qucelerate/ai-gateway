@@ -1,7 +1,8 @@
 /*
  * gateway.h: a C client for the Gateway inference API, contract 1.0.0.
  *
- * Chat, streaming chat, embeddings, and batch files and batches over HTTPS
+ * Chat, streaming chat, embeddings, image generation, audio (transcription
+ * and speech), batch files and batches, and realtime client secrets over HTTPS
  * (libcurl). The client is a transport wrapper: authorization, budgets,
  * routing and settlement stay on the gateway.
  *
@@ -26,8 +27,9 @@
  * response, stream or options object is used by one thread at a time;
  * gw_cancel_trigger may be called from any thread.
  *
- * Retries. Chat, streams, embeddings and gw_batch_create send an
- * Idempotency-Key. Every call is retried automatically only when the gateway
+ * Retries. Chat, streams, embeddings, image generation, audio and
+ * gw_batch_create send an
+ * Idempotency-Key; gw_realtime_client_secret sends none. Every call is retried automatically only when the gateway
  * refused it before reserving or doing anything
  * (rate_limit_exceeded, concurrency_limit_exceeded, provider_circuit_open),
  * waiting Retry-After (at most 60 seconds, 1 second when absent).
@@ -61,12 +63,21 @@ extern "C" {
 #endif
 
 #define GW_VERSION_MAJOR 2026
-#define GW_VERSION_MINOR 11
-#define GW_VERSION_PATCH 2
+#define GW_VERSION_MINOR 12
+#define GW_VERSION_PATCH 0
 /* The same version as a string; CMakeLists.txt reads the version from here. */
-#define GW_VERSION_STRING "2026.11.2"
+#define GW_VERSION_STRING "2026.12.0"
 /* Defined when this header declares the files and batches calls. */
 #define GW_HAS_BATCHES 1
+/* Defined when this header declares image generation (gw_image_generations). */
+#define GW_HAS_IMAGES 1
+/*
+ * Defined when this header declares audio (D-038): gw_audio_transcriptions,
+ * gw_audio_speech, gw_chat_request_add_audio_part and the audio usage counters.
+ */
+#define GW_HAS_AUDIO 1
+/* Defined when this header declares realtime client secrets (gw_realtime_client_secret). */
+#define GW_HAS_REALTIME 1
 
 /* ---------------------------------------------------------------- status */
 
@@ -208,6 +219,9 @@ GW_API void gw_call_options_free(gw_call_options *options);
 
 typedef struct gw_chat_request gw_chat_request;
 typedef struct gw_embedding_request gw_embedding_request;
+typedef struct gw_image_request gw_image_request;
+typedef struct gw_transcription_request gw_transcription_request;
+typedef struct gw_speech_request gw_speech_request;
 
 GW_API gw_chat_request *gw_chat_request_new(const char *model);
 /** Append a message; `role` is system, developer, user, assistant or tool. */
@@ -246,6 +260,41 @@ GW_API gw_status gw_chat_request_add_tool_result(gw_chat_request *request, const
 /** gw_chat_request_add_tool_result with content of `length` bytes, which may include NUL bytes. */
 GW_API gw_status gw_chat_request_add_tool_result_n(gw_chat_request *request, const char *tool_call_id,
                                                    const char *content, size_t length);
+/*
+ * Content parts (D-036): a user message's content as an array of text and
+ * image parts instead of a string. Each call appends one part to the last
+ * message, which must be a user message (GW_E_CONFIG otherwise); the first
+ * turns its content into an array, a non-empty string content becoming its
+ * first text part. Text parts are joined with newlines. A model alias whose
+ * deployments do not all take images refuses the call (images_unsupported).
+ */
+/** Append a text part to the last (user) message. */
+GW_API gw_status gw_chat_request_add_text_part(gw_chat_request *request, const char *text);
+/** gw_chat_request_add_text_part with `length` bytes, which may include NUL bytes. */
+GW_API gw_status gw_chat_request_add_text_part_n(gw_chat_request *request, const char *text, size_t length);
+/**
+ * Append an image part given as a base64 data: URL (PNG, JPEG, GIF or WebP,
+ * at most 3.75 MB decoded and 8,000 pixels a side, at most 20 per request;
+ * the gateway never fetches URLs). `detail` is "auto", "low" or "high", read
+ * by OpenAI-family providers only, or NULL for none.
+ */
+GW_API gw_status gw_chat_request_add_image_url_part(gw_chat_request *request, const char *url, const char *detail);
+/**
+ * Append an image part from the image's `length` bytes and `media_type`
+ * (image/png, image/jpeg, image/gif or image/webp), sent base64-encoded as a
+ * data: URL. `detail` as for gw_chat_request_add_image_url_part.
+ */
+GW_API gw_status gw_chat_request_add_image_part(gw_chat_request *request, const void *data, size_t length,
+                                                const char *media_type, const char *detail);
+/**
+ * Append an audio part (D-038) from the clip's `length` bytes, sent
+ * base64-encoded as {"type":"input_audio","input_audio":{"data","format"}}.
+ * `format` is "wav" or "mp3" and must match the bytes; a clip is at most
+ * 25 MB, at most 4 per request. A model alias whose deployments do not all
+ * take audio refuses the call (audio_input_unsupported).
+ */
+GW_API gw_status gw_chat_request_add_audio_part(gw_chat_request *request, const void *data, size_t length,
+                                                const char *format);
 GW_API void gw_chat_request_free(gw_chat_request *request);
 
 GW_API gw_embedding_request *gw_embedding_request_new(const char *model);
@@ -254,6 +303,60 @@ GW_API gw_status gw_embedding_request_add_input(gw_embedding_request *request, c
 /** gw_embedding_request_add_input with `length` bytes, which may include NUL bytes. */
 GW_API gw_status gw_embedding_request_add_input_n(gw_embedding_request *request, const char *input, size_t length);
 GW_API void gw_embedding_request_free(gw_embedding_request *request);
+
+/**
+ * An image generation request (D-037): `prompt` (at most 32,000 characters)
+ * for the image model alias `model`. NULL when either is NULL. Unset options
+ * use the route's defaults.
+ */
+GW_API gw_image_request *gw_image_request_new(const char *model, const char *prompt);
+/** How many images, 1 to 4 (default 1); GW_E_CONFIG otherwise. */
+GW_API gw_status gw_image_request_set_n(gw_image_request *request, int n);
+/** A size the alias's route lists, in the provider's terms ("1024x1024", "16:9"). */
+GW_API gw_status gw_image_request_set_size(gw_image_request *request, const char *size);
+/** A quality the alias's route lists, in the provider's terms ("high", "standard", "2K"). */
+GW_API gw_status gw_image_request_set_quality(gw_image_request *request, const char *quality);
+/** "png" (the default), "jpeg" or "webp". */
+GW_API gw_status gw_image_request_set_output_format(gw_image_request *request, const char *output_format);
+/** The end user, as OpenAI's `user` field; used where Gateway-End-User is not sent. */
+GW_API gw_status gw_image_request_set_user(gw_image_request *request, const char *user);
+GW_API void gw_image_request_free(gw_image_request *request);
+
+/**
+ * A transcription request (D-038) for the speech-to-text alias `model`: the
+ * clip's `length` bytes (FLAC, MP3, MP4/M4A, Ogg, WAV or WebM, at most
+ * 25 MB; the gateway recognises it by its bytes), copied and sent as they
+ * are. NULL when `model` is NULL, or `data` is NULL with a non-zero length.
+ */
+GW_API gw_transcription_request *gw_transcription_request_new(const char *model, const void *data, size_t length);
+/** The file name sent with the clip (default "audio"); the gateway ignores it. */
+GW_API gw_status gw_transcription_request_set_filename(gw_transcription_request *request, const char *filename);
+/** The language spoken, as an ISO-639-1 code such as "en". */
+GW_API gw_status gw_transcription_request_set_language(gw_transcription_request *request, const char *language);
+/** Text to guide the transcript's style or vocabulary (at most 4,096 characters). */
+GW_API gw_status gw_transcription_request_set_prompt(gw_transcription_request *request, const char *prompt);
+/** 0 to 1; GW_E_CONFIG otherwise. */
+GW_API gw_status gw_transcription_request_set_temperature(gw_transcription_request *request, double temperature);
+/** The end user, as OpenAI's `user` field; used where Gateway-End-User is not sent. */
+GW_API gw_status gw_transcription_request_set_user(gw_transcription_request *request, const char *user);
+GW_API void gw_transcription_request_free(gw_transcription_request *request);
+
+/**
+ * A speech request (D-038): `input` (1 to 4,096 characters) spoken by
+ * `voice` (a voice of the provider's: "alloy", "nova" for OpenAI; "Kore",
+ * "Puck" for Gemini) with the text-to-speech alias `model`. NULL when any is
+ * NULL.
+ */
+GW_API gw_speech_request *gw_speech_request_new(const char *model, const char *input, const char *voice);
+/** How to speak (gpt-4o-mini-tts only; Gemini deployments refuse it). */
+GW_API gw_status gw_speech_request_set_instructions(gw_speech_request *request, const char *instructions);
+/** 0.25 to 4 (OpenAI only; Gemini deployments refuse it); GW_E_CONFIG otherwise. */
+GW_API gw_status gw_speech_request_set_speed(gw_speech_request *request, double speed);
+/** "mp3" (the default), "opus", "aac", "flac", "wav" or "pcm"; Gemini returns wav or pcm only. */
+GW_API gw_status gw_speech_request_set_response_format(gw_speech_request *request, const char *response_format);
+/** The end user, as OpenAI's `user` field; used where Gateway-End-User is not sent. */
+GW_API gw_status gw_speech_request_set_user(gw_speech_request *request, const char *user);
+GW_API void gw_speech_request_free(gw_speech_request *request);
 
 /* ----------------------------------------------------------------- usage */
 
@@ -266,7 +369,17 @@ typedef enum gw_usage_counter {
     GW_USAGE_CACHED_INPUT_TOKENS = 2,
     /** Counted apart from output tokens; unreported means it is inside them. */
     GW_USAGE_REASONING_TOKENS = 3,
-    GW_USAGE_OTHER_TOKENS = 4
+    GW_USAGE_OTHER_TOKENS = 4,
+    /** Image generation only: the images returned. Unreported on every other call. */
+    GW_USAGE_IMAGES = 5,
+    /** Of the input tokens, those that were audio (D-038). Unreported where none were counted. */
+    GW_USAGE_AUDIO_INPUT_TOKENS = 6,
+    /** Of the output tokens, those that were audio: speech priced by tokens. */
+    GW_USAGE_AUDIO_OUTPUT_TOKENS = 7,
+    /** Transcription only: the seconds of audio heard, rounded up. */
+    GW_USAGE_AUDIO_SECONDS = 8,
+    /** Speech only: the characters of the input spoken. */
+    GW_USAGE_CHARACTERS = 9
 } gw_usage_counter;
 
 /** True and *out set when the provider reported the counter; never 0 for unreported. */
@@ -333,6 +446,83 @@ GW_API const float *gw_embedding_response_vector(const gw_embedding_response *re
                                                  size_t *dimensions);
 GW_API const gw_usage *gw_embedding_response_usage(const gw_embedding_response *response);
 GW_API void gw_embedding_response_free(gw_embedding_response *response);
+
+/* ------------------------------------------------------ image generation */
+
+typedef struct gw_image_response gw_image_response;
+
+/**
+ * Generate images (POST /api/inference/v1/images/generations). The gateway
+ * returns them as base64 only, never URLs. A body outside the contract's
+ * bounds is refused with image_request_invalid, a size, quality, count or
+ * format the route cannot make with image_options_unsupported (both 422).
+ */
+GW_API gw_status gw_image_generations(gw_client *client, const gw_image_request *request,
+                                      const gw_call_options *options, gw_image_response **out, gw_error **error);
+
+/** When the images were made, in Unix seconds. */
+GW_API int64_t gw_image_response_created(const gw_image_response *response);
+GW_API const char *gw_image_response_model(const gw_image_response *response);
+GW_API const char *gw_image_response_request_id(const gw_image_response *response);
+/** The images, in the order the gateway returned them. */
+GW_API size_t gw_image_response_count(const gw_image_response *response);
+/** The image `item` as standard base64, with its length in *length (may be NULL); NULL when out of range. */
+GW_API const char *gw_image_response_b64_json(const gw_image_response *response, size_t item, size_t *length);
+/**
+ * The image `item` decoded: its bytes (PNG, JPEG or WebP, as asked), with
+ * their count in *length (may be NULL). NULL when out of range.
+ */
+GW_API const unsigned char *gw_image_response_bytes(const gw_image_response *response, size_t item,
+                                                    size_t *length);
+/** The prompt the model drew from when it rewrote the request's (DALL-E 3), or NULL. */
+GW_API const char *gw_image_response_revised_prompt(const gw_image_response *response, size_t item);
+/** The usage, or NULL when the gateway reported none; GW_USAGE_IMAGES counts the images. */
+GW_API const gw_usage *gw_image_response_usage(const gw_image_response *response);
+GW_API void gw_image_response_free(gw_image_response *response);
+
+/* ----------------------------------------------------------------- audio */
+
+typedef struct gw_transcription_response gw_transcription_response;
+typedef struct gw_speech_response gw_speech_response;
+
+/**
+ * Transcribe a clip (POST /api/inference/v1/audio/transcriptions), sent as
+ * multipart form data with response_format json. A retry resends the same
+ * form. Refusals are audio_request_invalid and audio_options_unsupported
+ * (both 422).
+ */
+GW_API gw_status gw_audio_transcriptions(gw_client *client, const gw_transcription_request *request,
+                                         const gw_call_options *options, gw_transcription_response **out,
+                                         gw_error **error);
+
+/** The transcript, with its length in *length (may be NULL); it may contain NUL bytes. */
+GW_API const char *gw_transcription_response_text(const gw_transcription_response *response, size_t *length);
+GW_API const char *gw_transcription_response_request_id(const gw_transcription_response *response);
+/** The usage, or NULL when the gateway reported none; GW_USAGE_AUDIO_SECONDS counts the audio. */
+GW_API const gw_usage *gw_transcription_response_usage(const gw_transcription_response *response);
+GW_API void gw_transcription_response_free(gw_transcription_response *response);
+
+/**
+ * Speak text (POST /api/inference/v1/audio/speech). The response is the
+ * audio itself; an error response is always a failure (a problem), never
+ * audio. Refusals are audio_request_invalid and audio_options_unsupported
+ * (both 422).
+ */
+GW_API gw_status gw_audio_speech(gw_client *client, const gw_speech_request *request, const gw_call_options *options,
+                                 gw_speech_response **out, gw_error **error);
+
+/** The audio's bytes, with their count in *length (may be NULL); never NULL for a response. */
+GW_API const unsigned char *gw_speech_response_audio(const gw_speech_response *response, size_t *length);
+/** The Content-Type header, such as audio/mpeg, audio/wav or audio/pcm, or NULL. */
+GW_API const char *gw_speech_response_content_type(const gw_speech_response *response);
+GW_API const char *gw_speech_response_request_id(const gw_speech_response *response);
+/**
+ * The usage read from the X-Gateway-Usage-* headers, or NULL when the gateway
+ * sent none: input, output and audio output tokens, characters, quality and
+ * completeness, each unreported when its header was absent or not a number.
+ */
+GW_API const gw_usage *gw_speech_response_usage(const gw_speech_response *response);
+GW_API void gw_speech_response_free(gw_speech_response *response);
 
 /* --------------------------------------------------------------- streams */
 
@@ -528,6 +718,65 @@ GW_API bool gw_batch_page_has_more(const gw_batch_page *page);
 GW_API const char *gw_batch_page_last_id(const gw_batch_page *page);
 GW_API const char *gw_batch_page_request_id(const gw_batch_page *page);
 GW_API void gw_batch_page_free(gw_batch_page *page);
+
+/* -------------------------------------------------------------- realtime */
+
+/*
+ * Realtime voice (D-039): GET /api/inference/v1/realtime?model=<alias> is a
+ * WebSocket carrying OpenAI Realtime events as JSON text frames. This library
+ * does not speak WebSocket: open the session with any WebSocket library, at
+ * gw_realtime_url, authenticated either with your API key as
+ * `Authorization: Bearer <key>` (from a server) or with a client secret
+ * offered as the subprotocols gw_realtime_subprotocols returns (from a
+ * browser or another untrusted device, which must never hold the key).
+ */
+
+/** Free a string this library returned, such as gw_realtime_url's. Accepts NULL. */
+GW_API void gw_string_free(char *text);
+
+/** A minted realtime client secret. */
+typedef struct gw_realtime_secret gw_realtime_secret;
+
+/**
+ * Mint a single-use client secret for one realtime session on the alias
+ * `model` (POST /api/inference/v1/realtime/client_secrets). `expires_in` is
+ * 10 to 600 seconds, or 0 to send none (the gateway's 60); `user` is the end
+ * user the session is for, or NULL. `options` may be NULL; it carries an
+ * X-Request-Id and a cancel flag, and its Idempotency-Key is ignored: a mint
+ * sends none, and is retried like every call only when the gateway refused it
+ * before doing anything (a retried mint just makes another secret). An alias
+ * with no realtime route is refused with realtime_unsupported (404), a bound
+ * out of range with realtime_request_invalid (400).
+ */
+GW_API gw_status gw_realtime_client_secret(gw_client *client, const char *model, int expires_in, const char *user,
+                                           const gw_call_options *options, gw_realtime_secret **out,
+                                           gw_error **error);
+/** The secret (gwrt_...), shown once: hand it to the one client that opens the session. */
+GW_API const char *gw_realtime_secret_value(const gw_realtime_secret *secret);
+/** When the secret expires unused, in Unix seconds. */
+GW_API int64_t gw_realtime_secret_expires_at(const gw_realtime_secret *secret);
+/** The model alias the secret is bound to. */
+GW_API const char *gw_realtime_secret_model(const gw_realtime_secret *secret);
+GW_API const char *gw_realtime_secret_request_id(const gw_realtime_secret *secret);
+/** Free the secret, wiping its value. */
+GW_API void gw_realtime_secret_free(gw_realtime_secret *secret);
+
+/**
+ * The session's WebSocket URL for the alias `model`: the client's base URL
+ * with https as wss and http as ws, then /api/inference/v1/realtime?model=
+ * and the alias percent-encoded. Free it with gw_string_free. NULL when
+ * `client` or `model` is NULL, `model` is empty, or memory ran out.
+ */
+GW_API char *gw_realtime_url(const gw_client *client, const char *model);
+
+/**
+ * The Sec-WebSocket-Protocol value that authenticates with a client secret:
+ * "realtime, gateway-client-secret.<secret>" (libwebsockets takes it as is;
+ * split at ", " for a library that takes a list). Free it with
+ * gw_string_free. NULL when `secret` is NULL or not a valid subprotocol
+ * token, or memory ran out.
+ */
+GW_API char *gw_realtime_subprotocols(const char *secret);
 
 #ifdef __cplusplus
 }

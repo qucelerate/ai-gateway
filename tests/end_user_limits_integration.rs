@@ -339,6 +339,7 @@ fn request() -> ChatRequest {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         }],
         temperature: None,
         max_tokens: Some(4),

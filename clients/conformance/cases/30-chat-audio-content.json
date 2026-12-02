@@ -1,0 +1,127 @@
+{
+  "name": "chat_audio_content",
+  "description": "A chat call sends a user message whose content is a text part and an input_audio part (base64 WAV), exactly as given, and returns usage.audio_input_tokens (D-038).",
+  "operation": "chat",
+  "call": {
+    "body": {
+      "model": "chat-audio",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Transcribe, then answer."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "What does the speaker ask?"
+            },
+            {
+              "type": "input_audio",
+              "input_audio": {
+                "data": "UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAA/w0KLS0NCoB/AAA=",
+                "format": "wav"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "expect_request": {
+    "method": "POST",
+    "path": "/api/inference/v1/chat/completions",
+    "headers": {
+      "authorization": "Bearer gw_conformance_key"
+    },
+    "body": {
+      "model": "chat-audio",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Transcribe, then answer."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "What does the speaker ask?"
+            },
+            {
+              "type": "input_audio",
+              "input_audio": {
+                "data": "UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAA/w0KLS0NCoB/AAA=",
+                "format": "wav"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "generated_idempotency_key": true
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "x-request-id": "req-audio-chat-1"
+      },
+      "json": {
+        "id": "chatcmpl-aud1",
+        "model": "chat-audio",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "They ask for the time.",
+              "name": null,
+              "tool_call_id": null
+            },
+            "finish_reason": "stop",
+            "tool_calls": [],
+            "refusal": null,
+            "safety": [],
+            "annotations": []
+          }
+        ],
+        "usage": {
+          "input_tokens": 212,
+          "output_tokens": 7,
+          "cached_input_tokens": 0,
+          "reasoning_tokens": 0,
+          "other_tokens": null,
+          "audio_input_tokens": 192,
+          "quality": "exact",
+          "completeness": "complete"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "attempts": 1,
+    "sleeps": [],
+    "result": {
+      "request_id": "req-audio-chat-1",
+      "id": "chatcmpl-aud1",
+      "model": "chat-audio",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "They ask for the time."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "input_tokens": 212,
+        "output_tokens": 7,
+        "audio_input_tokens": 192
+      }
+    }
+  }
+}

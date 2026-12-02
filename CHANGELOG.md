@@ -17,6 +17,173 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-02
+
+### Added
+
+- **Images in chat** (D-036). A user message's `content` may be an array
+  of text and image parts in OpenAI's shape; images are base64 `data:` URLs
+  (PNG, JPEG, GIF or WebP, up to 3.75 MB and 8,000 pixels a side, 20 per
+  request), never fetched. A deployment's chat capability says whether it
+  takes images (`images` in the catalog manifest, **Images** in the
+  console, offered by default for models known to read them); a model name
+  takes them only if all its deployments do, and refuses them otherwise
+  with `422 images_unsupported`. OpenAI, Azure OpenAI, Foundry,
+  OpenAI-compatible, Anthropic, Bedrock and Gemini map the parts to their
+  own image blocks. Each image is checked whole (a truncated file is
+  refused), reserved at the most any provider counts for its size (up to
+  48,169 tokens, `gpt-4o-mini`'s tiles) and settled at reported usage;
+  traces keep its type, size and SHA-256, not its bytes.
+  New problem codes `chat_content_invalid` and `images_unsupported`.
+
+- **Image generation** (D-037). `POST /api/inference/v1/images/generations`
+  takes `model`, `prompt` (up to 32,000 characters), `n` (1 to 4), `size`,
+  `quality`, `output_format` (`png`, `jpeg` or `webp`) and `user`, and
+  returns `{created, model, data: [{b64_json, revised_prompt}], usage}`,
+  never URLs. A new operation, `image_generation`, served with an
+  `inference` key on OpenAI and Azure OpenAI (`gpt-image-1`, DALL·E),
+  Gemini (Imagen and Gemini image models, on the Gemini API and Agent
+  Platform) and Bedrock (Nova Canvas, Titan Image Generator v2). Its
+  capability lists the sizes and qualities a deployment takes
+  (`image_options`, the first the default); its price is per image for
+  each of them (`image_prices`) or by tokens, with each option's output
+  token bound. The reservation holds the prompt's input bound and `n`
+  images at their price, or `n` times the option's output bound in full;
+  settlement charges the images returned and the tokens reported. Usage
+  gains `images`. Traces keep the request and each image's type, size,
+  dimensions and SHA-256, never its data. Image models are no longer
+  offered as chat by default, and image generation is never offered
+  automatically. On Azure a deployment is called as DALL·E 3 when its
+  quality is `standard` or `hd`, whatever it is named. Price overrides
+  cannot replace per-image prices, and
+  price sync leaves them alone. New problem codes `image_request_invalid`
+  and `image_options_unsupported`.
+
+- **Audio** (D-038). `POST /api/inference/v1/audio/transcriptions` takes a
+  multipart form (`file` of FLAC, MP3, MP4/M4A, Ogg, WAV or WebM up to
+  25 MB, recognised by its bytes; `model`, `language`, `prompt`,
+  `temperature`, `response_format` `json` or `text`, `user`) and returns
+  `{text, usage}` or the transcript as `text/plain`; OpenAI and Azure
+  OpenAI. `POST /api/inference/v1/audio/speech` takes `model`, `input` (up
+  to 4,096 characters), `voice`, `instructions`, `speed` (0.25 to 4) and
+  `response_format` (`mp3`, `opus`, `aac`, `flac`, `wav`, `pcm`) and
+  returns the audio, its usage in `X-Gateway-Usage-*` headers; OpenAI,
+  Azure OpenAI and Gemini speech models (their 24 kHz PCM returned raw or
+  as WAV). A user message may carry `input_audio` parts (base64 WAV or
+  MP3, up to 25 MB and 4 a request) where every deployment of the model
+  name takes audio (`audio_input` on the chat capability, offered by
+  default for OpenAI's audio models and Gemini), else
+  `422 audio_input_unsupported`; OpenAI-shaped families get the part as
+  sent, Gemini `inlineData`, and Anthropic and Bedrock never take it. New
+  operations `transcription` and `speech`. Prices gain
+  `audio_input_minor_per_token`, `audio_output_minor_per_token` (zero
+  falls back to the plain input or output price), `minor_per_second` and
+  `minor_per_character`; usage gains `audio_input_tokens`,
+  `audio_output_tokens`, `audio_seconds` and `characters`. The gateway
+  reads each clip's duration from the file (WAV, MP3, FLAC and Ogg
+  exactly; MP4 and WebM bounded by size at 16 kbit/s) and holds 64 tokens
+  a second, a transcript of 32 tokens a second plus 256, and speech of 16
+  audio tokens a character plus 256. Traces keep each clip's format, size,
+  duration and SHA-256, the transcript and the text spoken, never audio.
+  Speech models priced by tokens are asked for OpenAI's event stream to
+  learn their tokens (the client still gets one body); on Azure, a
+  deployment priced by the character is taken for `tts-1` and sent the
+  plain request, whatever it is named.
+  Price overrides cannot replace prices with audio dimensions, and price
+  sync leaves transcription and speech prices alone. New problem codes
+  `audio_request_invalid`, `audio_options_unsupported` and
+  `audio_input_unsupported`.
+
+- **Realtime voice** (D-039). `GET /api/inference/v1/realtime?model=<alias>`
+  upgrades to a WebSocket (HTTP/1.1, or HTTP/2 extended CONNECT; HTTP/3
+  carries no WebSockets) relaying OpenAI's Realtime events to OpenAI and
+  Azure OpenAI realtime deployments. Authenticate with an `inference` key
+  as a bearer or, from a browser, with a single-use client secret from
+  `POST /api/inference/v1/realtime/client_secrets` (`model`, `expires_in`
+  10 to 600 seconds, `user`; returns `{value, expires_at, model}`) offered
+  as the subprotocol `gateway-client-secret.<secret>` beside `realtime`.
+  Secrets are stored as their SHA-256, bound to the key, alias and end
+  user, and invalid once the key is revoked. A session is one request
+  and one concurrent request against rate limits from open to close; each
+  response is held before it starts (the output cap and the
+  conversation's input so far, the hold growing by only what the
+  conversation adds) and settled at the usage its `response.done`
+  reports, audio tokens at their own prices. The
+  gateway holds the session's `max_output_tokens` to the route's cap and
+  refuses events that ask for more, tools where the route takes none,
+  non-JSON events and events over 1 MiB with an `error` event; a budget
+  that cannot hold the next response ends the session with an `error`
+  event and close code 1008, and the route's longest session
+  (`max_session_seconds`, default 30 minutes) with 1000; a peer that
+  takes no frame for 5 seconds ends it. A response cut off by a disconnect
+  settles as unknown. Traces keep transcripts and
+  usage, never audio. New operation `realtime`, with the capability's
+  `realtime` limits (`max_session_seconds`, `max_input_tokens`) and audio
+  prices; realtime models are never offered automatically. New problem
+  codes `realtime_unsupported`, `realtime_secret_invalid` and
+  `realtime_request_invalid`.
+
+- Every client library takes content parts: Rust `Message::user_parts`,
+  Python `TextContentPart`/`ImageContentPart`, Go `UserParts`, Java
+  `Message.userParts`, C `gw_chat_request_add_image_part` (and C++
+  `Message::user_parts`), each with a helper that encodes image bytes; and image generation:
+  Rust and Python `image_generations`, Go `ImageGenerations`, Java
+  `imageGenerations`, C `gw_image_generations` (C++
+  `Client::image_generations`), each decoding the returned images.
+- Every client library speaks audio: Rust and Python
+  `audio_transcriptions`/`audio_speech`, Go `AudioTranscriptions`/
+  `AudioSpeech`, Java `audioTranscriptions`/`audioSpeech` (and async), C
+  `gw_audio_transcriptions`/`gw_audio_speech` (C++
+  `Client::audio_transcriptions`/`audio_speech`), with an `input_audio`
+  chat part and the audio usage counters; conformance cases 30 to 35.
+- Console: a deployment's `audio_input` setting and audio prices (per
+  audio token, second or character) are edited on the catalog and shown
+  on model cards; prices with audio dimensions cannot be overridden. The
+  playground attaches WAV and MP3 clips to chat and has **Transcribe** and
+  **Speak** modes, each with *Continue in code*; traces show audio
+  metadata, transcripts and speech input, never audio.
+- Every client library mints realtime client secrets and builds the
+  connection: Rust and Python `realtime_client_secret`/`realtime_url`, Go
+  `RealtimeClientSecret`/`RealtimeURL`, Java `realtimeClientSecret`/
+  `realtimeUri`, C `gw_realtime_client_secret`/`gw_realtime_url` (C++
+  `Client::realtime_client_secret`), with the subprotocols for a secret;
+  each README shows a session with a common WebSocket library. Conformance
+  cases 36 to 38.
+- Console: realtime deployments' session length and per-response input
+  bound are edited on the catalog and shown on deployment details and
+  model cards. The playground has a **Voice** mode: it mints a client
+  secret, talks over the microphone with server turn detection (or typed
+  text), plays the replies and shows both sides' transcripts and each
+  response's usage, with *Continue in code*. Traces show each realtime
+  response's transcripts and usage.
+- Console: a deployment's image generation sizes, qualities and prices
+  are edited on the catalog and shown on model cards (which also show
+  whether chat takes images). The playground attaches images to chat
+  messages and has an **Images** mode, both with *Continue in code* in
+  every language. Traces show image metadata.
+
+### Breaking
+
+- Rust client: `Message` has a new public field, `content_parts`. Code that
+  builds `Message` with a struct literal, or destructures it without `..`,
+  must add it; the constructors are unaffected.
+- Java client: record patterns that list every component of `Usage` or
+  `Message` must add the new `images` and `contentParts` components, and
+  those of `Usage` and `ContentPart` the audio ones (`audioInputTokens`,
+  `audioOutputTokens`, `audioSeconds`, `characters`, `inputAudio`).
+- Python client: `Usage.quality` and `Usage.completeness` are typed
+  `Optional[str]`, as a speech response may carry no usage headers.
+
+### Changed
+
+- `GATEWAY_INFERENCE_MAX_BODY_BYTES` defaults to 20 MiB (was 4 MiB), room
+  for images. The bundled nginx proxy and the Helm chart's ingress accept
+  bodies up to 65 MiB and leave the limits to the gateway.
+- The bundled nginx proxy passes WebSocket upgrades on `/api/` and gives
+  `/api/inference/v1/realtime` hour-long timeouts; the Helm chart's values
+  note when to raise the ingress's. The gateway's TLS listener accepts
+  HTTP/2 extended CONNECT.
+
 ## [2026.11.2] - 2026-11-30
 
 ### Security
@@ -104,7 +271,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.11.2...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.0...main
+[2026.12.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.0
 [2026.11.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.2
 [2026.11.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.1
 [2026.11.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.0

@@ -21,7 +21,7 @@
       "action": "Use a UUID or another opaque value of 1 to 255 characters."
     },
     "request_too_large": {
-      "causes": "The body is over the inference body limit (4 MiB unless the operator set `GATEWAY_INFERENCE_MAX_BODY_BYTES`), or a proxy in front has a smaller limit.",
+      "causes": "The body is over the inference body limit (20 MiB unless the operator set `GATEWAY_INFERENCE_MAX_BODY_BYTES`), or a proxy in front has a smaller limit.",
       "action": "Send less input per request. Operators can raise `GATEWAY_INFERENCE_MAX_BODY_BYTES` (up to 64 MiB) and any proxy body limit."
     },
     "unsupported_media_type": {
@@ -179,6 +179,46 @@
     "tools_unsupported": {
       "causes": "The alias's route does not take tools, or its provider cannot honour a tool option the request sets.",
       "action": "Use an alias whose model supports tools, or drop the unsupported option."
+    },
+    "chat_content_invalid": {
+      "causes": "An image is not a base64 `data:` URL (the gateway does not fetch URLs), is not PNG, JPEG, GIF or WebP, does not match its declared type, is over 3.75 MB or 8,000 pixels on a side, or is on a message other than a user message; or a content part has another type.",
+      "action": "Fix what `detail` names: send each image inline as `data:image/png;base64,...` in a user message, within the limits."
+    },
+    "images_unsupported": {
+      "causes": "A message carries an image and the alias's route does not take images: not every deployment it routes to is set to take them.",
+      "action": "Use an alias whose model reads images, or ask an administrator to set Images on its deployments' chat capability."
+    },
+    "image_options_unsupported": {
+      "causes": "An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL·E 3 and Gemini image models make one image per call, DALL·E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG.",
+      "action": "Leave `size` and `quality` out to take the route's default, or ask for one the alias lists; send `n: 1` or `output_format: \"png\"` where the detail says the model needs it. An administrator adds sizes and qualities on the deployments' image generation capability."
+    },
+    "image_request_invalid": {
+      "causes": "The image generation body is outside the bounds: an empty prompt or one over 32,000 characters, `n` outside 1 to 4, an empty or over-long `size` or `quality`, or an `output_format` other than `png`, `jpeg` or `webp`.",
+      "action": "Fix what `detail` names and send the request again with a new `Idempotency-Key`."
+    },
+    "audio_request_invalid": {
+      "causes": "A transcription form or speech body is outside the bounds: no `file`, a file that is empty, over 25 MB, truncated or not FLAC, MP3, MP4, Ogg, WAV or WebM, a form field given twice or not in the contract, or a `language`, `prompt`, `temperature`, `response_format`, `input`, `voice`, `instructions` or `speed` out of range.",
+      "action": "Fix what `detail` names and send the request again with a new `Idempotency-Key`."
+    },
+    "audio_options_unsupported": {
+      "causes": "A deployment the alias routes to cannot serve the speech request as asked: Gemini speech models return `wav` or `pcm` only and take neither `speed` nor `instructions`.",
+      "action": "Ask for `wav` or `pcm` and leave out `speed` and `instructions` (say how to speak in `input`), or use an alias routed to OpenAI's speech models."
+    },
+    "audio_input_unsupported": {
+      "causes": "A message carries an `input_audio` part and the alias's route does not take audio: not every deployment it routes to is set to take it.",
+      "action": "Use an alias whose model listens (OpenAI's audio models, Gemini), or ask an administrator to set Audio input on its deployments' chat capability."
+    },
+    "realtime_unsupported": {
+      "causes": "The alias named in a realtime session request, or in a client secret request, has no realtime route: it is unknown, routes another operation, or its deployments are not OpenAI or Azure OpenAI realtime models.",
+      "action": "Use an alias with a realtime route, or ask an administrator to add one (a deployment with a `realtime` capability and audio prices)."
+    },
+    "realtime_secret_invalid": {
+      "causes": "The client secret offered as the `gateway-client-secret.` subprotocol is unknown, already opened a session, expired, was minted for another alias, or its API key was revoked, disabled or expired.",
+      "action": "Mint a new secret with `POST /api/inference/v1/realtime/client_secrets` and open the session with it at once; each secret opens one session."
+    },
+    "realtime_request_invalid": {
+      "causes": "A realtime request breaks the gateway's rules: the session request is not a WebSocket upgrade, names no `model` with a key, or offers a client secret without the `realtime` subprotocol; or a client secret request has a `model` or `expires_in` (10 to 600 seconds) out of bounds.",
+      "action": "Fix what `detail` names and send the request again."
     }
   },
   "admin": {

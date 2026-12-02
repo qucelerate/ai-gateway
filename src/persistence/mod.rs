@@ -42,6 +42,7 @@ pub mod price_sync;
 pub mod provider_credentials;
 pub mod rate_leases;
 pub mod rate_limits;
+pub mod realtime;
 pub mod reporting;
 pub mod retention;
 pub mod routing_policy;

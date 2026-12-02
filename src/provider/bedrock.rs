@@ -19,7 +19,7 @@ use crate::{
     domain::discovery::{DiscoveredModel, ModelAvailability, ModelListBuilder},
     domain::inference::{
         ChatChoice, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent,
-        ChoiceFinished, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason,
+        ChoiceFinished, ContentPart, Embedding, EmbeddingRequest, EmbeddingResponse, FinishReason,
         InferenceContext, ProviderError, ProviderErrorCategory, ResponseCompletion,
         ResponseStarted, SafeMetadata, StreamChoiceDelta, TokenCounter, ToolCall, ToolCallDelta,
         ToolChoice, Usage, UsageSnapshot,
@@ -163,6 +163,26 @@ impl BedrockAdapter {
             let is_result = message.role == ChatRole::Tool;
             match message.role {
                 ChatRole::System => system = Some(message.content.clone()),
+                // Parts (D-036): text blocks and `image` blocks in order, the
+                // image's bytes base64 as Converse's JSON API takes a blob.
+                // Converse refuses an empty text block, so those are left out.
+                ChatRole::User if !message.parts.is_empty() => {
+                    let content: Vec<Value> = message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Text(text) if text.is_empty() => None,
+                            ContentPart::Text(text) => Some(json!({"text": text})),
+                            ContentPart::Image(image) => Some(json!({"image": {
+                                                            "format": image.media_type().format(),
+                                                            "source": {"bytes": image.base64()},
+                            }})),
+                            // Refused before the body is built (`validate_chat_request`).
+                            ContentPart::Audio(_) => None,
+                        })
+                        .collect();
+                    messages.push(json!({"role": "user", "content": content}))
+                }
                 ChatRole::User => {
                     messages.push(json!({"role": "user", "content": [{"text": message.content}]}))
                 }
@@ -501,6 +521,35 @@ impl InferenceProviderAdapter for BedrockAdapter {
         EmbeddingResponse::new(request_id, model, data, usage).map_err(|_| protocol_error())
     }
 
+    /// Nova Canvas and Titan Image Generator v2 through `InvokeModel`
+    /// (D-037), task `TEXT_IMAGE`. Neither reports tokens: both are priced
+    /// per image.
+    fn validate_image_request(
+        &self,
+        context: &InferenceContext,
+        request: &crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<(), ProviderError> {
+        super::images::bedrock_body(context.deployment.model(), request).map(drop)
+    }
+
+    async fn generate_images(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::ImageGenerationRequest,
+    ) -> Result<crate::domain::inference::ImageGenerationResponse, ProviderError> {
+        use super::images;
+        let model = context.deployment.model().to_owned();
+        let body = images::bedrock_body(&model, &request)?;
+        let call = self
+            .invoke_within(
+                &model,
+                body,
+                images::response_limit(self.max_response_bytes),
+            )
+            .await?;
+        images::parse_bedrock(call.value, call.request_id, &model, request.n)
+    }
+
     /// Foundation models, then the system-defined cross-region inference
     /// profiles, whose identifiers a deployment may name instead, then the
     /// account's own resources by ARN (see [`OWN_RESOURCES`]). A foundation model
@@ -585,6 +634,17 @@ impl InferenceProviderAdapter for BedrockAdapter {
 impl BedrockAdapter {
     /// One `InvokeModel` call with a JSON body.
     async fn invoke(&self, model: &str, body: Value) -> Result<Invoked, ProviderError> {
+        self.invoke_within(model, body, self.max_response_bytes)
+            .await
+    }
+
+    /// [`Self::invoke`], its response read up to `max` bytes.
+    async fn invoke_within(
+        &self,
+        model: &str,
+        body: Value,
+        max: usize,
+    ) -> Result<Invoked, ProviderError> {
         let url = self.endpoint(model, "invoke")?;
         let body = serde_json::to_vec(&body).map_err(|_| internal_error())?;
         let response = send_with_timeout(
@@ -604,8 +664,7 @@ impl BedrockAdapter {
         };
         let request_id = header("x-amzn-requestid");
         let input_tokens = header(INPUT_TOKEN_COUNT_HEADER).and_then(|value| value.parse().ok());
-        let bytes =
-            bounded_bytes(response, self.max_response_bytes, self.idle_read_timeout).await?;
+        let bytes = bounded_bytes(response, max, self.idle_read_timeout).await?;
         let value = serde_json::from_slice(&bytes).map_err(|_| protocol_error())?;
         Ok(Invoked {
             value,
@@ -1587,6 +1646,13 @@ pub(crate) fn validate_batch_line(request: &ChatRequest) -> Result<(), ProviderE
 }
 
 fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
+    // Converse hears no audio (D-038): a request carrying a clip is refused
+    // before it is sent, never sent without it.
+    if request.uses_audio() {
+        return Err(ProviderError::not_sent(
+            ProviderErrorCategory::UnsupportedFeature,
+        ));
+    }
     let mut system_seen = false;
     for (index, message) in request.messages.iter().enumerate() {
         match message.role {
@@ -1655,6 +1721,7 @@ fn parse_response(
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            parts: Vec::new(),
         },
         finish_reason,
         tool_calls,
@@ -2314,6 +2381,13 @@ fn stream_exception_error(
 }
 
 #[cfg(test)]
+pub(crate) fn validate_audio_for_tests(
+    request: &crate::domain::inference::ChatRequest,
+) -> Result<(), ProviderError> {
+    validate_chat_request(request)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::inference::{
@@ -2348,6 +2422,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn images_map_to_converse_image_blocks_in_order() {
+        let request = crate::provider::tools::image_request();
+        let image = request.messages[0].images().next().unwrap().base64();
+        let body = adapter().request_body(&request).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"text": "What is this?"},
+                {"image": {"format": "png", "source": {"bytes": image}}},
+                {"text": "Be brief."}
+            ])
+        );
+    }
+
     fn adapter() -> BedrockAdapter {
         BedrockAdapter::new(&config("http://127.0.0.1:9".into())).unwrap()
     }
@@ -2372,6 +2461,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: Some(0.2),
             max_tokens: Some(12),
@@ -2539,6 +2629,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
                 ChatMessage {
                     role: ChatRole::User,
@@ -2546,6 +2637,7 @@ mod tests {
                     name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
+                    parts: Vec::new(),
                 },
             ],
             temperature: Some(0.2),
@@ -2563,6 +2655,7 @@ mod tests {
                 name: None,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                parts: Vec::new(),
             }],
             temperature: None,
             max_tokens: Some(1),

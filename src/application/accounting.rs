@@ -9,10 +9,13 @@ use crate::{
         },
         catalog::ChatInputCountMode,
         identity::VerifiedIdentity,
+        inference::AudioCounters,
         inference::{
             ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent, EmbeddingRequest,
-            EmbeddingResponse, InferenceContext, ProviderError, ProviderErrorCategory, ToolChoice,
-            ToolDefinition, Usage,
+            EmbeddingResponse, ImageGenerationRequest, ImageGenerationResponse, InferenceContext,
+            ProviderError, ProviderErrorCategory, SpeechRequest, SpeechResponse, TokenCounter,
+            ToolChoice, ToolDefinition, TranscriptionRequest, TranscriptionResponse, Usage,
+            UsageSnapshot,
         },
         model_card::{RequestTimings, finish_reason_code, millis},
     },
@@ -64,6 +67,43 @@ fn derive_accounting_fingerprint_key(secret: &[u8]) -> [u8; 32] {
     hkdf.expand(ACCOUNTING_FINGERPRINT_KEY_INFO, &mut key)
         .expect("HKDF-SHA256 supports a 32-byte output");
     key
+}
+
+/// The most transcript tokens one second of speech may take (D-038), at a
+/// transcription priced by tokens, plus [`TRANSCRIPT_TOKEN_BASE`]. Fast
+/// speech is about 3 words (4 tokens) a second; Whisper caps a 30-second
+/// window at 448 tokens, about 15 a second. Twice that, for languages whose
+/// words take more tokens.
+pub const TRANSCRIPT_TOKENS_PER_SECOND: u64 = 32;
+pub const TRANSCRIPT_TOKEN_BASE: u64 = 256;
+/// The most audio output tokens one character of speech may take (D-038),
+/// plus [`SPEECH_TOKEN_BASE`]. Speech runs about 15 characters a second at
+/// normal speed and a quarter of that at OpenAI's slowest (`speed` 0.25),
+/// so a character is at most about 0.27 seconds; the bound takes half a
+/// second. OpenAI's `gpt-4o-mini-tts` bills about 21 audio tokens a second
+/// (its estimate of $0.015 a minute at $12 per million), Gemini's speech 25;
+/// the bound takes 32. Half a second at 32 tokens is 16.
+pub const SPEECH_TOKENS_PER_CHARACTER: u64 = 16;
+pub const SPEECH_TOKEN_BASE: u64 = 256;
+
+/// A transcription's or speech call's usage as settled (D-038): what the
+/// provider reported, with `measured` (the seconds heard, the characters
+/// spoken) where it reported none of them. A provider that reports nothing
+/// is charged by the measure alone, which a price by tokens cannot settle.
+fn measured_usage(reported: Option<Usage>, measured: AudioCounters) -> Usage {
+    let measured = AudioCounters {
+        seconds: measured
+            .seconds
+            .filter(|_| reported.is_none_or(|usage| usage.audio_seconds().is_none())),
+        characters: measured
+            .characters
+            .filter(|_| reported.is_none_or(|usage| usage.characters().is_none())),
+        ..measured
+    };
+    match reported {
+        Some(usage) => usage.with_audio(measured),
+        None => Usage::audio(None, None, measured),
+    }
 }
 
 pub trait TokenizerBound: Send + Sync {
@@ -124,8 +164,12 @@ impl TokenizerBound for ConfiguredTokenizerBound {
             .and_then(|bytes| bytes.checked_add(tool_framing))
             .ok_or(AccountingServiceError::InputBoundExceeded)?;
         let bytes = u64::try_from(bytes).map_err(|_| AccountingServiceError::InputBoundExceeded)?;
+        // Images count by their pixels, not bytes (D-036), and audio clips
+        // by their duration (D-038); text bytes above leave both out.
         bytes
             .checked_mul(u64::from(self.max_tokens_per_byte.get()))
+            .and_then(|tokens| tokens.checked_add(request.image_token_bound()))
+            .and_then(|tokens| tokens.checked_add(request.audio_token_bound()))
             .ok_or(AccountingServiceError::InputBoundExceeded)
     }
 
@@ -164,6 +208,19 @@ pub struct AccountingPolicy {
     /// The route's highest price, held when the request may fail over to a
     /// dearer deployment than the one it is first sent to (D-023).
     hold_price: Option<PriceSnapshot>,
+    /// The size and quality an image generation request takes on this
+    /// route (D-037), set per request; `None` for other operations.
+    image: Option<ImageSelection>,
+}
+
+/// The size and quality an image generation request resolved to on its
+/// route (D-037), with the most output tokens one image of it may take on
+/// any of the route's deployments, where any bills output by tokens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ImageSelection {
+    pub(crate) size: String,
+    pub(crate) quality: String,
+    pub(crate) output_tokens: Option<u32>,
 }
 impl AccountingPolicy {
     pub fn new(
@@ -191,6 +248,7 @@ impl AccountingPolicy {
             catalog_provenance: None,
             reasoning_allowance: 0,
             hold_price: None,
+            image: None,
         })
     }
     pub fn with_tokenizer(mut self, tokenizer: Arc<dyn TokenizerBound>) -> Self {
@@ -254,6 +312,24 @@ impl AccountingPolicy {
     pub(crate) fn with_hold_price(mut self, price: Option<PriceSnapshot>) -> Self {
         self.hold_price = price;
         self
+    }
+
+    /// The price this policy settles at.
+    pub(crate) fn price(&self) -> &PriceSnapshot {
+        &self.price
+    }
+
+    /// An image generation request's `selection` on this deployment, each
+    /// image priced at `minor_per_image` (zero where the deployment is
+    /// priced by tokens) (D-037).
+    pub(crate) fn with_image_selection(
+        mut self,
+        selection: ImageSelection,
+        minor_per_image: i64,
+    ) -> Result<Self, AccountingServiceError> {
+        self.price = self.price.with_image_price(minor_per_image)?;
+        self.image = Some(selection);
+        Ok(self)
     }
 
     pub fn for_tests() -> Self {
@@ -377,6 +453,31 @@ impl AccountingService {
 
     pub(crate) fn policy(&self) -> AccountingPolicy {
         self.policy.clone()
+    }
+
+    /// Where traced requests are recorded, if anywhere.
+    pub(crate) fn capture(&self) -> Option<&TraceCapture> {
+        self.capture.as_ref()
+    }
+
+    /// The most output tokens one response may make on this route.
+    pub(crate) fn max_output_tokens(&self) -> u32 {
+        self.policy.max_output_tokens.get()
+    }
+
+    /// The route's input tokens per byte of text.
+    pub(crate) fn tokens_per_byte(&self) -> u32 {
+        u32::try_from(
+            self.policy
+                .tokenizer
+                .upper_bound_embeddings(&EmbeddingRequest {
+                    input: vec!["x".to_owned()],
+                })
+                .unwrap_or(1)
+                / 2,
+        )
+        .unwrap_or(1)
+        .max(1)
     }
 
     pub(crate) fn preflight(
@@ -531,6 +632,13 @@ impl AccountingService {
             end_user: identity.end_user.clone(),
             hold_price: self.policy.hold_price.clone(),
             hold_input_bound,
+            images: 0,
+            image_size: None,
+            image_quality: None,
+            fixed_output: false,
+            audio_seconds: 0,
+            characters: 0,
+            realtime: None,
         })
     }
 
@@ -626,7 +734,615 @@ impl AccountingService {
             end_user: identity.end_user.clone(),
             hold_price: self.policy.hold_price.clone(),
             hold_input_bound: None,
+            images: 0,
+            image_size: None,
+            image_quality: None,
+            fixed_output: false,
+            audio_seconds: 0,
+            characters: 0,
+            realtime: None,
         })
+    }
+
+    /// The reservation of an image generation request (D-037): its prompt's
+    /// input bound at the route's tokens per byte, and its images. Priced
+    /// per image, the images are held at the price of the size and quality
+    /// asked for; priced by tokens (any deployment the route may reach
+    /// charging output), the output cap is the images times the most output
+    /// tokens one may take, held in full: a budget that cannot hold it
+    /// refuses the request rather than cutting the cap, as an image cannot
+    /// be cut short.
+    fn plan_image_generation(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        request: &ImageGenerationRequest,
+        idempotency_key: &str,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 255 {
+            return Err(AccountingServiceError::Store(AccountingStoreError::Domain(
+                AccountingError::InvalidIdempotency,
+            )));
+        }
+        if request.prompt.len() > self.policy.max_input_bytes {
+            return Err(AccountingServiceError::InputBoundExceeded);
+        }
+        if let Some((deployment, model)) = &self.policy.route {
+            if deployment != context.deployment.deployment() || model != context.deployment.model()
+            {
+                return Err(AccountingServiceError::RouteNotConfigured);
+            }
+        }
+        let selection = self
+            .policy
+            .image
+            .as_ref()
+            .filter(|selection| {
+                selection.size == request.size && selection.quality == request.quality
+            })
+            .ok_or(AccountingServiceError::InvalidPolicy)?;
+        let input_bound = self
+            .policy
+            .tokenizer
+            .upper_bound_embeddings(&EmbeddingRequest {
+                input: vec![request.prompt.clone()],
+            })?;
+        let held = self
+            .policy
+            .hold_price
+            .as_ref()
+            .unwrap_or(&self.policy.price);
+        let output_cap = if held.output_minor_per_token > 0 {
+            let per_image = selection
+                .output_tokens
+                .ok_or(AccountingServiceError::InvalidPolicy)?;
+            Some(
+                per_image
+                    .checked_mul(request.n)
+                    .and_then(NonZeroU32::new)
+                    .ok_or(AccountingServiceError::OutputCapExceeded)?,
+            )
+        } else {
+            None
+        };
+        let mut mac = HmacSha256::new_from_slice(&self.policy.fingerprint_key)
+            .map_err(|_| AccountingServiceError::InvalidPolicy)?;
+        frame(&mut mac, b"gateway-accounting-image-generation-v1");
+        frame(&mut mac, identity.organization_id.0.as_bytes());
+        frame(&mut mac, identity.service_account_id.0.as_bytes());
+        if let Some(end_user) = &identity.end_user {
+            frame(&mut mac, b"end-user");
+            frame(&mut mac, end_user.as_bytes());
+        }
+        if let Some(team) = identity.team_id {
+            frame(&mut mac, team.0.as_bytes());
+        } else {
+            frame(&mut mac, b"-");
+        }
+        frame(&mut mac, context.deployment.deployment().as_bytes());
+        frame(&mut mac, context.deployment.model().as_bytes());
+        frame(&mut mac, idempotency_key.as_bytes());
+        frame(&mut mac, &input_bound.to_be_bytes());
+        frame(
+            &mut mac,
+            &output_cap.map_or(0, NonZeroU32::get).to_be_bytes(),
+        );
+        frame(&mut mac, self.policy.price.version.as_bytes());
+        frame(
+            &mut mac,
+            &self.policy.price.image_minor_per_image.to_be_bytes(),
+        );
+        frame(
+            &mut mac,
+            match self.policy.price.confidence {
+                crate::domain::accounting::PricingConfidence::Known => b"known",
+                crate::domain::accounting::PricingConfidence::Conservative => b"conservative",
+            },
+        );
+        frame(&mut mac, self.policy.currency.as_str().as_bytes());
+        frame(&mut mac, self.policy.tokenizer_name.as_bytes());
+        if let Some(provenance) = &self.policy.catalog_provenance {
+            frame(&mut mac, provenance.release_id.as_bytes());
+            frame(&mut mac, provenance.route_id.as_bytes());
+            frame(&mut mac, provenance.deployment_id.as_bytes());
+            frame(&mut mac, provenance.price_id.as_bytes());
+            frame(&mut mac, &provenance.digest);
+            frame(&mut mac, provenance.operation.as_bytes());
+            frame(&mut mac, provenance.family.as_bytes());
+            frame(&mut mac, provenance.price_source.as_bytes());
+        }
+        frame(&mut mac, &request.n.to_be_bytes());
+        frame(&mut mac, request.size.as_bytes());
+        frame(&mut mac, request.quality.as_bytes());
+        frame(&mut mac, request.output_format.as_str().as_bytes());
+        frame(&mut mac, request.prompt.as_bytes());
+        let trace_id = TraceId::new();
+        Ok(ReservationRequest {
+            scope: QuotaScope::from_identity(identity)?,
+            idempotency_key: idempotency_key.to_owned(),
+            fingerprint: mac.finalize().into_bytes().into(),
+            price: self.policy.price.clone(),
+            currency: self.policy.currency.clone(),
+            deployment: context.deployment.deployment().to_owned(),
+            model: context.deployment.model().to_owned(),
+            input_bound,
+            output_token_cap: output_cap,
+            reserve_output: output_cap.is_some(),
+            reasoning_allowance: 0,
+            ttl: self.policy.reservation_ttl,
+            trace_id,
+            correlation_id: context.correlation_id.0,
+            trace_metadata: TraceMetadata::new(
+                input_bound,
+                output_cap.map(NonZeroU32::get),
+                self.policy.currency.clone(),
+            ),
+            catalog_provenance: self.policy.catalog_provenance.clone(),
+            api_key_id: identity.api_key_id.map(|id| id.0),
+            end_user: identity.end_user.clone(),
+            hold_price: self.policy.hold_price.clone(),
+            hold_input_bound: None,
+            images: request.n,
+            image_size: Some(request.size.clone()),
+            image_quality: Some(request.quality.clone()),
+            fixed_output: true,
+            audio_seconds: 0,
+            characters: 0,
+            realtime: None,
+        })
+    }
+
+    /// The fingerprint key, the request's identity and route, and the price
+    /// it is held at, framed for an audio request (D-038) under `domain`.
+    fn audio_mac(
+        &self,
+        domain: &[u8],
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        idempotency_key: &str,
+        input_bound: u64,
+        output_cap: Option<NonZeroU32>,
+    ) -> Result<HmacSha256, AccountingServiceError> {
+        let mut mac = HmacSha256::new_from_slice(&self.policy.fingerprint_key)
+            .map_err(|_| AccountingServiceError::InvalidPolicy)?;
+        frame(&mut mac, domain);
+        frame(&mut mac, identity.organization_id.0.as_bytes());
+        frame(&mut mac, identity.service_account_id.0.as_bytes());
+        if let Some(end_user) = &identity.end_user {
+            frame(&mut mac, b"end-user");
+            frame(&mut mac, end_user.as_bytes());
+        }
+        if let Some(team) = identity.team_id {
+            frame(&mut mac, team.0.as_bytes());
+        } else {
+            frame(&mut mac, b"-");
+        }
+        frame(&mut mac, context.deployment.deployment().as_bytes());
+        frame(&mut mac, context.deployment.model().as_bytes());
+        frame(&mut mac, idempotency_key.as_bytes());
+        frame(&mut mac, &input_bound.to_be_bytes());
+        frame(
+            &mut mac,
+            &output_cap.map_or(0, NonZeroU32::get).to_be_bytes(),
+        );
+        let price = &self.policy.price;
+        frame(&mut mac, price.version.as_bytes());
+        for value in [
+            price.audio_input_minor_per_token,
+            price.audio_output_minor_per_token,
+            price.minor_per_second,
+            price.minor_per_character,
+        ] {
+            frame(&mut mac, &value.to_be_bytes());
+        }
+        frame(
+            &mut mac,
+            match price.confidence {
+                crate::domain::accounting::PricingConfidence::Known => b"known",
+                crate::domain::accounting::PricingConfidence::Conservative => b"conservative",
+            },
+        );
+        frame(&mut mac, self.policy.currency.as_str().as_bytes());
+        frame(&mut mac, self.policy.tokenizer_name.as_bytes());
+        if let Some(provenance) = &self.policy.catalog_provenance {
+            frame(&mut mac, provenance.release_id.as_bytes());
+            frame(&mut mac, provenance.route_id.as_bytes());
+            frame(&mut mac, provenance.deployment_id.as_bytes());
+            frame(&mut mac, provenance.price_id.as_bytes());
+            frame(&mut mac, &provenance.digest);
+            frame(&mut mac, provenance.operation.as_bytes());
+            frame(&mut mac, provenance.family.as_bytes());
+            frame(&mut mac, provenance.price_source.as_bytes());
+        }
+        Ok(mac)
+    }
+
+    /// The checks every audio request takes before its plan (D-038): an
+    /// idempotency key in bounds and the context on the policy's route.
+    fn check_audio_plan(
+        &self,
+        context: &InferenceContext,
+        idempotency_key: &str,
+        text_bytes: usize,
+    ) -> Result<(), AccountingServiceError> {
+        if idempotency_key.trim().is_empty() || idempotency_key.len() > 255 {
+            return Err(AccountingServiceError::Store(AccountingStoreError::Domain(
+                AccountingError::InvalidIdempotency,
+            )));
+        }
+        if text_bytes > self.policy.max_input_bytes {
+            return Err(AccountingServiceError::InputBoundExceeded);
+        }
+        if let Some((deployment, model)) = &self.policy.route {
+            if deployment != context.deployment.deployment() || model != context.deployment.model()
+            {
+                return Err(AccountingServiceError::RouteNotConfigured);
+            }
+        }
+        Ok(())
+    }
+
+    /// The output cap of an audio request whose output the route may price
+    /// by tokens (D-038): `bound`, held in full; none where no deployment
+    /// prices output. It is not cut to the deployment's output cap: neither
+    /// transcription nor speech sends a limit the provider would keep to,
+    /// so the hold must cover all the output the request can make.
+    fn audio_output_cap(&self, bound: u64) -> Result<Option<NonZeroU32>, AccountingServiceError> {
+        let held = self
+            .policy
+            .hold_price
+            .as_ref()
+            .unwrap_or(&self.policy.price);
+        if held.output_minor_per_token == 0 && held.audio_output_rate() == 0 {
+            return Ok(None);
+        }
+        Ok(NonZeroU32::new(u32::try_from(bound).unwrap_or(u32::MAX)))
+    }
+
+    /// The reservation of a transcription (D-038). Priced by the second
+    /// (Whisper), it holds the clip's seconds, read from its container (or
+    /// bounded by its size); priced by tokens, it holds the clip's audio
+    /// tokens at [`crate::domain::media::AUDIO_TOKENS_PER_SECOND`] and the prompt's tokens at the
+    /// route's tokens per byte, at the dearest input rate, and the
+    /// transcript's tokens at [`TRANSCRIPT_TOKENS_PER_SECOND`] plus
+    /// [`TRANSCRIPT_TOKEN_BASE`] in full: a transcription cannot be cut short.
+    fn plan_transcription(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        request: &TranscriptionRequest,
+        idempotency_key: &str,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        let prompt = request.prompt.as_deref().unwrap_or("");
+        self.check_audio_plan(context, idempotency_key, prompt.len())?;
+        let seconds = request.audio.seconds();
+        let input_bound = self
+            .policy
+            .tokenizer
+            .upper_bound_embeddings(&EmbeddingRequest {
+                input: vec![prompt.to_owned()],
+            })?
+            .checked_add(request.audio.token_bound())
+            .ok_or(AccountingServiceError::InputBoundExceeded)?;
+        let output_cap = self.audio_output_cap(
+            seconds
+                .saturating_mul(TRANSCRIPT_TOKENS_PER_SECOND)
+                .saturating_add(TRANSCRIPT_TOKEN_BASE),
+        )?;
+        let mut mac = self.audio_mac(
+            b"gateway-accounting-transcription-v1",
+            identity,
+            context,
+            idempotency_key,
+            input_bound,
+            output_cap,
+        )?;
+        frame(&mut mac, request.audio.format().as_str().as_bytes());
+        frame(&mut mac, request.audio.sha256());
+        frame(
+            &mut mac,
+            request.language.as_deref().unwrap_or("-").as_bytes(),
+        );
+        frame(&mut mac, prompt.as_bytes());
+        frame(
+            &mut mac,
+            &request
+                .temperature
+                .map_or(u32::MAX, f32::to_bits)
+                .to_be_bytes(),
+        );
+        self.audio_reservation(
+            identity,
+            context,
+            idempotency_key,
+            mac,
+            input_bound,
+            output_cap,
+            seconds,
+            0,
+        )
+    }
+
+    /// The reservation of speech (D-038). Priced by the character
+    /// (`tts-1`), it holds the input's characters; priced by tokens, the
+    /// input and instructions' tokens at the route's tokens per byte, and
+    /// the audio's at [`SPEECH_TOKENS_PER_CHARACTER`] per character plus
+    /// [`SPEECH_TOKEN_BASE`], in full.
+    fn plan_speech(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        request: &SpeechRequest,
+        idempotency_key: &str,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        let instructions = request.instructions.as_deref().unwrap_or("");
+        self.check_audio_plan(
+            context,
+            idempotency_key,
+            request.input.len().saturating_add(instructions.len()),
+        )?;
+        let characters = request.characters();
+        let input_bound = self
+            .policy
+            .tokenizer
+            .upper_bound_embeddings(&EmbeddingRequest {
+                input: vec![request.input.clone(), instructions.to_owned()],
+            })?;
+        let output_cap = self.audio_output_cap(
+            characters
+                .saturating_mul(SPEECH_TOKENS_PER_CHARACTER)
+                .saturating_add(SPEECH_TOKEN_BASE),
+        )?;
+        let mut mac = self.audio_mac(
+            b"gateway-accounting-speech-v1",
+            identity,
+            context,
+            idempotency_key,
+            input_bound,
+            output_cap,
+        )?;
+        frame(&mut mac, request.voice.as_bytes());
+        frame(&mut mac, request.response_format.as_str().as_bytes());
+        frame(
+            &mut mac,
+            &request.speed.map_or(u32::MAX, f32::to_bits).to_be_bytes(),
+        );
+        frame(&mut mac, instructions.as_bytes());
+        frame(&mut mac, request.input.as_bytes());
+        self.audio_reservation(
+            identity,
+            context,
+            idempotency_key,
+            mac,
+            input_bound,
+            output_cap,
+            0,
+            characters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audio_reservation(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        idempotency_key: &str,
+        mac: HmacSha256,
+        input_bound: u64,
+        output_cap: Option<NonZeroU32>,
+        audio_seconds: u64,
+        characters: u64,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        Ok(ReservationRequest {
+            scope: QuotaScope::from_identity(identity)?,
+            idempotency_key: idempotency_key.to_owned(),
+            fingerprint: mac.finalize().into_bytes().into(),
+            price: self.policy.price.clone(),
+            currency: self.policy.currency.clone(),
+            deployment: context.deployment.deployment().to_owned(),
+            model: context.deployment.model().to_owned(),
+            input_bound,
+            output_token_cap: output_cap,
+            reserve_output: output_cap.is_some(),
+            reasoning_allowance: 0,
+            ttl: self.policy.reservation_ttl,
+            trace_id: TraceId::new(),
+            correlation_id: context.correlation_id.0,
+            trace_metadata: TraceMetadata::new(
+                input_bound,
+                output_cap.map(NonZeroU32::get),
+                self.policy.currency.clone(),
+            ),
+            catalog_provenance: self.policy.catalog_provenance.clone(),
+            api_key_id: identity.api_key_id.map(|id| id.0),
+            end_user: identity.end_user.clone(),
+            hold_price: self.policy.hold_price.clone(),
+            hold_input_bound: None,
+            images: 0,
+            image_size: None,
+            image_quality: None,
+            fixed_output: true,
+            audio_seconds,
+            characters,
+            realtime: None,
+        })
+    }
+
+    /// The reservation of a realtime session itself (D-039), response 0:
+    /// it holds nothing, is admitted as one request and stays in flight
+    /// until the session ends, so the session takes one concurrency slot
+    /// from open to close whatever its responses do. Held for `ttl` (the
+    /// session and a grace).
+    pub(crate) fn plan_realtime_session(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        session_id: Uuid,
+        ttl: Duration,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        self.realtime_plan(identity, context, session_id, 0, 0, None, ttl)
+    }
+
+    /// The reservation of realtime response `response` (D-039; 1 for the
+    /// first): `input_bound` input tokens (what the conversation holds so
+    /// far, no more than the route's per-response bound) at the dearest
+    /// input rate, and the route's output cap in full, at the dearest output
+    /// rate, held for `ttl` (the rest of the session and a grace). Not
+    /// admitted again and not in flight (the session's own reservation is);
+    /// its tokens count. The fingerprint names no input bound: a hold grows
+    /// in place to a larger plan of the same response
+    /// ([`Self::grow_realtime`]).
+    pub(crate) fn plan_realtime(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        session_id: Uuid,
+        response: u32,
+        input_bound: u64,
+        ttl: Duration,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        if response == 0 {
+            return Err(AccountingServiceError::InvalidPolicy);
+        }
+        let output_cap = Some(self.policy.max_output_tokens);
+        self.realtime_plan(
+            identity,
+            context,
+            session_id,
+            response,
+            input_bound,
+            output_cap,
+            ttl,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn realtime_plan(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        session_id: Uuid,
+        response: u32,
+        input_bound: u64,
+        output_cap: Option<NonZeroU32>,
+        ttl: Duration,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        let idempotency_key = format!("realtime:{session_id}:{response}");
+        self.check_audio_plan(context, &idempotency_key, 0)?;
+        let mut mac = self.audio_mac(
+            b"gateway-accounting-realtime-v1",
+            identity,
+            context,
+            &idempotency_key,
+            0,
+            output_cap,
+        )?;
+        frame(&mut mac, session_id.as_bytes());
+        frame(&mut mac, &response.to_be_bytes());
+        let mut plan = self.audio_reservation(
+            identity,
+            context,
+            &idempotency_key,
+            mac,
+            input_bound,
+            output_cap,
+            0,
+            0,
+        )?;
+        plan.ttl = ttl;
+        plan.realtime = Some(crate::persistence::accounting::RealtimeLink {
+            session_id,
+            response,
+        });
+        Ok(plan)
+    }
+
+    /// Holds a realtime session, or one of its responses, claimed: a
+    /// response's is spent when it starts, or released unused when the
+    /// session ends first; the session's is released when it ends.
+    pub(crate) async fn reserve_realtime(
+        &self,
+        plan: ReservationRequest,
+    ) -> Result<Reservation, AccountingServiceError> {
+        self.reserve_claim(plan).await
+    }
+
+    /// Grows `held`, a realtime response's hold, to `plan` (the same
+    /// response at a larger input bound), checking and charging only what
+    /// it adds.
+    pub(crate) async fn grow_realtime(
+        &self,
+        held: &Reservation,
+        plan: ReservationRequest,
+    ) -> Result<Reservation, AccountingServiceError> {
+        Ok(self.store.grow_realtime(held.id, plan).await?)
+    }
+
+    /// Settles a realtime response with the usage `response.done` reported,
+    /// or as unknown (reconciled later) without one.
+    pub(crate) async fn settle_realtime(
+        &self,
+        reservation: &Reservation,
+        usage: Option<Usage>,
+        provider_request_id: Option<String>,
+        timings: RequestTimings,
+    ) -> Result<(), AccountingServiceError> {
+        settle(
+            &self.store,
+            reservation,
+            usage,
+            provider_request_id,
+            None,
+            timings,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Releases a realtime reservation no response used.
+    pub(crate) async fn release_realtime_unused(
+        &self,
+        reservation: &Reservation,
+    ) -> Result<(), AccountingServiceError> {
+        let store = self.store.clone();
+        let (organization_id, reservation_id) = (reservation.scope.organization_id, reservation.id);
+        let settlement = Settlement {
+            finalization_id: Uuid::new_v4(),
+            usage: None,
+            trace_id: reservation.trace_id,
+            provider_request_id: None,
+            provider_error: None,
+            timings: RequestTimings::default(),
+        };
+        settlement_retry::finalize(reservation_id, move || {
+            let (store, settlement) = (store.clone(), settlement.clone());
+            async move {
+                store
+                    .release_unused(organization_id, reservation_id, settlement)
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Releases the reservation of a realtime session whose provider
+    /// refused to open it, or settles it unknown where it may have.
+    pub(crate) async fn realtime_refused(
+        &self,
+        reservation: &Reservation,
+        error: &ProviderError,
+    ) -> Result<(), AccountingServiceError> {
+        // The handshake runs no inference: any refusal is before work.
+        release_refused(
+            &self.store,
+            reservation,
+            error.clone(),
+            RequestTimings::default(),
+        )
+        .await?;
+        Ok(())
     }
 
     /// The reservation of one batch line: the single request's own bounds
@@ -760,6 +1476,293 @@ impl AccountingService {
         }
     }
 
+    /// An image generation request (D-037), failing over to `fallbacks`
+    /// as embeddings do (D-023): reserved, sent, and settled on the images
+    /// returned and the tokens reported.
+    pub(crate) async fn image_generation_routed(
+        &self,
+        identity: &VerifiedIdentity,
+        mut context: InferenceContext,
+        request: ImageGenerationRequest,
+        accounted: AccountedChatRequest,
+        mut fallbacks: Option<Box<dyn Fallbacks>>,
+    ) -> Result<ImageGenerationResponse, AccountingServiceError> {
+        self.ensure_supported(&context)?;
+        // What the model cannot make is refused before anything is held or
+        // the idempotency key is spent.
+        self.provider.validate_image_request(&context, &request)?;
+        let plan =
+            self.plan_image_generation(identity, &context, &request, &accounted.idempotency_key)?;
+        let mut capture = match &self.capture {
+            Some(capture) => capture.begin_image_generation(identity, &request).await,
+            None => None,
+        };
+        let mut reservation = self.reserve_claim(plan).await?;
+        if let Some(capture) = &mut capture {
+            capture.provider_started();
+        }
+        let mut service = self.clone();
+        let mut failed_over = false;
+        loop {
+            let started = Instant::now();
+            let result = within(
+                deadline(&reservation, failed_over),
+                service
+                    .provider
+                    .generate_images(context.clone(), request.clone()),
+            )
+            .await;
+            let timings = RequestTimings {
+                provider_latency_ms: Some(millis(started.elapsed())),
+                ..RequestTimings::default()
+            };
+            match result {
+                Ok(response) => {
+                    if let Some(capture) = capture.take() {
+                        capture.finish_image_generation(reservation.trace_id.0, Some(&response));
+                    }
+                    settle(
+                        &service.store,
+                        &reservation,
+                        response.usage().map(|s| s.usage()),
+                        response.provider_request_id().map(str::to_owned),
+                        None,
+                        timings,
+                    )
+                    .await?;
+                    return Ok(response);
+                }
+                Err(error) => {
+                    if let Some(next) = service
+                        .fail_over(
+                            identity,
+                            &mut fallbacks,
+                            &reservation,
+                            &error,
+                            timings.clone(),
+                            Attempt::Images(&request),
+                        )
+                        .await?
+                    {
+                        (service, context, reservation) =
+                            (next.service, next.context, next.reservation);
+                        failed_over = true;
+                        continue;
+                    }
+                    if let Some(capture) = capture.take() {
+                        capture.finish_image_generation(reservation.trace_id.0, None);
+                    }
+                    service.failed(&reservation, &error, timings).await?;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    /// A transcription (D-038), failing over to `fallbacks` as embeddings
+    /// do (D-023): reserved, sent, and settled on the tokens reported and
+    /// the seconds heard (the provider's count, else the clip's measured
+    /// duration, which the response's usage then carries).
+    pub(crate) async fn transcription_routed(
+        &self,
+        identity: &VerifiedIdentity,
+        mut context: InferenceContext,
+        request: TranscriptionRequest,
+        accounted: AccountedChatRequest,
+        mut fallbacks: Option<Box<dyn Fallbacks>>,
+    ) -> Result<TranscriptionResponse, AccountingServiceError> {
+        self.ensure_supported(&context)?;
+        let plan =
+            self.plan_transcription(identity, &context, &request, &accounted.idempotency_key)?;
+        let mut capture = match &self.capture {
+            Some(capture) => capture.begin_transcription(identity, &request).await,
+            None => None,
+        };
+        let mut reservation = self.reserve_claim(plan).await?;
+        if let Some(capture) = &mut capture {
+            capture.provider_started();
+        }
+        let mut service = self.clone();
+        let mut failed_over = false;
+        loop {
+            let started = Instant::now();
+            let result = within(
+                deadline(&reservation, failed_over),
+                service
+                    .provider
+                    .transcribe(context.clone(), request.clone()),
+            )
+            .await;
+            let timings = RequestTimings {
+                provider_latency_ms: Some(millis(started.elapsed())),
+                ..RequestTimings::default()
+            };
+            match result {
+                Ok(response) => {
+                    let usage = measured_usage(
+                        response.usage().map(|snapshot| snapshot.usage()),
+                        AudioCounters {
+                            // Where the provider reports no seconds, the
+                            // gateway's own measure is charged only when it
+                            // was read from the container; a bound by size
+                            // (MP4, WebM) is not a duration, so where seconds
+                            // are priced the charge is left unknown for
+                            // reconciliation, and where they are not they are
+                            // left out, so reported tokens still settle.
+                            seconds: match request.audio.duration_source() {
+                                crate::domain::media::DurationSource::Container => {
+                                    Some(TokenCounter::exact(request.audio.seconds()))
+                                }
+                                crate::domain::media::DurationSource::SizeBound => {
+                                    (service.policy.price().minor_per_second > 0)
+                                        .then(TokenCounter::unknown)
+                                }
+                            },
+                            ..AudioCounters::default()
+                        },
+                    );
+                    let usage = if reservation.price.priced_by_unit() {
+                        usage
+                    } else {
+                        usage.without_tokens_partial()
+                    };
+                    let response = response.with_usage(UsageSnapshot::final_(usage).ok());
+                    if let Some(capture) = capture.take() {
+                        capture.finish_transcription(reservation.trace_id.0, Some(&response));
+                    }
+                    settle(
+                        &service.store,
+                        &reservation,
+                        Some(usage),
+                        response.provider_request_id().map(str::to_owned),
+                        None,
+                        timings,
+                    )
+                    .await?;
+                    return Ok(response);
+                }
+                Err(error) => {
+                    if let Some(next) = service
+                        .fail_over(
+                            identity,
+                            &mut fallbacks,
+                            &reservation,
+                            &error,
+                            timings.clone(),
+                            Attempt::Transcription(&request),
+                        )
+                        .await?
+                    {
+                        (service, context, reservation) =
+                            (next.service, next.context, next.reservation);
+                        failed_over = true;
+                        continue;
+                    }
+                    if let Some(capture) = capture.take() {
+                        capture.finish_transcription(reservation.trace_id.0, None);
+                    }
+                    service.failed(&reservation, &error, timings).await?;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    /// Speech (D-038), failing over as transcription does, and settled on
+    /// the tokens reported and the characters spoken.
+    pub(crate) async fn speech_routed(
+        &self,
+        identity: &VerifiedIdentity,
+        mut context: InferenceContext,
+        request: SpeechRequest,
+        accounted: AccountedChatRequest,
+        mut fallbacks: Option<Box<dyn Fallbacks>>,
+    ) -> Result<SpeechResponse, AccountingServiceError> {
+        self.ensure_supported(&context)?;
+        let plan = self.plan_speech(identity, &context, &request, &accounted.idempotency_key)?;
+        let mut capture = match &self.capture {
+            Some(capture) => capture.begin_speech(identity, &request).await,
+            None => None,
+        };
+        let mut reservation = self.reserve_claim(plan).await?;
+        if let Some(capture) = &mut capture {
+            capture.provider_started();
+        }
+        let mut service = self.clone();
+        let mut failed_over = false;
+        loop {
+            let started = Instant::now();
+            let result = within(
+                deadline(&reservation, failed_over),
+                service.provider.speak(
+                    context.clone(),
+                    SpeechRequest {
+                        priced_by_character: service.policy.price().minor_per_character > 0,
+                        ..request.clone()
+                    },
+                ),
+            )
+            .await;
+            let timings = RequestTimings {
+                provider_latency_ms: Some(millis(started.elapsed())),
+                ..RequestTimings::default()
+            };
+            match result {
+                Ok(response) => {
+                    let usage = measured_usage(
+                        response.usage().map(|snapshot| snapshot.usage()),
+                        AudioCounters {
+                            characters: Some(TokenCounter::exact(request.characters())),
+                            ..AudioCounters::default()
+                        },
+                    );
+                    let usage = if reservation.price.priced_by_unit() {
+                        usage
+                    } else {
+                        usage.without_tokens_partial()
+                    };
+                    let response = response.with_usage(UsageSnapshot::final_(usage).ok());
+                    if let Some(capture) = capture.take() {
+                        capture.finish_speech(reservation.trace_id.0, Some(&response));
+                    }
+                    settle(
+                        &service.store,
+                        &reservation,
+                        Some(usage),
+                        response.provider_request_id().map(str::to_owned),
+                        None,
+                        timings,
+                    )
+                    .await?;
+                    return Ok(response);
+                }
+                Err(error) => {
+                    if let Some(next) = service
+                        .fail_over(
+                            identity,
+                            &mut fallbacks,
+                            &reservation,
+                            &error,
+                            timings.clone(),
+                            Attempt::Speech(&request),
+                        )
+                        .await?
+                    {
+                        (service, context, reservation) =
+                            (next.service, next.context, next.reservation);
+                        failed_over = true;
+                        continue;
+                    }
+                    if let Some(capture) = capture.take() {
+                        capture.finish_speech(reservation.trace_id.0, None);
+                    }
+                    service.failed(&reservation, &error, timings).await?;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
     fn fingerprint(
         &self,
         identity: &VerifiedIdentity,
@@ -836,6 +1839,35 @@ impl AccountingService {
                 frame(&mut mac, call.id.as_deref().unwrap_or("-").as_bytes());
                 frame(&mut mac, call.name.as_deref().unwrap_or("-").as_bytes());
                 frame(&mut mac, call.arguments.as_bytes());
+            }
+            // Likewise content parts (D-036): each in order, an image by its
+            // type, detail and SHA-256, so the same text with other images
+            // is another request.
+            for part in &message.parts {
+                match part {
+                    crate::domain::inference::ContentPart::Text(text) => {
+                        frame(&mut mac, b"text-part");
+                        frame(&mut mac, text.as_bytes());
+                    }
+                    crate::domain::inference::ContentPart::Image(image) => {
+                        frame(&mut mac, b"image-part");
+                        frame(&mut mac, image.media_type().as_str().as_bytes());
+                        frame(
+                            &mut mac,
+                            image
+                                .detail()
+                                .map_or("-", |detail| detail.as_str())
+                                .as_bytes(),
+                        );
+                        frame(&mut mac, image.sha256());
+                    }
+                    // An audio clip by its format and SHA-256 (D-038).
+                    crate::domain::inference::ContentPart::Audio(audio) => {
+                        frame(&mut mac, b"audio-part");
+                        frame(&mut mac, audio.format().as_str().as_bytes());
+                        frame(&mut mac, audio.sha256());
+                    }
+                }
             }
         }
         frame_tools(&mut mac, request);
@@ -1125,6 +2157,20 @@ impl AccountingService {
             Attempt::Embeddings(request) => {
                 Ok((self.plan_embedding(identity, context, request, key)?, None))
             }
+            Attempt::Images(request) => {
+                self.provider.validate_image_request(context, request)?;
+                Ok((
+                    self.plan_image_generation(identity, context, request, key)?,
+                    None,
+                ))
+            }
+            Attempt::Transcription(request) => Ok((
+                self.plan_transcription(identity, context, request, key)?,
+                None,
+            )),
+            Attempt::Speech(request) => {
+                Ok((self.plan_speech(identity, context, request, key)?, None))
+            }
         }
     }
 
@@ -1330,6 +2376,9 @@ pub(crate) trait Fallbacks: Send {
 enum Attempt<'a> {
     Chat(&'a ChatRequest),
     Embeddings(&'a EmbeddingRequest),
+    Images(&'a ImageGenerationRequest),
+    Transcription(&'a TranscriptionRequest),
+    Speech(&'a SpeechRequest),
 }
 
 /// The attempt a request failed over to.
@@ -1926,6 +2975,39 @@ mod tests {
                 0xea, 0x63, 0x3d, 0x8b, 0xad, 0x4a, 0x33, 0xc0, 0x6f, 0xfd, 0xe2, 0x10, 0x13, 0x52,
                 0x74, 0x36, 0x4d, 0x31,
             ]
+        );
+    }
+
+    #[test]
+    fn the_input_bound_counts_images_by_their_pixels_not_their_bytes() {
+        use crate::domain::inference::ContentPart;
+        use crate::domain::media::{ImageInput, tests::png_data_url};
+        let bound = ConfiguredTokenizerBound::new(NonZeroU32::new(4).unwrap());
+        let text = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "what is this?")],
+            ..Default::default()
+        };
+        let image = ImageInput::from_data_url(&png_data_url(1024, 768), None).unwrap();
+        let mut with_image = text.clone();
+        with_image.messages[0].parts = vec![
+            ContentPart::Text("what is this?".into()),
+            ContentPart::Image(image.clone()),
+        ];
+        assert!(with_image.uses_images());
+        assert!(!text.uses_images());
+        // The image's bytes are not text: only its pixel bound is added.
+        assert_eq!(
+            bound.upper_bound(&with_image).unwrap(),
+            bound.upper_bound(&text).unwrap() + image.token_bound()
+        );
+        // gpt-4o-mini's tiles: 768 by 1024 after scaling, 2 by 2.
+        assert_eq!(image.token_bound(), 2_833 + 4 * 5_667);
+        with_image.messages[0]
+            .parts
+            .push(ContentPart::Image(image.clone()));
+        assert_eq!(
+            bound.upper_bound(&with_image).unwrap(),
+            bound.upper_bound(&text).unwrap() + 2 * image.token_bound()
         );
     }
 

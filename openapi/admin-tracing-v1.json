@@ -608,14 +608,14 @@
             "description": "A side over `GATEWAY_TRACE_CONTENT_MAX_BYTES` (5 MiB by default) is kept with its text cut in order."
           },
           "request": {
-            "description": "Null unless `stored`. Chat: `{messages: [{role, content, name?, tool_call_id?}], temperature?, max_tokens?}`, with `max_tokens` as the client asked. Embeddings: `{input: [string]}`.",
+            "description": "Null unless `stored`. Chat: `{messages: [{role, content, name?, tool_call_id?, images?: [{media_type, bytes, width, height, sha256, detail?}], audio?: [{format, bytes, duration_ms, duration_source, sha256}]}], temperature?, max_tokens?}`, with `max_tokens` as the client asked and a message's images described, never kept (D-036), as are its audio clips (D-038). Embeddings: `{input: [string]}`. Image generation: `{prompt, n, size, quality, output_format}` (D-037). Transcription: `{audio: {format, bytes, duration_ms, duration_source, sha256}, language?, prompt?, temperature?}` (D-038), the clip described, never kept: `format` is `wav`, `mp3`, `flac`, `ogg`, `mp4` or `webm`, and `duration_source` says whether `duration_ms` was read from the container (`container`) or is an upper bound from the size (`size_bound`). Speech: `{input, voice, instructions?, speed?, response_format}`. Realtime (D-039), one trace per response of a session: `{operation: \"realtime\", session_id, response, input_transcripts: [string]}`, `session_id` the session's id (every response of a session shares it), `response` its place in the session from 0, and `input_transcripts` what the user said since the response before, as the provider transcribed it (empty when the session asked for no input transcription, or the user only typed); never the audio.",
             "type": [
               "object",
               "null"
             ]
           },
           "response": {
-            "description": "Null unless `stored`, or when the provider returned nothing usable. Chat: `{model, choices: [{index, content, refusal?, tool_calls?: [{id?, name?, arguments}], finish_reason?}]}`; a stream as assembled. Embeddings: `{model, embeddings: [{index, dimensions, preview}]}`, `preview` being the vector's first 8 values.",
+            "description": "Null unless `stored`, or when the provider returned nothing usable. Chat: `{model, choices: [{index, content, refusal?, tool_calls?: [{id?, name?, arguments}], finish_reason?}]}`; a stream as assembled. Embeddings: `{model, embeddings: [{index, dimensions, preview}]}`, `preview` being the vector's first 8 values. Image generation: `{model, images: [{media_type?, bytes, width, height, sha256, revised_prompt?}]}`, each image described, never kept. Transcription: `{model, text}`. Speech: `{model, format, bytes, duration_ms?, sha256}`, the audio described, never kept. Realtime: `{status, transcript, usage}`, `status` the response's (`completed`, `cancelled`, `incomplete` or `failed`; null when it reported none), `transcript` its text and its audio's transcript, and `usage` `{input_tokens, output_tokens, cached_tokens, input_audio_tokens, output_audio_tokens}` as its `response.done` reported it (null when it reported none, or parts that exceed the totals); never the audio.",
             "type": [
               "object",
               "null"

@@ -38,7 +38,7 @@ A harness constructs the client with:
 {
   "name": "chat_basic",
   "description": "What the case proves.",
-  "operation": "chat | chat_stream | embeddings",
+  "operation": "chat | chat_stream | embeddings | images | audio_transcriptions | audio_speech | realtime_client_secret",
   "client": {"max_retries": 2},
   "call": {
     "body": {"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
@@ -74,24 +74,56 @@ A harness constructs the client with:
   it, in wire form; a typed client builds the equivalent typed request.
   `idempotency_key` and `request_id`, when present, are passed as the call's
   options.
+- **`call.file`** (`audio_transcriptions` only): the clip the caller passes,
+  `{"name": "memo.wav", "base64": "..."}`; `body` holds the form's text
+  fields as the caller gives them (never `response_format`: a client always
+  asks for `json`).
 - **`expect_request`**: what every attempt must look like. Header names are
   lowercase and compared case-insensitively; listed values must match exactly.
   Every attempt must send `content-type: application/json` and a JSON body
   equal to `body`. With `generated_idempotency_key: true` the caller passed no
   key, and the client must send a non-empty one of at most 255 characters.
   Headers in `absent_headers` must not be sent.
+- **`expect_request.multipart`** (`audio_transcriptions`, in place of
+  `body`): every attempt sends `content-type: multipart/form-data;
+  boundary=...` and a form whose text parts (`Content-Disposition: form-data;
+  name="..."`) are exactly `fields`, each once, in any order: strings as
+  given, numbers in their shortest form (`0.5`), and `response_format`
+  `json`. Its one `file` part carries `filename="..."` equal to `filename`
+  (the caller's name escaped as the HTML standard's form encoding does: `"`
+  as `%22`, CR as `%0D`, LF as `%0A`), `Content-Type:
+  application/octet-stream`, and the clip's bytes exactly (`base64`). A
+  client picks a random boundary that does not occur in the clip.
+- **`realtime_client_secret`** mints a realtime client secret (D-039). It takes
+  no `Idempotency-Key`: `call` names no `idempotency_key`, the case sets no
+  `generated_idempotency_key` and lists `idempotency-key` in
+  `absent_headers`, and no attempt may send one. `call.body` is
+  `{model, expires_in?, user?}`; a client sends only the fields the caller
+  gave, never `null`. It retries on the same codes as every call (a retried
+  mint only makes another secret, and an unused one expires), so its cases
+  set no `same_idempotency_key`.
 - **`responses`**: served in order, one per attempt. `json` is sent with
   `content-type: application/json` (or `application/problem+json` when the
   status is 400 or more), `sse` names a file under `fixtures/` sent as
-  `text/event-stream`, and `text` is sent as is. Listed headers are added.
+  `text/event-stream`, and `text` is sent as is, and `base64` (speech only) is sent as those bytes.
+  Listed headers are added; a listed `content-type` replaces the default.
 - **`expect.attempts`**: how many requests the client must send.
   `same_idempotency_key`: every attempt carries the same key. `sleeps`: the
   waits, in seconds, the client asked for between attempts (`[]` for none).
-- **`expect.result`**: for `chat` and `embeddings`, a subset of the client's
-  result, compared in wire form. Every listed key must be present with an
-  equal value; objects not listed are not checked; arrays must have the listed
-  length and match element by element. `request_id` is the `X-Request-Id`
-  response header, which a client must expose on its result.
+- **`expect.result`**: for `chat`, `embeddings`, `images`,
+  `audio_transcriptions` and `realtime_client_secret` (`{value, expires_at, model}`), a
+  subset of the
+  client's result, compared in wire form. Every listed key must be present
+  with an equal value; objects not listed are not checked; arrays must have
+  the listed length and match element by element. `request_id` is the `X-Request-Id`
+  response header, which a client must expose on its result. For
+  `audio_speech` the result is `{request_id, content_type, audio, usage}`:
+  `audio` is the body's bytes as base64, `content_type` the `Content-Type`
+  header, and `usage` is read from the `X-Gateway-Usage-*` headers: null
+  when none is sent, else an object with each sent header's field
+  (`input_tokens`, `output_tokens`, `audio_output_tokens` and `characters`
+  as integers, `quality` and `completeness` as strings), absent ones left
+  out (or null).
 - **`expect.events`**: for `chat_stream`, the events the client yields, in
   order, each a subset match on `event` and `data`. Unknown events are not
   yielded. The last event is the terminal one. A client exposes the stream's
@@ -119,5 +151,7 @@ retry automatically, with the same `Idempotency-Key`, only when the problem
 code's `retry` in `errors.json` is `same_key`: the gateway refused the request
 before reserving anything, so the key is still unused. The default is two
 retries (three attempts). The wait is the `Retry-After` header when present,
-else one second; a client never waits longer than 60 seconds. Every other
+else one second; a client never waits longer than 60 seconds. A call that
+takes no key (`realtime_client_secret`) is retried on the same codes
+without one: nothing was minted, and a mint reaches no provider. Every other
 error surfaces at once, with `retry_after` when the response carried one.

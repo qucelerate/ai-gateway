@@ -76,6 +76,10 @@ pub enum CatalogWriteError {
     /// A declaring release's provider family never reports a usage dimension
     /// the override charges for.
     UnreportedUsagePrice(String),
+    /// A declaring release prices the deployment's operation per image
+    /// (D-037), or per second, per character or by audio token (D-038),
+    /// which no override replaces.
+    PerImagePrice,
     AlreadyRevoked,
     /// The release's provider family cannot bill a price this unrevoked,
     /// unexpired override sets; revoke the override first.
@@ -622,6 +626,16 @@ impl CatalogWriteService {
                 .await?;
                 if families.is_empty() {
                     return Err(CatalogWriteError::DeploymentNotDeclared);
+                }
+                if PriceOverrideStore::priced_per_image(
+                    tx,
+                    organization_id,
+                    &new.deployment,
+                    new.operation.as_str(),
+                )
+                .await?
+                {
+                    return Err(CatalogWriteError::PerImagePrice);
                 }
                 for name in families {
                     let family = ProviderFamily::from_str(&name).map_err(|_| {

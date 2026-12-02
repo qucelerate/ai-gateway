@@ -1,9 +1,10 @@
 # qucelerate-ai-gateway (Python)
 
 A client for the [QuCelerate AI Gateway](https://gateway.qucelerate.com)
-inference API, contract 1.0.0: chat, streaming chat, and embeddings, with a
-synchronous `Client` and an asyncio `AsyncClient`. Python 3.10 or later; its
-one dependency is `httpx`. It is a transport wrapper: authorization, budgets,
+inference API, contract 1.0.0: chat, streaming chat, embeddings, image
+generation, transcription, speech, and realtime voice client secrets, with a
+synchronous `Client` and an asyncio `AsyncClient`. Python 3.10 or later; its one
+dependency is `httpx`. It is a transport wrapper: authorization, budgets,
 routing, and settlement stay on the gateway.
 
 ```sh
@@ -35,14 +36,108 @@ async with AsyncClient("https://gateway.example.com", api_key) as client:
             ...
 ```
 
+```python
+with Client("https://gateway.example.com", api_key) as client:
+    response = client.image_generations("image-default", "A lighthouse at dusk, watercolour",
+                                        n=2, size="1024x1024", output_format="png")
+    for index, image in enumerate(response.data):
+        with open(f"lighthouse-{index}.png", "wb") as file:
+            file.write(image.bytes())
+```
+
+```python
+from qucelerate_ai_gateway import InputAudioContentPart, Message, TextContentPart
+
+with Client("https://gateway.example.com", api_key) as client:
+    # Transcription: bytes, a path, or a binary file object, sent as is.
+    transcript = client.audio_transcriptions("transcribe-default", "memo.m4a", language="en")
+    print(transcript.text, transcript.usage)
+
+    # Speech: the audio bytes, their Content-Type, and usage from the headers.
+    speech = client.audio_speech("speech-default", "Hello, world.", "alloy", response_format="wav")
+    with open("hello.wav", "wb") as file:
+        file.write(speech.audio)
+
+    # Audio in chat: a WAV or MP3 clip in a user message.
+    with open("question.wav", "rb") as file:
+        clip = InputAudioContentPart.from_bytes(file.read(), "wav")
+    answer = client.chat("chat-audio", [Message("user", [TextContentPart("Answer the question."), clip])])
+```
+
 `python examples/chat.py MODEL PROMPT` runs a chat and a stream against
 `GATEWAY_URL` with `GATEWAY_API_KEY`.
 
+## Realtime voice
+
+`GET /api/inference/v1/realtime?model=<alias>` is a WebSocket that carries
+OpenAI Realtime events as JSON text frames (D-039). The client does not open
+the socket itself; it gives you what any WebSocket library needs:
+
+- `client.realtime_url("voice")`: the base URL with `https` as `wss` (`http`
+  as `ws`), then the realtime path and the escaped alias.
+- `client.realtime_headers()`: `{"Authorization": "Bearer <key>"}`, for a
+  server.
+- `client.realtime_client_secret(model, *, expires_in=None, user=None,
+  request_id=None)` (awaitable on `AsyncClient`): mints a single-use secret
+  for a browser, which cannot set headers on a WebSocket. It returns a
+  `RealtimeClientSecret` (`value`, `expires_at` in Unix seconds, `model`,
+  `request_id`; its `repr` hides `value`). `expires_in` is 10 to 600 seconds
+  (60 when `None`). The call sends no `Idempotency-Key`: a retried mint only
+  makes another secret.
+- `realtime_subprotocols(secret)` (also `Client.realtime_subprotocols`):
+  `["realtime", "gateway-client-secret.<secret>"]`, the subprotocols a secret
+  is offered with.
+
+A whole session from a server with
+[`websockets`](https://websockets.readthedocs.io/) 13 or later (install it
+yourself; this package does not depend on it):
+
+```python
+import asyncio, json, os
+from websockets.asyncio.client import connect
+from qucelerate_ai_gateway import AsyncClient
+
+
+async def main() -> None:
+    async with AsyncClient(os.environ["GATEWAY_URL"], os.environ["GATEWAY_API_KEY"]) as client:
+        async with connect(client.realtime_url("voice"),
+                           additional_headers=client.realtime_headers()) as socket:
+            await socket.send(json.dumps({"type": "session.update", "session": {
+                "type": "realtime", "instructions": "Answer in one sentence."}}))
+            await socket.send(json.dumps({"type": "conversation.item.create", "item": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "What is a gateway?"}]}}))
+            await socket.send(json.dumps({"type": "response.create"}))
+            async for frame in socket:
+                event = json.loads(frame)
+                if event["type"] == "response.output_audio_transcript.delta":
+                    print(event["delta"], end="", flush=True)
+                elif event["type"] == "error":
+                    print(event["error"].get("code"), event["error"].get("message"))
+                elif event["type"] == "response.done":
+                    print("\nusage:", event["response"].get("usage"))
+                    break
+
+
+asyncio.run(main())
+```
+
+Send audio as `input_audio_buffer.append` events (base64 PCM16 at 24 kHz) and
+play `response.output_audio.delta`. For a browser, your server mints a secret
+and hands the page its `value`; the page opens
+`new WebSocket(url, ["realtime", "gateway-client-secret." + value])`, the
+list `realtime_subprotocols` returns. With `websockets` the same is
+`connect(client.realtime_url("voice"), subprotocols=realtime_subprotocols(secret.value))`.
+A secret opens one session on its alias before `expires_at`. The session's
+close codes, the `error` events the gateway sends and how each response is
+charged are in the gateway's realtime quickstart.
+
 ## Behavior
 
-- **Idempotency.** Every call sends an `Idempotency-Key`: a generated UUID, or
-  the `idempotency_key=` you pass. Its retries reuse it, so the gateway never
-  runs or charges the call twice.
+- **Idempotency.** Every inference call sends an `Idempotency-Key`: a
+  generated UUID, or the `idempotency_key=` you pass. Its retries reuse it, so
+  the gateway never runs or charges the call twice. Minting a realtime client
+  secret takes no key.
 - **Retries.** Only when the gateway refused the request before reserving
   anything (`rate_limit_exceeded`, `concurrency_limit_exceeded`,
   `provider_circuit_open`), at most `max_retries` times (default 2), waiting
@@ -61,7 +156,8 @@ async with AsyncClient("https://gateway.example.com", api_key) as client:
 - **Cancellation and timeouts.** Close the stream (or leave its `with` block)
   to stop it; cancelling an `AsyncClient` call closes its connection.
   Non-streaming calls time out after 120 seconds by default (`timeout=`).
-- **Secrets.** The API key never appears in `repr()`.
+- **Secrets.** The API key and realtime client secrets never appear in
+  `repr()`.
 - **Limits.** A successful non-streaming body over 64 MiB raises
   `DecodeError` (`max_response_bytes=`); an error body is read up to 1 MiB; a
   stream event over 16 MiB raises `ProtocolError`.

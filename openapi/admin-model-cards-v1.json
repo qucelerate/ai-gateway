@@ -2009,7 +2009,7 @@
             "name": "operations",
             "in": "query",
             "required": false,
-            "description": "Comma-separated: `chat` (the default), `embeddings`, `chat_batch`, `embeddings_batch`. Streaming takes the chat route.",
+            "description": "Comma-separated: `chat` (the default), `embeddings`, `chat_batch`, `embeddings_batch`, `image_generation`, `transcription`, `speech`, `realtime`. Streaming takes the chat route.",
             "schema": {
               "type": "string"
             }
@@ -2935,7 +2935,8 @@
           "max_input_bytes",
           "max_output_tokens",
           "tools",
-          "price"
+          "price",
+          "images"
         ],
         "properties": {
           "operation": {
@@ -2963,6 +2964,24 @@
               }
             ],
             "description": "The price billed now; `null` when the release prices no such operation, so no route can use it."
+          },
+          "images": {
+            "type": "boolean",
+            "description": "Whether it takes images in chat messages (D-036)."
+          },
+          "image_options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageOption"
+            },
+            "description": "Image generation only: the sizes and qualities it makes, the first its default."
+          },
+          "audio_input": {
+            "type": "boolean",
+            "description": "Whether it hears audio clips in chat messages (D-038); absent when not."
+          },
+          "realtime": {
+            "$ref": "#/components/schemas/RealtimeLimits"
           }
         }
       },
@@ -3011,6 +3030,30 @@
             "format": "int64",
             "description": "Money units per token (10⁻⁶ of the currency's smallest unit)."
           },
+          "audio_input_minor_per_token": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Audio input tokens (D-038), money units per token; absent when billed at the input price. Always the release's: overrides never replace audio prices."
+          },
+          "audio_output_minor_per_token": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Audio output tokens (D-038), money units per token; absent when billed at the output price. Always the release's: overrides never replace audio prices."
+          },
+          "minor_per_second": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Transcription (D-038): money units per second of audio; absent when zero. Always the release's: overrides never replace audio prices."
+          },
+          "minor_per_character": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Speech (D-038): money units per character; absent when zero. Always the release's: overrides never replace audio prices."
+          },
           "billed_by": {
             "type": "string",
             "enum": [
@@ -3039,6 +3082,13 @@
               "known",
               "conservative"
             ]
+          },
+          "image_prices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImagePrice"
+            },
+            "description": "Where priced per image: the release's price for each size and quality. Overrides never replace them."
           }
         }
       },
@@ -4368,7 +4418,11 @@
         "type": "string",
         "enum": [
           "chat",
-          "embeddings"
+          "embeddings",
+          "image_generation",
+          "transcription",
+          "speech",
+          "realtime"
         ],
         "description": "What a model does. A deployment links only to a master of a modality one of its operations serves."
       },
@@ -4952,7 +5006,7 @@
           },
           "operation": {
             "type": "string",
-            "description": "`chat`, `embeddings`, `chat_batch` or `embeddings_batch` (a `chat_stream` route of an older release is chat)."
+            "description": "`chat`, `embeddings`, `chat_batch`, `embeddings_batch`, `image_generation`, `transcription`, `speech` or `realtime` (a `chat_stream` route of an older release is chat)."
           },
           "deployment": {
             "type": "string",
@@ -4960,6 +5014,74 @@
           }
         },
         "description": "A suggestion, computed from the active release and never applied on its own: one of the master's aliases (one routing two or more of its deployments for the operation, or its default alias, the card's model part) does not route this deployment. Adding it changes the alias's price ceiling, limits and locations, so it takes a release (*Route across providers*)."
+      },
+      "ImageOption": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size",
+          "quality"
+        ],
+        "description": "A size and quality an image generation deployment makes (D-037).",
+        "properties": {
+          "size": {
+            "type": "string"
+          },
+          "quality": {
+            "type": "string"
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The most output tokens one image takes, where image output is priced by tokens."
+          }
+        }
+      },
+      "ImagePrice": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "size",
+          "quality",
+          "minor_per_image"
+        ],
+        "description": "What one image of a size and quality costs (D-037), in the price's money units.",
+        "properties": {
+          "size": {
+            "type": "string"
+          },
+          "quality": {
+            "type": "string"
+          },
+          "minor_per_image": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RealtimeLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "max_session_seconds",
+          "max_input_tokens"
+        ],
+        "description": "A realtime capability's session limits (D-039); absent on every other operation, and where the release manifest's capability sets none, when the gateway applies the defaults (30 minutes, 32,768 tokens). Set in the release manifest's capability as `realtime: {max_session_seconds, max_input_tokens}`, each optional there and defaulted. A route over several deployments takes the shortest session and the largest input.",
+        "properties": {
+          "max_session_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600,
+            "description": "The longest a session may last, in seconds; the gateway sends an `error` event `realtime_session_expired` and closes it (1000) then. OpenAI ends its own sessions after 60 minutes."
+          },
+          "max_input_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000000,
+            "description": "The most input tokens one response may read: the conversation the model hears, text and audio, cached or not. Each response is held for the conversation so far up to this bound, so it should be the model's context window (32,768 tokens for `gpt-realtime`)."
+          }
+        }
       }
     }
   }

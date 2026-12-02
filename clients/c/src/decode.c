@@ -86,15 +86,16 @@ static bool req_int(check *c, yyjson_val *object, const char *key, int64_t *out)
     return present || fail(c, key);
 }
 
-static const char *const counter_keys[5] = {"input_tokens", "output_tokens", "cached_input_tokens",
-                                            "reasoning_tokens", "other_tokens"};
+static const char *const counter_keys[GW_USAGE_COUNTERS] = {
+    "input_tokens",       "output_tokens",       "cached_input_tokens", "reasoning_tokens", "other_tokens",
+    "images",             "audio_input_tokens",  "audio_output_tokens", "audio_seconds",    "characters"};
 
 static bool read_usage(check *c, yyjson_val *value, gw_usage *usage) {
     memset(usage, 0, sizeof *usage);
     if (!yyjson_is_obj(value)) {
         return fail(c, "usage");
     }
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < GW_USAGE_COUNTERS; i++) {
         if (!opt_int(c, value, counter_keys[i], &usage->present[i], &usage->counts[i])) {
             return false;
         }
@@ -475,10 +476,338 @@ GW_API const gw_usage *gw_embedding_response_usage(const gw_embedding_response *
     return r && r->has_usage ? &r->usage : NULL;
 }
 
+/* ------------------------------------------------------ image generation */
+
+typedef struct gw_image {
+    const char *b64_json;
+    size_t b64_length;
+    const char *revised_prompt;
+    unsigned char *bytes;
+    size_t length;
+} gw_image;
+
+struct gw_image_response {
+    yyjson_doc *doc;
+    char *request_id;
+    int64_t created;
+    const char *model;
+    size_t count;
+    gw_image *items;
+    bool has_usage;
+    gw_usage usage;
+};
+
+GW_API void gw_image_response_free(gw_image_response *response) {
+    if (response) {
+        for (size_t i = 0; i < response->count && response->items; i++) {
+            gw_free(response->items[i].bytes);
+        }
+        gw_free(response->items);
+        gw_free(response->request_id);
+        yyjson_doc_free(response->doc);
+        gw_free(response);
+    }
+}
+
+/** A standard base64 digit's value, or -1. */
+static int base64_value(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c - 'A';
+    }
+    if (c >= 'a' && c <= 'z') {
+        return c - 'a' + 26;
+    }
+    if (c >= '0' && c <= '9') {
+        return c - '0' + 52;
+    }
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+/**
+ * Decode standard base64 (padding optional) into a new buffer of at least one
+ * byte. False when the text is not base64; *out is NULL then, or on NOMEM.
+ */
+static bool base64_decode(const char *text, size_t length, unsigned char **out, size_t *decoded) {
+    *out = NULL;
+    *decoded = 0;
+    size_t digits = length;
+    while (digits > 0 && text[digits - 1] == '=' && length - digits < 2) {
+        digits--;
+    }
+    if (digits % 4 == 1 || (digits != length && length % 4 != 0)) {
+        return false;
+    }
+    unsigned char *bytes = gw_malloc(digits / 4 * 3 + 3);
+    if (!bytes) {
+        return true; /* *out NULL: out of memory */
+    }
+    size_t at = 0;
+    uint32_t group = 0;
+    for (size_t i = 0; i < digits; i++) {
+        int value = base64_value((unsigned char)text[i]);
+        if (value < 0) {
+            gw_free(bytes);
+            return false;
+        }
+        group = (group << 6) | (uint32_t)value;
+        if (i % 4 == 3) {
+            bytes[at++] = (unsigned char)(group >> 16);
+            bytes[at++] = (unsigned char)(group >> 8);
+            bytes[at++] = (unsigned char)group;
+            group = 0;
+        }
+    }
+    if (digits % 4 == 2) {
+        bytes[at++] = (unsigned char)(group >> 4);
+    } else if (digits % 4 == 3) {
+        bytes[at++] = (unsigned char)(group >> 10);
+        bytes[at++] = (unsigned char)(group >> 2);
+    }
+    *out = bytes;
+    *decoded = at;
+    return true;
+}
+
+gw_image_response *gw_image_response_parse(const char *body, size_t length, const char *request_id,
+                                           gw_status *status, char *message, size_t message_size) {
+    check c = {message, message_size, false};
+    gw_image_response *response = gw_calloc(1, sizeof *response);
+    if (!response || (request_id && !(response->request_id = gw_strdup(request_id)))) {
+        gw_image_response_free(response);
+        nomem(status);
+        return NULL;
+    }
+    response->doc = parse(body, length, &c);
+    yyjson_val *root = response->doc ? yyjson_doc_get_root(response->doc) : NULL;
+    yyjson_val *data = NULL;
+    if (root && !yyjson_is_obj(root)) {
+        fail(&c, "the body is not an object");
+    } else if (root && req_int(&c, root, "created", &response->created) &&
+               opt_str(&c, root, "model", &response->model) && opt_arr(&c, root, "data", &data) &&
+               opt_usage(&c, root, &response->has_usage, &response->usage) &&
+               (response->model && data ? true : fail(&c, "created, model and data are required"))) {
+        size_t count = yyjson_arr_size(data);
+        if (count && !(response->items = gw_calloc(count, sizeof *response->items))) {
+            gw_image_response_free(response);
+            nomem(status);
+            return NULL;
+        }
+        response->count = count;
+        for (size_t i = 0; i < count && !c.failed; i++) {
+            yyjson_val *item = yyjson_arr_get(data, i);
+            gw_image *out = &response->items[i];
+            if (!yyjson_is_obj(item)) {
+                fail(&c, "data");
+                break;
+            }
+            if (!req_text(&c, item, "b64_json", &out->b64_json, &out->b64_length) ||
+                !opt_str(&c, item, "revised_prompt", &out->revised_prompt)) {
+                break;
+            }
+            if (!base64_decode(out->b64_json, out->b64_length, &out->bytes, &out->length)) {
+                fail(&c, "b64_json is not base64");
+                break;
+            }
+            if (!out->bytes) {
+                gw_image_response_free(response);
+                nomem(status);
+                return NULL;
+            }
+        }
+    }
+    if (c.failed) {
+        gw_image_response_free(response);
+        *status = GW_E_DECODE;
+        return NULL;
+    }
+    *status = GW_OK;
+    return response;
+}
+
+static const gw_image *image_at(const gw_image_response *response, size_t item) {
+    return response && item < response->count ? &response->items[item] : NULL;
+}
+
+GW_API int64_t gw_image_response_created(const gw_image_response *r) { return r ? r->created : 0; }
+GW_API const char *gw_image_response_model(const gw_image_response *r) { return r ? r->model : NULL; }
+GW_API const char *gw_image_response_request_id(const gw_image_response *r) { return r ? r->request_id : NULL; }
+GW_API size_t gw_image_response_count(const gw_image_response *r) { return r ? r->count : 0; }
+
+GW_API const char *gw_image_response_b64_json(const gw_image_response *r, size_t item, size_t *length) {
+    const gw_image *image = image_at(r, item);
+    if (length) {
+        *length = image ? image->b64_length : 0;
+    }
+    return image ? image->b64_json : NULL;
+}
+
+GW_API const unsigned char *gw_image_response_bytes(const gw_image_response *r, size_t item, size_t *length) {
+    const gw_image *image = image_at(r, item);
+    if (length) {
+        *length = image ? image->length : 0;
+    }
+    return image ? image->bytes : NULL;
+}
+
+GW_API const char *gw_image_response_revised_prompt(const gw_image_response *r, size_t item) {
+    const gw_image *image = image_at(r, item);
+    return image ? image->revised_prompt : NULL;
+}
+
+GW_API const gw_usage *gw_image_response_usage(const gw_image_response *r) {
+    return r && r->has_usage ? &r->usage : NULL;
+}
+
+/* ----------------------------------------------------------------- audio */
+
+struct gw_transcription_response {
+    yyjson_doc *doc;
+    char *request_id;
+    const char *text;
+    size_t text_length;
+    bool has_usage;
+    gw_usage usage;
+};
+
+GW_API void gw_transcription_response_free(gw_transcription_response *response) {
+    if (response) {
+        gw_free(response->request_id);
+        yyjson_doc_free(response->doc);
+        gw_free(response);
+    }
+}
+
+gw_transcription_response *gw_transcription_response_parse(const char *body, size_t length, const char *request_id,
+                                                           gw_status *status, char *message, size_t message_size) {
+    check c = {message, message_size, false};
+    gw_transcription_response *response = gw_calloc(1, sizeof *response);
+    if (!response || (request_id && !(response->request_id = gw_strdup(request_id)))) {
+        gw_transcription_response_free(response);
+        nomem(status);
+        return NULL;
+    }
+    response->doc = parse(body, length, &c);
+    yyjson_val *root = response->doc ? yyjson_doc_get_root(response->doc) : NULL;
+    if (root && !yyjson_is_obj(root)) {
+        fail(&c, "the body is not an object");
+    } else if (root) {
+        (void)(req_text(&c, root, "text", &response->text, &response->text_length) &&
+               opt_usage(&c, root, &response->has_usage, &response->usage));
+    }
+    if (c.failed) {
+        gw_transcription_response_free(response);
+        *status = GW_E_DECODE;
+        return NULL;
+    }
+    *status = GW_OK;
+    return response;
+}
+
+GW_API const char *gw_transcription_response_text(const gw_transcription_response *r, size_t *length) {
+    if (length) {
+        *length = r ? r->text_length : 0;
+    }
+    return r ? r->text : NULL;
+}
+
+GW_API const char *gw_transcription_response_request_id(const gw_transcription_response *r) {
+    return r ? r->request_id : NULL;
+}
+
+GW_API const gw_usage *gw_transcription_response_usage(const gw_transcription_response *r) {
+    return r && r->has_usage ? &r->usage : NULL;
+}
+
+struct gw_speech_response {
+    gw_buffer audio;
+    char *request_id;
+    char *content_type;
+    char *headers[GW_SPEECH_USAGE_HEADERS];
+    bool has_usage;
+    gw_usage usage;
+};
+
+GW_API void gw_speech_response_free(gw_speech_response *response) {
+    if (response) {
+        gw_buffer_free(&response->audio);
+        gw_free(response->request_id);
+        gw_free(response->content_type);
+        for (int i = 0; i < GW_SPEECH_USAGE_HEADERS; i++) {
+            gw_free(response->headers[i]);
+        }
+        gw_free(response);
+    }
+}
+
+/** A header's non-negative integer, or false when it is not one that fits int64. */
+static bool header_count(const char *value, int64_t *out) {
+    if (!value || !*value) {
+        return false;
+    }
+    int64_t n = 0;
+    for (const char *c = value; *c; c++) {
+        if (*c < '0' || *c > '9' || n > (INT64_MAX - (*c - '0')) / 10) {
+            return false;
+        }
+        n = n * 10 + (*c - '0');
+    }
+    *out = n;
+    return true;
+}
+
+gw_speech_response *gw_speech_response_take(gw_buffer *audio, char **request_id, char **content_type,
+                                            char *headers[GW_SPEECH_USAGE_HEADERS]) {
+    gw_speech_response *response = gw_calloc(1, sizeof *response);
+    if (!response) {
+        return NULL;
+    }
+    response->audio = *audio;
+    memset(audio, 0, sizeof *audio);
+    response->request_id = *request_id;
+    *request_id = NULL;
+    response->content_type = *content_type;
+    *content_type = NULL;
+    /* The counters the headers carry, in gw_speech_usage_header order. */
+    static const gw_usage_counter counters[] = {GW_USAGE_INPUT_TOKENS, GW_USAGE_OUTPUT_TOKENS,
+                                                GW_USAGE_AUDIO_OUTPUT_TOKENS, GW_USAGE_CHARACTERS};
+    for (int i = 0; i < GW_SPEECH_USAGE_HEADERS; i++) {
+        response->headers[i] = headers[i];
+        headers[i] = NULL;
+        const char *value = response->headers[i];
+        if (i < 4) {
+            if (header_count(value, &response->usage.counts[counters[i]])) {
+                response->usage.present[counters[i]] = true;
+                response->has_usage = true;
+            }
+        } else if (value && *value) {
+            *(i == 4 ? &response->usage.quality : &response->usage.completeness) = value;
+            response->has_usage = true;
+        }
+    }
+    return response;
+}
+
+GW_API const unsigned char *gw_speech_response_audio(const gw_speech_response *r, size_t *length) {
+    if (length) {
+        *length = r ? r->audio.length : 0;
+    }
+    if (!r) {
+        return NULL;
+    }
+    return r->audio.data ? (const unsigned char *)r->audio.data : (const unsigned char *)"";
+}
+
+GW_API const char *gw_speech_response_content_type(const gw_speech_response *r) { return r ? r->content_type : NULL; }
+GW_API const char *gw_speech_response_request_id(const gw_speech_response *r) { return r ? r->request_id : NULL; }
+
+GW_API const gw_usage *gw_speech_response_usage(const gw_speech_response *r) {
+    return r && r->has_usage ? &r->usage : NULL;
+}
+
 /* ----------------------------------------------------------------- usage */
 
 GW_API bool gw_usage_get(const gw_usage *usage, gw_usage_counter counter, int64_t *out) {
-    if (!usage || (int)counter < 0 || (int)counter >= 5 || !usage->present[counter]) {
+    if (!usage || (int)counter < 0 || (int)counter >= GW_USAGE_COUNTERS || !usage->present[counter]) {
         return false;
     }
     if (out) {

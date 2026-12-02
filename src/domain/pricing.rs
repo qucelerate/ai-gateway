@@ -16,7 +16,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{accounting::Currency, catalog::ProviderFamily, public_prices::AWS_PRICE_LIST_SOURCE};
+use super::{
+    accounting::Currency,
+    catalog::{CatalogOperation, ProviderFamily},
+    public_prices::AWS_PRICE_LIST_SOURCE,
+};
 
 /// The `format` an operator price sheet declares.
 pub const PRICE_SHEET_FORMAT: &str = "qucelerate.price-sheet.v1";
@@ -766,9 +770,24 @@ pub fn compare(
             provider_family: price.family.as_str().to_owned(),
             currency: price.currency.clone(),
             price_source: price.price_source,
+            // An image generation price is compared with nothing (D-037),
+            // nor is a transcription or speech price (D-038): sources
+            // publish chat and embedding token prices, which neither
+            // per-image, per-second or per-character prices nor image or
+            // audio tokens are, so neither price sync nor adoption ever
+            // changes one.
             comparisons: sources
                 .iter()
-                .filter(|source| source.family == price.family)
+                .filter(|source| {
+                    source.family == price.family
+                        && ![
+                            CatalogOperation::ImageGeneration,
+                            CatalogOperation::Transcription,
+                            CatalogOperation::Speech,
+                        ]
+                        .iter()
+                        .any(|operation| price.operation == operation.as_str())
+                })
                 .map(|source| {
                     let mapping = mappings.iter().find(|mapping| {
                         mapping.deployment == price.deployment && mapping.source == source.source

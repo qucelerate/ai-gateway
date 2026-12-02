@@ -29,8 +29,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
- * A client for the Gateway inference API, contract 1.0.0: chat, streaming chat
- * and embeddings, each with a blocking and a {@link CompletableFuture} form.
+ * A client for the Gateway inference API, contract 1.0.0: chat, streaming chat,
+ * embeddings, image generation, transcription and speech, each with a blocking and a
+ * {@link CompletableFuture} form.
  *
  * <pre>{@code
  * GatewayClient client = GatewayClient.builder("https://gateway.example.com")
@@ -41,17 +42,21 @@ import java.util.function.Function;
  * }</pre>
  *
  * <p>The client is a transport wrapper: authorization, budgets, routing and
- * settlement stay on the gateway. Every call sends an {@code Idempotency-Key}
- * and is retried automatically only when the gateway refused it before
+ * settlement stay on the gateway. Every inference call sends an
+ * {@code Idempotency-Key} (a realtime client secret mint takes none) and is
+ * retried automatically only when the gateway refused it before
  * reserving anything ({@code rate_limit_exceeded},
  * {@code concurrency_limit_exceeded}, {@code provider_circuit_open}). It is safe
  * for concurrent use.
  */
 public final class GatewayClient {
-    static final String VERSION = "2026.11.2";
+    static final String VERSION = "2026.12.0";
     private static final String CHAT_PATH = "/api/inference/v1/chat/completions";
     private static final String STREAM_PATH = "/api/inference/v1/chat/completions/stream";
     private static final String EMBEDDINGS_PATH = "/api/inference/v1/embeddings";
+    private static final String IMAGES_PATH = "/api/inference/v1/images/generations";
+    private static final String TRANSCRIPTIONS_PATH = "/api/inference/v1/audio/transcriptions";
+    private static final String SPEECH_PATH = "/api/inference/v1/audio/speech";
     private static final String FILES_PATH = "/api/inference/v1/files";
     private static final String BATCHES_PATH = "/api/inference/v1/batches";
     private static final long MAX_WAIT_SECONDS = 60;
@@ -130,6 +135,112 @@ public final class GatewayClient {
                 Json.decode(response.body().bytes(), EmbeddingResponse.class).withRequestId(requestId(response)));
     }
 
+    /** Generate one to four images from a prompt, returned as base64 (D-037). */
+    public ImageGenerationResponse imageGenerations(ImageGenerationRequest request) {
+        return imageGenerations(request, CallOptions.DEFAULT);
+    }
+
+    public ImageGenerationResponse imageGenerations(ImageGenerationRequest request, CallOptions options) {
+        return await(imageGenerationsAsync(request, options));
+    }
+
+    public CompletableFuture<ImageGenerationResponse> imageGenerationsAsync(ImageGenerationRequest request) {
+        return imageGenerationsAsync(request, CallOptions.DEFAULT);
+    }
+
+    public CompletableFuture<ImageGenerationResponse> imageGenerationsAsync(
+            ImageGenerationRequest request, CallOptions options) {
+        return call(IMAGES_PATH, request, options, false, response ->
+                Json.decode(response.body().bytes(), ImageGenerationResponse.class)
+                        .withRequestId(requestId(response)));
+    }
+
+    /**
+     * Transcribe an audio clip (D-038). The clip goes as a multipart form, built
+     * once, so a retry sends the same bytes.
+     */
+    public TranscriptionResponse audioTranscriptions(TranscriptionRequest request) {
+        return audioTranscriptions(request, CallOptions.DEFAULT);
+    }
+
+    public TranscriptionResponse audioTranscriptions(TranscriptionRequest request, CallOptions options) {
+        return await(audioTranscriptionsAsync(request, options));
+    }
+
+    public CompletableFuture<TranscriptionResponse> audioTranscriptionsAsync(TranscriptionRequest request) {
+        return audioTranscriptionsAsync(request, CallOptions.DEFAULT);
+    }
+
+    public CompletableFuture<TranscriptionResponse> audioTranscriptionsAsync(
+            TranscriptionRequest request, CallOptions options) {
+        Objects.requireNonNull(request, "request");
+        HttpRequest http;
+        try {
+            MultipartForm form = MultipartForm.transcription(request);
+            http = request(TRANSCRIPTIONS_PATH, form.body, form.contentType(), options);
+        } catch (GatewayException error) {
+            return CompletableFuture.failedFuture(error);
+        }
+        return send(http, false, response ->
+                Json.decode(response.body().bytes(), TranscriptionResponse.class)
+                        .withRequestId(requestId(response)));
+    }
+
+    /**
+     * Speak text (D-038). The result holds the audio bytes, their
+     * {@code Content-Type}, and usage read from the response headers.
+     */
+    public SpeechResponse audioSpeech(SpeechRequest request) {
+        return audioSpeech(request, CallOptions.DEFAULT);
+    }
+
+    public SpeechResponse audioSpeech(SpeechRequest request, CallOptions options) {
+        return await(audioSpeechAsync(request, options));
+    }
+
+    public CompletableFuture<SpeechResponse> audioSpeechAsync(SpeechRequest request) {
+        return audioSpeechAsync(request, CallOptions.DEFAULT);
+    }
+
+    public CompletableFuture<SpeechResponse> audioSpeechAsync(SpeechRequest request, CallOptions options) {
+        return call(SPEECH_PATH, request, options, false, response -> new SpeechResponse(
+                response.body().bytes(), response.headers().firstValue("Content-Type").orElse(null),
+                speechUsage(response), requestId(response)));
+    }
+
+    /** Usage from the {@code X-Gateway-Usage-*} headers; {@code null} when none parses. */
+    static Usage speechUsage(HttpResponse<?> response) {
+        Long input = usageCount(response, "Input-Tokens");
+        Long output = usageCount(response, "Output-Tokens");
+        Long audioOutput = usageCount(response, "Audio-Output-Tokens");
+        Long characters = usageCount(response, "Characters");
+        String quality = usageText(response, "Quality");
+        String completeness = usageText(response, "Completeness");
+        if (input == null && output == null && audioOutput == null && characters == null && quality == null
+                && completeness == null) {
+            return null;
+        }
+        return new Usage(input, output, null, null, null, quality, completeness, null, null, audioOutput, null,
+                characters);
+    }
+
+    private static Long usageCount(HttpResponse<?> response, String name) {
+        String value = usageText(response, name);
+        if (value == null || !value.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            return null;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException tooLarge) {
+            return null;
+        }
+    }
+
+    private static String usageText(HttpResponse<?> response, String name) {
+        return response.headers().firstValue("X-Gateway-Usage-" + name).map(String::trim)
+                .filter(value -> !value.isEmpty()).orElse(null);
+    }
+
     /**
      * Stream a chat completion. The response must start within the client's
      * timeout; after that there is no limit between events, so close the stream
@@ -150,6 +261,64 @@ public final class GatewayClient {
     public CompletableFuture<ChatStream> chatStreamAsync(ChatRequest request, CallOptions options) {
         return call(STREAM_PATH, request, options, true,
                 response -> new ChatStream(response.body().stream(), requestId(response)));
+    }
+
+    /**
+     * Mint a single-use client secret a browser opens one realtime session with
+     * (D-039). Sends no {@code Idempotency-Key}: a retry only mints another
+     * secret, and an unused one expires. {@code expiresIn} and {@code user} may
+     * be {@code null}.
+     */
+    public RealtimeClientSecret realtimeClientSecret(String model, Integer expiresIn, String user) {
+        return realtimeClientSecret(new RealtimeClientSecretRequest(model, expiresIn, user));
+    }
+
+    public RealtimeClientSecret realtimeClientSecret(RealtimeClientSecretRequest request) {
+        return await(realtimeClientSecretAsync(request));
+    }
+
+    public CompletableFuture<RealtimeClientSecret> realtimeClientSecretAsync(String model, Integer expiresIn,
+            String user) {
+        return realtimeClientSecretAsync(new RealtimeClientSecretRequest(model, expiresIn, user));
+    }
+
+    public CompletableFuture<RealtimeClientSecret> realtimeClientSecretAsync(RealtimeClientSecretRequest request) {
+        Objects.requireNonNull(request, "request");
+        byte[] json;
+        try {
+            json = Json.MAPPER.writeValueAsBytes(request);
+        } catch (JsonProcessingException error) {
+            return CompletableFuture.failedFuture(new ConfigException("the request is not serializable: " + error));
+        }
+        HttpRequest http = plain(Realtime.CLIENT_SECRETS_PATH)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json))
+                .header("Content-Type", "application/json")
+                .build();
+        return send(http, false, response -> Json.decode(response.body().bytes(), RealtimeClientSecret.class)
+                .withRequestId(requestId(response)));
+    }
+
+    /**
+     * The realtime WebSocket URI for a model alias: the base URL with
+     * {@code https} as {@code wss} ({@code http} as {@code ws}), then
+     * {@code /api/inference/v1/realtime?model=<alias>}.
+     */
+    public URI realtimeUri(String model) {
+        return Realtime.uri(baseUrl, model);
+    }
+
+    /** The headers a server opens a realtime session with: the API key as bearer. */
+    public java.util.Map<String, String> realtimeHeaders() {
+        return java.util.Map.of("Authorization", "Bearer " + apiKey);
+    }
+
+    /**
+     * The WebSocket subprotocols a browser offers to open a realtime session
+     * with a client secret: {@code realtime} and
+     * {@code gateway-client-secret.<secret>}.
+     */
+    public static List<String> realtimeSubprotocols(String secret) {
+        return Realtime.subprotocols(secret);
     }
 
     /**
@@ -264,7 +433,11 @@ public final class GatewayClient {
         return send(plain(prefix + id + suffix).GET().build(), false, finish);
     }
 
-    /** A files or batches request that creates nothing, so has no key. */
+    /**
+     * A request without an {@code Idempotency-Key}: files and batches calls
+     * that create nothing, and realtime secret mints, whose retry only mints
+     * another secret.
+     */
     private HttpRequest.Builder plain(String path) {
         return HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .header("Authorization", "Bearer " + apiKey)
@@ -323,7 +496,7 @@ public final class GatewayClient {
             Function<HttpResponse<Body>, T> finish) {
         HttpRequest request;
         try {
-            request = request(path, body, options);
+            request = request(path, json(body), "application/json", options);
         } catch (GatewayException error) {
             return CompletableFuture.failedFuture(error);
         }
@@ -359,8 +532,16 @@ public final class GatewayClient {
         return result;
     }
 
-    private HttpRequest request(String path, Object body, CallOptions options) {
+    private static byte[] json(Object body) {
         Objects.requireNonNull(body, "request");
+        try {
+            return Json.MAPPER.writeValueAsBytes(body);
+        } catch (JsonProcessingException error) {
+            throw new ConfigException("the request is not serializable: " + error);
+        }
+    }
+
+    private HttpRequest request(String path, byte[] body, String contentType, CallOptions options) {
         Objects.requireNonNull(options, "options");
         String key = options.idempotencyKey();
         if (key == null) {
@@ -372,16 +553,10 @@ public final class GatewayClient {
         if (requestId != null && requestId.codePointCount(0, requestId.length()) > MAX_REQUEST_ID_CHARS) {
             throw new ConfigException("an X-Request-Id must be at most " + MAX_REQUEST_ID_CHARS + " characters");
         }
-        byte[] json;
-        try {
-            json = Json.MAPPER.writeValueAsBytes(body);
-        } catch (JsonProcessingException error) {
-            throw new ConfigException("the request is not serializable: " + error);
-        }
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
-                .POST(HttpRequest.BodyPublishers.ofByteArray(json))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "application/json")
+                .header("Content-Type", contentType)
                 .header("Idempotency-Key", key)
                 .header("User-Agent", "qucelerate-ai-gateway-java/" + VERSION);
         if (requestId != null) {

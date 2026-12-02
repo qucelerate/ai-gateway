@@ -5,19 +5,26 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import secrets
 import uuid
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from decimal import Decimal
+from typing import IO, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from urllib.parse import quote
 
 import httpx
 
 from . import __version__
 from ._errors import ConfigError, GatewayError, DecodeError, HTTPError, ProblemError, ProtocolError, StreamError
 from ._sse import MAX_EVENT_BYTES, OversizedEvent, SseParser
-from ._types import KNOWN_EVENTS, MessageLike, StreamEvent, ToolChoice, ToolLike, decode_event
+from ._types import KNOWN_EVENTS, MessageLike, StreamEvent, ToolChoice, ToolLike, Usage, content_wire, decode_event
 
 CHAT_PATH = "/api/inference/v1/chat/completions"
 STREAM_PATH = "/api/inference/v1/chat/completions/stream"
 EMBEDDINGS_PATH = "/api/inference/v1/embeddings"
+IMAGES_PATH = "/api/inference/v1/images/generations"
+TRANSCRIPTIONS_PATH = "/api/inference/v1/audio/transcriptions"
+SPEECH_PATH = "/api/inference/v1/audio/speech"
 MAX_WAIT_SECONDS = 60
 MAX_KEY_CHARS = 255
 MAX_REQUEST_ID_CHARS = 128
@@ -68,7 +75,7 @@ def user_agent() -> str:
 def _message(message: MessageLike) -> Dict[str, Any]:
     if dataclasses.is_dataclass(message):
         return message.to_dict()  # type: ignore[union-attr]
-    wire: Dict[str, Any] = {"role": message["role"], "content": message.get("content")}
+    wire: Dict[str, Any] = {"role": message["role"], "content": content_wire(message.get("content"))}
     if message.get("tool_calls"):
         wire["tool_calls"] = [_tool_call(call) for call in message["tool_calls"]]
     if message.get("tool_call_id") is not None:
@@ -113,20 +120,182 @@ def embedding_body(model: str, input: Iterable[str]) -> Dict[str, Any]:
     return {"model": model, "input": list(input)}
 
 
+def image_body(
+    model: str,
+    prompt: str,
+    n: Optional[int],
+    size: Optional[str],
+    quality: Optional[str],
+    output_format: Optional[str],
+    user: Optional[str],
+) -> Dict[str, Any]:
+    """An image generation body; options left None are not sent, so the
+    route's defaults apply. Bounds are checked by the gateway
+    (``image_request_invalid``)."""
+    body: Dict[str, Any] = {"model": model, "prompt": prompt}
+    for name, value in (("n", n), ("size", size), ("quality", quality),
+                        ("output_format", output_format), ("user", user)):
+        if value is not None:
+            body[name] = value
+    return body
+
+
+#: An audio clip: its bytes, a path to read them from, or a binary file
+#: object (read to its end).
+AudioFile = Union[bytes, bytearray, memoryview, str, "os.PathLike[str]", IO[bytes]]
+
+
+class Form:
+    """A multipart/form-data body, built once so every attempt sends it as is."""
+
+    def __init__(self, content_type: str, content: bytes) -> None:
+        self.content_type = content_type
+        self.content = content
+
+
+def read_audio(file: AudioFile, filename: Optional[str]) -> Tuple[bytes, str]:
+    """The clip's bytes and the file name to send: `filename`, else the
+    path's or file object's base name, else ``audio``."""
+    if isinstance(file, (bytes, bytearray, memoryview)):
+        return bytes(file), filename or "audio"
+    if isinstance(file, (str, os.PathLike)):
+        path = os.fspath(file)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        return data, filename or os.path.basename(path) or "audio"
+    read = getattr(file, "read", None)
+    if read is None:
+        raise ConfigError("file must be bytes, a path, or a binary file object")
+    data = read()
+    if not isinstance(data, bytes):
+        raise ConfigError("file must be opened in binary mode")
+    name = getattr(file, "name", None)
+    return data, filename or (os.path.basename(name) if isinstance(name, str) else "") or "audio"
+
+
+def form_number(value: float) -> str:
+    """A number in its shortest form, never in exponent notation: 0.5 as ``0.5``."""
+    if isinstance(value, bool):
+        raise ConfigError("temperature must be a number")
+    if isinstance(value, int):
+        return str(value)
+    text = repr(float(value))
+    if "e" in text or "E" in text:
+        text = format(Decimal(text), "f")
+    return text
+
+
+def form_filename(name: str) -> str:
+    """A file name escaped as the HTML standard's form encoding does."""
+    return name.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def transcription_form(
+    model: str,
+    data: bytes,
+    filename: str,
+    language: Optional[str],
+    prompt: Optional[str],
+    temperature: Optional[float],
+    user: Optional[str],
+) -> Form:
+    """A transcription's form: the text fields given, ``response_format``
+    ``json``, then the clip as is under a random boundary that occurs in
+    none of them."""
+    fields: List[Tuple[str, str]] = [("model", model)]
+    for field_name, text in (("language", language), ("prompt", prompt), ("user", user)):
+        if text is not None:
+            fields.append((field_name, text))
+    if temperature is not None:
+        fields.append(("temperature", form_number(temperature)))
+    fields.append(("response_format", "json"))
+    encoded = [(name, value.encode("utf-8")) for name, value in fields]
+    name_bytes = form_filename(filename).encode("utf-8")
+    while True:
+        boundary = "----gateway-" + secrets.token_hex(16)
+        marker = boundary.encode("ascii")
+        if marker not in data and marker not in name_bytes and all(marker not in value for _, value in encoded):
+            break
+    parts: List[bytes] = []
+    for field_name, value in encoded:
+        parts.append(b"--" + marker + b'\r\nContent-Disposition: form-data; name="' + field_name.encode("ascii")
+                     + b'"\r\n\r\n' + value + b"\r\n")
+    parts.append(b"--" + marker + b'\r\nContent-Disposition: form-data; name="file"; filename="' + name_bytes
+                 + b'"\r\nContent-Type: application/octet-stream\r\n\r\n' + data + b"\r\n")
+    parts.append(b"--" + marker + b"--\r\n")
+    return Form(f"multipart/form-data; boundary={boundary}", b"".join(parts))
+
+
+def speech_body(
+    model: str,
+    input: str,
+    voice: str,
+    instructions: Optional[str],
+    speed: Optional[float],
+    response_format: Optional[str],
+    user: Optional[str],
+) -> Dict[str, Any]:
+    """A speech body; options left None are not sent. Bounds are checked by
+    the gateway (``audio_request_invalid``)."""
+    body: Dict[str, Any] = {"model": model, "input": input, "voice": voice}
+    for name, value in (("instructions", instructions), ("speed", speed),
+                        ("response_format", response_format), ("user", user)):
+        if value is not None:
+            body[name] = value
+    return body
+
+
+_USAGE_COUNT_HEADERS = (
+    ("x-gateway-usage-input-tokens", "input_tokens"),
+    ("x-gateway-usage-output-tokens", "output_tokens"),
+    ("x-gateway-usage-audio-output-tokens", "audio_output_tokens"),
+    ("x-gateway-usage-characters", "characters"),
+)
+
+
+def speech_usage(headers: httpx.Headers) -> Optional[Usage]:
+    """A speech call's usage from its ``X-Gateway-Usage-*`` headers: None
+    when none was sent; a header that does not parse counts as not sent."""
+    counts: Dict[str, int] = {}
+    for header, name in _USAGE_COUNT_HEADERS:
+        raw = (headers.get(header) or "").strip()
+        if raw.isascii() and raw.isdigit():
+            counts[name] = int(raw)
+    labels: Dict[str, str] = {}
+    for header, name in (("x-gateway-usage-quality", "quality"), ("x-gateway-usage-completeness", "completeness")):
+        raw = (headers.get(header) or "").strip()
+        if raw:
+            labels[name] = raw
+    if not counts and not labels:
+        return None
+    return Usage(
+        input_tokens=counts.get("input_tokens"),
+        output_tokens=counts.get("output_tokens"),
+        cached_input_tokens=None,
+        reasoning_tokens=None,
+        other_tokens=None,
+        quality=labels.get("quality"),
+        completeness=labels.get("completeness"),
+        audio_output_tokens=counts.get("audio_output_tokens"),
+        characters=counts.get("characters"),
+    )
+
+
 def prepare(
     settings: Settings,
-    body: Mapping[str, Any],
+    body: Union[Mapping[str, Any], Form],
     idempotency_key: Optional[str],
     request_id: Optional[str],
 ) -> Tuple[Dict[str, str], bytes]:
-    """The headers and body every attempt of one call sends."""
+    """The headers and body every attempt of one call sends: JSON, or a
+    `Form` as built."""
     if idempotency_key is None:
         idempotency_key = str(uuid.uuid4())
     elif not 1 <= len(idempotency_key) <= MAX_KEY_CHARS:
         raise ConfigError(f"an Idempotency-Key must be 1 to {MAX_KEY_CHARS} characters")
     headers = {
         "authorization": f"Bearer {settings.api_key}",
-        "content-type": "application/json",
+        "content-type": body.content_type if isinstance(body, Form) else "application/json",
         "idempotency-key": idempotency_key,
         "user-agent": user_agent(),
     }
@@ -134,6 +303,8 @@ def prepare(
         if len(request_id) > MAX_REQUEST_ID_CHARS:
             raise ConfigError(f"an X-Request-Id must be at most {MAX_REQUEST_ID_CHARS} characters")
         headers["x-request-id"] = request_id
+    if isinstance(body, Form):
+        return headers, body.content
     return headers, json.dumps(body, separators=(",", ":")).encode()
 
 
@@ -301,3 +472,44 @@ def batch_body(input_file_id: str, endpoint: str, metadata: Optional[Mapping[str
     if metadata:
         body["metadata"] = dict(metadata)
     return body
+
+
+# Realtime voice (D-039): the session is a WebSocket any library opens; the
+# client mints secrets for browsers and builds the URL, headers and
+# subprotocols.
+REALTIME_PATH = "/api/inference/v1/realtime"
+REALTIME_CLIENT_SECRETS_PATH = "/api/inference/v1/realtime/client_secrets"
+#: The subprotocol every realtime session may offer.
+REALTIME_SUBPROTOCOL = "realtime"
+#: The prefix of the subprotocol that carries a client secret.
+CLIENT_SECRET_SUBPROTOCOL_PREFIX = "gateway-client-secret."
+
+
+def realtime_secret_body(model: str, expires_in: Optional[int], user: Optional[str]) -> Dict[str, Any]:
+    """A client secret request; options left None are not sent. Bounds are
+    checked by the gateway (``realtime_request_invalid``)."""
+    body: Dict[str, Any] = {"model": model}
+    if expires_in is not None:
+        body["expires_in"] = expires_in
+    if user is not None:
+        body["user"] = user
+    return body
+
+
+def realtime_url(settings: Settings, model: str) -> str:
+    """The session's WebSocket URL: https as wss, http as ws."""
+    base = settings.base_url
+    scheme, rest = base.split("://", 1)
+    scheme = {"https": "wss", "http": "ws"}[scheme.lower()]
+    return f"{scheme}://{rest}{REALTIME_PATH}?model={quote(model, safe='')}"
+
+
+def realtime_headers(settings: Settings) -> Dict[str, str]:
+    """The headers a server opens a session with: the key as a bearer."""
+    return {"Authorization": f"Bearer {settings.api_key}"}
+
+
+def realtime_subprotocols(secret: str) -> List[str]:
+    """The WebSocket subprotocols that open a session with a client secret:
+    ``realtime`` and ``gateway-client-secret.<secret>``."""
+    return [REALTIME_SUBPROTOCOL, CLIENT_SECRET_SUBPROTOCOL_PREFIX + secret]

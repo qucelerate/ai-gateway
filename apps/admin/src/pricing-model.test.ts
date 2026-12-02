@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { PriceOverride, PriceSource } from './api';
-import { billableFields, overrideInput, overridePrices, revocable, sourceStatus, type OverrideForm } from './pricing-model';
+import type { CatalogDeployment, PriceOverride, PriceSource } from './api';
+import { billableFields, overrideInput, pricedPerImage, pricedWithAudio, overridePrices, revocable, sourceStatus, type OverrideForm } from './pricing-model';
 
 const source: PriceSource = {
   source: 'azure-retail:azure-openai', kind: 'azure-retail', provider_family: 'azure-openai',
@@ -83,5 +83,41 @@ describe('price overrides', () => {
     expect(revocable({ ...override, status: 'scheduled' })).toBe(true);
     expect(revocable({ ...override, status: 'expired' })).toBe(false);
     expect(revocable({ ...override, status: 'revoked' })).toBe(false);
+  });
+});
+
+describe('image generation prices', () => {
+  const price = {
+    id: 'p', currency: 'USD', input_minor_per_token: 5, output_minor_per_token: 0, cached_input_minor_per_token: 0,
+    reasoning_minor_per_token: 0, other_minor_per_token: 0, source: 'admin', source_version: '1', confidence: 'known' as const,
+  };
+  const deployment = (image_prices?: { size: string; quality: string; minor_per_image: number }[]): CatalogDeployment => ({
+    id: 'd', provider_account_id: 'a', adapter_instance_key: 'openai', family: 'openai', name: 'dalle', model: 'dall-e-3', location: null,
+    operations: [{ operation: 'image_generation', capability: { id: 'c', max_output_tokens: 1 }, price: { ...price, ...(image_prices ? { image_prices } : {}) } }],
+  });
+
+  it('overrides only the input and output token prices', () => {
+    expect(billableFields('openai', 'image_generation')).toEqual(['input', 'output']);
+  });
+
+  it('knows a deployment priced per image, which an override cannot change', () => {
+    expect(pricedPerImage(deployment([{ size: '1024x1024', quality: 'standard', minor_per_image: 4_000_000 }]), 'image_generation')).toBe(true);
+    expect(pricedPerImage(deployment(), 'image_generation')).toBe(false);
+    expect(pricedPerImage(deployment([]), 'image_generation')).toBe(false);
+    expect(pricedPerImage(null, 'image_generation')).toBe(false);
+    expect(pricedPerImage(deployment([{ size: 'a', quality: 'b', minor_per_image: 1 }]), 'chat')).toBe(false);
+  });
+
+  it('knows a price with an audio dimension, which an override cannot change (D-038)', () => {
+    const audio = (operation: 'chat' | 'transcription', extra: object): CatalogDeployment => ({
+      id: 'd', provider_account_id: 'a', adapter_instance_key: 'openai', family: 'openai', name: 'whisper', model: 'whisper-1', location: null,
+      operations: [{ operation, capability: { id: 'c', max_output_tokens: 1 }, price: { ...price, ...extra } }],
+    });
+    expect(pricedWithAudio(audio('transcription', { minor_per_second: 10_000 }), 'transcription')).toBe(true);
+    expect(pricedWithAudio(audio('chat', { audio_input_minor_per_token: 4000 }), 'chat')).toBe(true);
+    expect(pricedWithAudio(audio('chat', {}), 'chat')).toBe(false);
+    expect(pricedWithAudio(audio('transcription', { minor_per_second: 10_000 }), 'chat')).toBe(false);
+    expect(pricedWithAudio(null, 'speech')).toBe(false);
+    expect(billableFields('openai', 'speech')).toEqual(['input', 'output']);
   });
 });
