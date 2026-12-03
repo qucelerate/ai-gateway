@@ -15,7 +15,80 @@ API's own compatibility promise is in the documentation's
 [stability and compatibility](https://gateway.qucelerate.com/reference/compatibility)
 page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
-## [Unreleased]
+## [2026.12.1] - 2026-12-03
+
+### Added
+
+- **Realtime voice on Gemini Live and Amazon Nova Sonic** (D-039).
+  Realtime routes may now point at Gemini deployments (Agent Platform or
+  the Gemini API, `BidiGenerateContent`) and Bedrock deployments (Nova
+  Sonic, `InvokeModelWithBidirectionalStream`). Clients still speak
+  OpenAI's Realtime events: the adapters translate them both ways, resample
+  24 kHz PCM16 to and from the provider's rate, and map each turn's usage
+  to OpenAI's `response.done` usage. Settings a provider cannot honour
+  (G.711, other voices, text-only output, a change after the conversation
+  started, and for Nova manual turns) are refused with an `error` event
+  `realtime_option_unsupported`. A Bedrock deployment whose model is a
+  foundation-model ARN in another region is served from that region. New
+  migration 0170 (shared with Amazon and Gemini audio).
+
+- **Amazon and Gemini audio** (D-038). A Bedrock connection now speaks
+  with Amazon Polly (`polly.standard`, `polly.neural`, `polly.long-form`,
+  `polly.generative`, priced by the character and settled on the characters
+  Polly bills) and transcribes with Amazon Transcribe's synchronous
+  `TranscribeAudio` API (`transcribe.standard`, priced by the second of
+  audio, $0.007 a minute list); discovery lists them with the connection's
+  models (Transcribe only in the regions that offer it). Polly returns MP3,
+  Ogg Opus, WAV and PCM; Transcribe takes every container the gateway
+  reads, identifies the language when none is given, and times its words
+  into `verbose_json` segments. Gemini chat models transcribe too, with a
+  fixed instruction a client's `prompt` cannot replace. Bedrock's Nova 2
+  Omni hears audio in chat; other Bedrock models refuse it. Options a deployment cannot serve are refused
+  with `audio_options_unsupported` before anything is held. The duration
+  of an MP4 (M4A) AAC or WebM Opus clip is now counted from its frames
+  (its timestamps can only lengthen it) rather than bounded by its size;
+  other codecs stay bounded by size. So Whisper and the other per-second routes hold and
+  charge what it lasts; Transcribe refuses a clip whose duration cannot be
+  read. Transcriptions
+  take `response_format` `verbose_json` (language, duration and, from
+  Transcribe, timed segments). New settings: `BEDROCK_POLLY_BASE_URL` and
+  `BEDROCK_TRANSCRIBE_BASE_URL`.
+
+- **A Bedrock connection can call another AWS region.** A role
+  credential may name a `region` (`{"role_arn": "...", "region":
+  "us-east-1"}`); the connection then calls Bedrock, Polly and Transcribe
+  at that region's public endpoints, so one AWS account can have a
+  connection per region for models or Polly engines the gateway's region
+  lacks. The console's IAM role form has an optional Region field.
+
+### Changed
+
+- **AWS onboarding role, template version 2.** The `QucelerateGateway`
+  role's policy (CloudFormation `aws-bedrock-role-v2.yaml`, AWS CLI and
+  Terraform) adds `polly:SynthesizeSpeech` and
+  `transcribe:TranscribeAudio`. Nova Sonic's bidirectional stream needs no
+  new action (`bedrock:InvokeModel` authorizes it). Roles made from
+  version 1 keep working for everything else; update the stack (or add the
+  actions) to use Polly and Transcribe.
+
+### Fixed
+
+Found by live tests of the voice operations on dev (2026-12-02):
+
+- **Azure OpenAI text to speech answered 404.** No stable Azure OpenAI
+  data-plane version has `audio/speech`, so speech is now always called
+  at `2025-04-01-preview`, whatever `AZURE_OPENAI_API_VERSION` says.
+- **Azure OpenAI audio in chat was charged at the text price.** The Azure
+  adapter now reads the audio tokens in `prompt_tokens_details` and
+  `completion_tokens_details`, as the OpenAI adapter does.
+- **Token-priced transcriptions and speech failed to settle** (`503
+  inference_unavailable`, a `settlement-failed` reconciliation item) when
+  the deployment's price set a cached-input rate, as automatic offers do.
+  Their usage now counts cached, reasoning and other tokens as zero.
+- **Nova Sonic answers were split in two.** Nova counts an answer's first
+  tokens before the answer starts; the gateway settled them at once as an
+  empty response, and the speech then came as a second response. Output
+  reported with no response under way now waits for the next one.
 
 ## [2026.12.0] - 2026-12-02
 
@@ -271,7 +344,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.0...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.1...main
+[2026.12.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.0
 [2026.11.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.2
 [2026.11.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.1

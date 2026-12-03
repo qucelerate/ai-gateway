@@ -76,6 +76,66 @@ pub fn sign(
     request: &SignedRequest<'_>,
     amz_date: &str,
 ) -> Result<Vec<(header::HeaderName, header::HeaderValue)>, SigningError> {
+    signed(
+        credentials,
+        region,
+        service,
+        request,
+        &sha256_hex(request.body),
+        amz_date,
+    )
+    .map(|(headers, _)| headers)
+}
+
+/// The payload hash an event-stream request signs: its events are signed
+/// one by one as they are sent ([`EventSigner`]).
+pub const STREAMING_EVENTS: &str = "STREAMING-AWS4-HMAC-SHA256-EVENTS";
+
+/// SigV4 headers for an event-stream request (Bedrock's bidirectional
+/// streams), whose body is signed event by event: `request.headers` must
+/// include `x-amz-content-sha256` set to [`STREAMING_EVENTS`], and its body
+/// is not read. The signer of its events, seeded with the request's
+/// signature, comes with them.
+pub fn sign_streaming(
+    credentials: &AwsCredentials,
+    region: &str,
+    service: &str,
+    request: &SignedRequest<'_>,
+    amz_date: &str,
+) -> Result<(Vec<(header::HeaderName, header::HeaderValue)>, EventSigner), SigningError> {
+    if !request
+        .headers
+        .contains(&("x-amz-content-sha256", STREAMING_EVENTS))
+    {
+        return Err(SigningError);
+    }
+    let (headers, signature) = signed(
+        credentials,
+        region,
+        service,
+        request,
+        STREAMING_EVENTS,
+        amz_date,
+    )?;
+    Ok((
+        headers,
+        EventSigner {
+            secret: credentials.secret_access_key.clone(),
+            region: region.to_owned(),
+            service: service.to_owned(),
+            previous: signature,
+        },
+    ))
+}
+
+fn signed(
+    credentials: &AwsCredentials,
+    region: &str,
+    service: &str,
+    request: &SignedRequest<'_>,
+    payload_hash: &str,
+    amz_date: &str,
+) -> Result<(Vec<(header::HeaderName, header::HeaderValue)>, String), SigningError> {
     let date_stamp = amz_date.get(..8).ok_or(SigningError)?;
     let host_name = request.url.host_str().ok_or(SigningError)?;
     let host = match request.url.port() {
@@ -99,24 +159,17 @@ pub fn sign(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
-        "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
+        "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
         request.method,
         canonical_path(request.url.path()),
         request.url.query().unwrap_or(""),
-        sha256_hex(request.body)
     );
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let k_date = hmac_sha256(
-        format!("AWS4{}", credentials.secret_access_key.as_str()).as_bytes(),
-        date_stamp.as_bytes(),
-    );
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let k_signing = signing_key(&credentials.secret_access_key, date_stamp, region, service);
     let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     let mut authorization = header::HeaderValue::from_str(&format!(
         "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -139,7 +192,69 @@ pub fn sign(
             value,
         ));
     }
-    Ok(headers)
+    Ok((headers, signature))
+}
+
+fn signing_key(secret: &str, date_stamp: &str, region: &str, service: &str) -> [u8; 32] {
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+/// Signs an event stream's events in order, each signature chained to the
+/// one before (the request's, for the first), as AWS's event-stream SigV4
+/// does: the string to sign names the event's time, the scope, the previous
+/// signature, the hash of the event's encoded `:date` header and the hash
+/// of its payload (the whole encoded event it wraps; empty for the stream's
+/// end). The secret is redacted from `Debug`.
+pub struct EventSigner {
+    secret: Zeroizing<String>,
+    region: String,
+    service: String,
+    previous: String,
+}
+
+impl fmt::Debug for EventSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSigner")
+            .field("region", &self.region)
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventSigner {
+    /// The signature of `payload` sent at `seconds` (Unix time, whole
+    /// seconds, as its `:date` header carries them), whose encoded `:date`
+    /// header is `date_header`.
+    pub fn sign(&mut self, seconds: i64, date_header: &[u8], payload: &[u8]) -> [u8; 32] {
+        let time = chrono::DateTime::from_timestamp(seconds, 0).unwrap_or_default();
+        let amz_date = time.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = &amz_date[..8];
+        let string_to_sign = self.string_to_sign(&amz_date, date_header, payload);
+        let key = signing_key(&self.secret, date_stamp, &self.region, &self.service);
+        let signature = hmac_sha256(&key, string_to_sign.as_bytes());
+        self.previous = hex_encode(&signature);
+        signature
+    }
+
+    pub(crate) fn string_to_sign(
+        &self,
+        amz_date: &str,
+        date_header: &[u8],
+        payload: &[u8],
+    ) -> String {
+        format!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{}/{}/{}/aws4_request\n{}\n{}\n{}",
+            &amz_date[..8],
+            self.region,
+            self.service,
+            self.previous,
+            sha256_hex(date_header),
+            sha256_hex(payload)
+        )
+    }
 }
 
 pub fn amz_date_now() -> String {

@@ -668,7 +668,7 @@ fn parse_role(value: Option<&str>) -> Result<ChatRole, ProviderError> {
     }
 }
 
-fn parse_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
+pub(super) fn parse_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
     };

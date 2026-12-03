@@ -1048,9 +1048,10 @@ impl InferenceFacade {
     }
 
     /// Text from an audio clip (D-038). The clip was checked and measured
-    /// when the request was read; the route's every deployment transcribes
-    /// (only OpenAI and Azure OpenAI do), and each attempt is held at the
-    /// route's dearest price.
+    /// when the request was read; a request a deployment the route may
+    /// reach cannot serve as asked ([`transcription_refusal`]) is refused
+    /// before anything is held; each attempt is held at the route's dearest
+    /// price.
     pub async fn transcribe(
         &self,
         identity: &VerifiedIdentity,
@@ -1067,6 +1068,13 @@ impl InferenceFacade {
                 Some(idempotency_key),
             )
             .await?;
+        for alias in std::iter::once(&resolved.alias).chain(&resolved.fallbacks) {
+            if let Some(why) =
+                transcription_refusal(alias.provider_family.as_deref(), &alias.model, &request)
+            {
+                return Err(InferenceFacadeError::AudioOptionsUnsupported(why));
+            }
+        }
         let admitted = self
             .admitted(identity, resolved, correlation_id, idempotency_key)
             .await?;
@@ -1104,7 +1112,9 @@ impl InferenceFacade {
             )
             .await?;
         for alias in std::iter::once(&resolved.alias).chain(&resolved.fallbacks) {
-            if let Some(why) = speech_refusal(alias.provider_family.as_deref(), &request) {
+            if let Some(why) =
+                speech_refusal(alias.provider_family.as_deref(), &alias.model, &request)
+            {
                 return Err(InferenceFacadeError::AudioOptionsUnsupported(why));
             }
         }
@@ -1126,15 +1136,52 @@ impl InferenceFacade {
     }
 }
 
-/// Why a deployment of `family` cannot speak `request` as asked (D-038),
-/// or `None`. Gemini's speech models return 24 kHz PCM only, which the
-/// gateway passes on raw or wraps as WAV, and take neither a speed nor
-/// separate instructions.
+/// Why a deployment of `family` serving `model` cannot transcribe `request`
+/// as asked (D-038), or `None`. Amazon Transcribe takes every container the
+/// gateway reads but no prompt or temperature, its own languages, and clips
+/// of half a second to an hour whose duration their file states; Gemini's
+/// own models (not partner models or endpoints) take no MP4 or WebM, and
+/// clips small enough to send inline (`domain::aws_audio`).
+pub(crate) fn transcription_refusal(
+    family: Option<&str>,
+    model: &str,
+    request: &crate::domain::inference::TranscriptionRequest,
+) -> Option<&'static str> {
+    use crate::domain::aws_audio;
+    match family {
+        Some("bedrock") => match aws_audio::AwsSpeechModel::of(model) {
+            Some(aws_audio::AwsSpeechModel::Transcribe) => aws_audio::transcribe_refusal(request),
+            _ => Some("a Bedrock deployment this model alias routes to does not transcribe"),
+        },
+        // Partner models and endpoints (`publisher/model`) are called
+        // through other APIs, for chat only.
+        Some("gemini") if model.contains('/') => Some(
+            "a Gemini deployment this model alias routes to is a partner model or endpoint, which does not transcribe",
+        ),
+        Some("gemini") => aws_audio::gemini_transcription_refusal(request),
+        _ => None,
+    }
+}
+
+/// Why a deployment of `family` serving `model` cannot speak `request` as
+/// asked (D-038), or `None`. Gemini's speech models return 24 kHz PCM only,
+/// which the gateway passes on raw or wraps as WAV, and take neither a
+/// speed nor separate instructions; Amazon Polly's limits are
+/// [`crate::domain::aws_audio::polly_refusal`]'s.
 pub(crate) fn speech_refusal(
     family: Option<&str>,
+    model: &str,
     request: &crate::domain::inference::SpeechRequest,
 ) -> Option<&'static str> {
     use crate::domain::inference::SpeechFormat;
+    if family == Some("bedrock") {
+        return match crate::domain::aws_audio::AwsSpeechModel::of(model) {
+            Some(crate::domain::aws_audio::AwsSpeechModel::Polly(_)) => {
+                crate::domain::aws_audio::polly_refusal(request)
+            }
+            _ => Some("a Bedrock deployment this model alias routes to does not speak"),
+        };
+    }
     if family != Some("gemini") {
         return None;
     }
@@ -1184,6 +1231,38 @@ impl BatchLineCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcription_refusals_come_before_the_hold() {
+        let request = crate::domain::inference::TranscriptionRequest {
+            audio: crate::domain::media::AudioInput::new(
+                crate::provider::audio::wav_from_pcm(&[0; 48_000]),
+                None,
+            )
+            .unwrap(),
+            language: None,
+            prompt: None,
+            temperature: Some(0.2),
+        };
+        // Gemini's own models transcribe, with a temperature; its partner
+        // models and endpoints do not.
+        assert_eq!(
+            transcription_refusal(Some("gemini"), "gemini-2.5-flash", &request),
+            None
+        );
+        assert!(
+            transcription_refusal(Some("gemini"), "anthropic/claude-haiku-4-5", &request).is_some()
+        );
+        assert!(transcription_refusal(Some("gemini"), "endpoints/12", &request).is_some());
+        // Transcribe takes no temperature; a Bedrock chat model does not
+        // transcribe.
+        assert!(transcription_refusal(Some("bedrock"), "transcribe.standard", &request).is_some());
+        assert!(transcription_refusal(Some("bedrock"), "amazon.nova-pro-v1:0", &request).is_some());
+        assert_eq!(
+            transcription_refusal(Some("openai"), "whisper-1", &request),
+            None
+        );
+    }
     use crate::domain::identity::{OrganizationId, ServiceAccountId};
 
     #[test]

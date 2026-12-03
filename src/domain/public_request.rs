@@ -284,6 +284,9 @@ pub enum TranscriptFormat {
     Json,
     /// The transcript alone, as `text/plain`.
     Text,
+    /// OpenAI's verbose shape: `task`, `language`, `duration`, `text`,
+    /// `segments` (where the provider timed them) and `usage`.
+    VerboseJson,
 }
 
 /// The longest transcription prompt, in characters (D-038).
@@ -349,7 +352,8 @@ pub fn transcription_request(
     let format = match fields.response_format.as_deref() {
         None | Some("json") => TranscriptFormat::Json,
         Some("text") => TranscriptFormat::Text,
-        Some(_) => return Err("response_format must be json or text"),
+        Some("verbose_json") => TranscriptFormat::VerboseJson,
+        Some(_) => return Err("response_format must be json, text or verbose_json"),
     };
     Ok((
         model,
@@ -375,6 +379,60 @@ pub fn transcription_response(
 ) -> TranscriptionBodyResponse {
     TranscriptionBodyResponse {
         text: response.text().to_owned(),
+        usage: response.usage().map(|value| usage_response(value.usage())),
+    }
+}
+
+/// A transcription's `verbose_json` response (D-038), in OpenAI's shape as
+/// far as the provider allows: `language` as the provider heard it or as
+/// asked, `duration` the clip's seconds where its container states them
+/// (an MP4 or WebM clip's are only bounded, so left out), `segments` only
+/// where the provider timed them (Amazon Transcribe).
+#[derive(Debug, Serialize)]
+pub struct VerboseTranscriptionResponse {
+    pub task: &'static str,
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<VerboseSegment>>,
+    pub usage: Option<UsageResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerboseSegment {
+    pub id: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// `response` as `verbose_json`, `language` the one asked for and
+/// `duration_ms` the clip's, where measured exactly.
+pub fn verbose_transcription_response(
+    response: &crate::domain::inference::TranscriptionResponse,
+    language: Option<&str>,
+    duration_ms: Option<u64>,
+) -> VerboseTranscriptionResponse {
+    let segments = response.segments();
+    VerboseTranscriptionResponse {
+        task: "transcribe",
+        language: response.language().or(language).map(str::to_owned),
+        duration: duration_ms.map(|ms| ms as f64 / 1000.0),
+        text: response.text().to_owned(),
+        segments: (!segments.is_empty()).then(|| {
+            segments
+                .iter()
+                .enumerate()
+                .map(|(id, segment)| VerboseSegment {
+                    id,
+                    start: segment.start,
+                    end: segment.end,
+                    text: segment.text.clone(),
+                })
+                .collect()
+        }),
         usage: response.usage().map(|value| usage_response(value.usage())),
     }
 }

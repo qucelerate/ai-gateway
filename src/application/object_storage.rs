@@ -351,7 +351,7 @@ fn access_for(
     identities: &ExportIdentities,
 ) -> Result<Access, WriteError> {
     match (kind, secret) {
-        (StorageKind::S3, ProviderSecret::AwsAssumeRole { role_arn }) => {
+        (StorageKind::S3, ProviderSecret::AwsAssumeRole { role_arn, .. }) => {
             let aws = identities.aws.as_ref().ok_or(WriteError::NoIdentity)?;
             aws.credentials
                 .assume_role(
@@ -679,6 +679,7 @@ mod tests {
         };
         let role = ProviderSecret::AwsAssumeRole {
             role_arn: "arn:aws:iam::123456789012:role/usage-export".into(),
+            region: None,
         };
         assert!(matches!(
             access_for(&role, StorageKind::S3, organization, &aws),

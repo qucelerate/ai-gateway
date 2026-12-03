@@ -192,18 +192,26 @@ describe('add provider form', () => {
     expect(offeredOperations('openai')).toEqual(['chat', 'embeddings', 'chat_batch', 'image_generation', 'transcription', 'speech', 'realtime']);
     expect(offeredOperations('azure-openai')).toContain('transcription');
     expect(offeredOperations('azure-openai')).toContain('realtime');
-    expect(offeredOperations('gemini')).not.toContain('realtime');
-    expect(offeredOperations('bedrock')).not.toContain('realtime');
+    expect(offeredOperations('gemini')).toContain('realtime');
+    expect(offeredOperations('bedrock')).toContain('realtime');
     expect(offeredOperations('gemini')).toContain('speech');
-    expect(offeredOperations('gemini')).not.toContain('transcription');
-    expect(offeredOperations('bedrock')).toEqual(['chat', 'embeddings', 'image_generation']);
+    // Gemini's chat models transcribe; Bedrock speaks with Polly and
+    // transcribes with Transcribe (D-038).
+    expect(offeredOperations('gemini')).toContain('transcription');
+    expect(offeredOperations('bedrock')).toEqual(['chat', 'embeddings', 'image_generation', 'transcription', 'speech', 'realtime']);
+    expect(defaultOperations('bedrock', 'polly.neural')).toEqual(['speech']);
+    expect(defaultOperations('bedrock', 'transcribe.standard')).toEqual(['transcription']);
+    expect(defaultOperations('gemini', 'gemini-2.5-flash')).toEqual(['chat']);
+    expect(offeredOperations('gemini')).toContain('realtime');
     expect(offeredOperations('openai-compatible')).toEqual(['chat', 'embeddings']);
   });
 
-  it('holds realtime models in voice sessions on OpenAI and Azure OpenAI, priced both ways, with session limits (D-039)', () => {
+  it('holds realtime models in voice sessions on the families that open them, priced both ways, with session limits (D-039)', () => {
     expect(defaultOperations('openai', 'gpt-realtime')).toEqual(['realtime']);
     expect(defaultOperations('azure-openai', 'gpt-4o-realtime-preview')).toEqual(['realtime']);
-    expect(defaultOperations('gemini', 'gemini-realtime')).toEqual(['chat']);
+    expect(defaultOperations('gemini', 'gemini-live-2.5-flash-native-audio')).toEqual(['realtime']);
+    expect(defaultOperations('bedrock', 'amazon.nova-2-sonic-v1:0')).toEqual(['realtime']);
+    expect(defaultOperations('anthropic', 'claude-realtime')).toEqual(['chat']);
     const choice: ModelChoice = { ...newChoice('openai', 'gpt-realtime'), alias: 'voice', input: '4', output: '16', cachedInput: '0.4', tools: true };
     expect(choice.operations).toEqual(['realtime']);
     // Priced both ways: audio alone is enough on each side.

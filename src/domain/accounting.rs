@@ -1176,6 +1176,42 @@ mod audio_tests {
         assert!(tokens.charge(&incomplete).is_err());
     }
 
+    /// Seen live (2026-12-02): a transcription or speech priced with a
+    /// cached-input rate (as automatic offers copy the input price) settled
+    /// unknown, because its usage left the cached count unknown.
+    #[test]
+    fn audio_usage_settles_where_a_cached_price_is_set() {
+        let price = PriceSnapshot::new(3, 10, 3)
+            .unwrap()
+            .with_audio_prices(AudioPrices {
+                audio_input_minor_per_token: 6,
+                ..AudioPrices::default()
+            })
+            .unwrap();
+        let transcription = Usage::audio(
+            exact(47),
+            exact(16),
+            AudioCounters {
+                input_tokens: exact(47),
+                ..AudioCounters::default()
+            },
+        );
+        assert_eq!(
+            price.charge(&transcription).unwrap().amount,
+            BudgetAmount::new(47 * 6 + 16 * 10).unwrap()
+        );
+        // Usage counting units alone keeps its token counters unknown.
+        let seconds = Usage::audio(
+            None,
+            None,
+            AudioCounters {
+                seconds: exact(5),
+                ..AudioCounters::default()
+            },
+        );
+        assert_eq!(seconds.cached_input_tokens(), None);
+    }
+
     #[test]
     fn holds_take_the_dearest_audio_rate() {
         let price = priced(AudioPrices {

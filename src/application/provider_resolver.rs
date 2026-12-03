@@ -219,7 +219,9 @@ impl ProviderTemplate {
                     },
                 );
             }
-            (Self::Bedrock(config), ProviderSecret::AwsAssumeRole { role_arn }) => {
+            (Self::Bedrock(config), ProviderSecret::AwsAssumeRole { role_arn, region }) => {
+                // Assumed through the gateway's own STS (its region and
+                // endpoint); the connection then calls the role's region.
                 config.credentials = config.credentials.assume_role(
                     role_arn.clone(),
                     // The organization's, never the credential's: a role
@@ -232,6 +234,9 @@ impl ProviderTemplate {
                     &config.region,
                     config.sts_endpoint.as_deref(),
                 )?;
+                if let Some(region) = region {
+                    *config = config.clone().in_region(region);
+                }
             }
             _ => return None,
         }
@@ -1181,6 +1186,8 @@ mod tests {
             ),
             sts_endpoint: Some(format!("{}/sts/", fake.base)),
             s3_base_url: None,
+            polly_base_url: None,
+            transcribe_base_url: None,
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),
             max_response_bytes: 1024 * 1024,
@@ -1244,6 +1251,8 @@ mod tests {
             ),
             sts_endpoint: None,
             s3_base_url: None,
+            polly_base_url: None,
+            transcribe_base_url: None,
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),
             max_response_bytes: 1024 * 1024,
@@ -1265,6 +1274,35 @@ mod tests {
             panic!("a role is served with the gateway's Bedrock settings");
         };
         assert_eq!(config.region, "us-east-2");
+        // A role naming a region calls that region's public endpoints, its
+        // session still assumed through the gateway's STS.
+        let regional = ProviderSecret::for_family(
+            ProviderFamily::Bedrock,
+            ProviderSecretInput {
+                role_arn: Some("arn:aws:iam::123456789012:role/QucelerateGateway".into()),
+                region: Some("us-east-1".into()),
+                ..ProviderSecretInput::default()
+            },
+        )
+        .unwrap();
+        let Some(ProviderTemplate::Bedrock(config)) = ProviderTemplate::with_default_endpoint(
+            ProviderFamily::Bedrock,
+            &regional,
+            OrganizationId::new(),
+            std::slice::from_ref(&bedrock),
+        ) else {
+            panic!("a regional role is served");
+        };
+        assert_eq!(config.region, "us-east-1");
+        assert_eq!(
+            config.base_url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+        assert_eq!(
+            config.control_base_url,
+            "https://bedrock.us-east-1.amazonaws.com"
+        );
+        assert!(config.polly_base_url.is_none() && config.transcribe_base_url.is_none());
         // Not without Bedrock configured...
         assert!(
             ProviderTemplate::with_default_endpoint(

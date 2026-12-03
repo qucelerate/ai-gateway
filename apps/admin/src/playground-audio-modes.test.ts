@@ -32,6 +32,7 @@ describe('playground audio modes (D-038)', () => {
     expect(say.alias).toBe('say');
     expect(defaultVoice(say.family)).toBe('Kore');
     expect(defaultVoice('openai')).toBe('alloy');
+    expect(defaultVoice('bedrock')).toBe('Joanna');
   });
 
   it('knows the containers a transcription takes by their bytes', () => {

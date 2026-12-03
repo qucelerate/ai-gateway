@@ -75,7 +75,7 @@ export function audioModels(routes: CatalogRoute[], deployments: CatalogDeployme
 }
 
 /** A voice the family has, to start from. */
-export const defaultVoice = (family: ProviderFamily | undefined) => (family === 'gemini' ? 'Kore' : 'alloy');
+export const defaultVoice = (family: ProviderFamily | undefined) => (family === 'gemini' ? 'Kore' : family === 'bedrock' ? 'Joanna' : 'alloy');
 
 // --------------------------------------------------------- transcription
 

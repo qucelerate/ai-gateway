@@ -104,6 +104,8 @@ impl Provider {
             }),
             ProviderFamily::Bedrock => ProviderTemplate::Bedrock(BedrockConfig {
                 control_base_url: base_url.clone(),
+                polly_base_url: Some(base_url.clone()),
+                transcribe_base_url: Some(base_url.clone()),
                 base_url,
                 region: "us-east-1".into(),
                 credentials: crate::aws_credentials::AwsCredentialSource::fixed(
@@ -165,6 +167,9 @@ fn context(family: ProviderFamily, operation: CatalogOperation) -> InferenceCont
         (ProviderFamily::Bedrock, CatalogOperation::Embeddings) => "amazon.titan-embed-text-v2:0",
         // And an image model's by its identifier (D-037).
         (ProviderFamily::Bedrock, CatalogOperation::ImageGeneration) => "amazon.nova-canvas-v1:0",
+        // Amazon Polly and Transcribe by theirs (D-038).
+        (ProviderFamily::Bedrock, CatalogOperation::Speech) => "polly.neural",
+        (ProviderFamily::Bedrock, CatalogOperation::Transcription) => "transcribe.standard",
         _ => "model",
     };
     InferenceContext::new(
@@ -253,14 +258,54 @@ async fn call(
             .transcribe(context, transcription_request())
             .await
             .err(),
-        CatalogOperation::Speech => adapter.speak(context, speech_request()).await.err(),
-        CatalogOperation::Realtime => adapter.connect_realtime(context).await.err(),
+        CatalogOperation::Speech => {
+            let mut request = speech_request();
+            if family == ProviderFamily::Bedrock {
+                // Polly's voices are its own.
+                request.voice = "Joanna".to_owned();
+            }
+            adapter.speak(context, request).await.err()
+        }
+        CatalogOperation::Realtime => realtime(adapter, context).await,
         // A batch is a provider job, not one adapter call (D-021).
         CatalogOperation::ChatBatch | CatalogOperation::EmbeddingsBatch => {
             unreachable!("batch operations are not single calls")
         }
     }
     .map(|error| error.category())
+}
+
+/// Opens a realtime session: its refusal, or for a translated provider
+/// (Nova Sonic, whose request is answered once events flow) the error its
+/// session ends with.
+async fn realtime(
+    adapter: &dyn InferenceProviderAdapter,
+    context: InferenceContext,
+) -> Option<crate::domain::inference::ProviderError> {
+    use futures::{SinkExt, StreamExt};
+    let mut connection = match adapter.connect_realtime(context).await {
+        Ok(connection) => connection,
+        Err(error) => return Some(error),
+    };
+    let cap = crate::domain::realtime::initial_session_update(connection.dialect, 16);
+    let _ = connection
+        .sender
+        .send(super::realtime::RealtimeFrame::Text(cap))
+        .await;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), connection.receiver.next())
+            .await
+            .expect("the session neither failed nor closed")
+        {
+            Some(Ok(super::realtime::RealtimeFrame::Text(_))) => continue,
+            Some(Err(error)) => return Some(error),
+            Some(Ok(super::realtime::RealtimeFrame::Close(_))) | None => {
+                return Some(crate::domain::inference::ProviderError::new(
+                    ProviderErrorCategory::Provider,
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -393,8 +438,17 @@ async fn gemini_on_agent_platform_serves_every_operation_and_lists_models() {
                 .speak(in_context("gemini-2.5-flash-preview-tts"), speech_request())
                 .await
                 .err(),
-            CatalogOperation::Transcription => unreachable!("Gemini does not transcribe"),
-            CatalogOperation::Realtime => unreachable!("Gemini Live is not served yet"),
+            CatalogOperation::Transcription => adapter
+                .transcribe(in_context("gemini-2.5-flash"), transcription_request())
+                .await
+                .err(),
+            CatalogOperation::Realtime => {
+                realtime(
+                    adapter.as_ref(),
+                    in_context("gemini-live-2.5-flash-native-audio"),
+                )
+                .await
+            }
             CatalogOperation::ChatBatch | CatalogOperation::EmbeddingsBatch => {
                 unreachable!("batch operations are not single calls")
             }

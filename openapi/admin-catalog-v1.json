@@ -4711,6 +4711,12 @@
             "writeOnly": true,
             "pattern": "^[a-z][a-z0-9-]{1,31}$",
             "description": "The Agent Platform location: `global` or a region such as `us-central1`; defaults to the gateway's configured location, else `global`. Only with `service_account`."
+          },
+          "region": {
+            "type": "string",
+            "writeOnly": true,
+            "pattern": "^[a-z]{2,12}(-[a-z0-9]{1,12}){1,2}-[0-9]{1,12}$",
+            "description": "The AWS region the Bedrock connection calls Bedrock, Amazon Polly and Amazon Transcribe in (`us-east-1`), at that region's public endpoints, instead of the gateway's own region. Only with `role_arn`; the role is still assumed through the gateway's STS."
           }
         }
       },

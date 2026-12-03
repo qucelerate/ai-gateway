@@ -5,6 +5,7 @@ pub mod agents;
 pub mod audit;
 pub mod auth;
 pub mod auto_offer;
+pub mod aws_audio;
 pub mod batch;
 pub mod budget;
 pub mod catalog;

@@ -33,6 +33,11 @@ describe('credential form', () => {
     const [role] = credentialModes('bedrock');
     expect(buildSecret(role, {})).toEqual({ errors: { role_arn: 'Role ARN is required.' } });
     expect('errors' in buildSecret(role, { role_arn: 'arn:aws:iam::1:role/x' })).toBe(true);
+    // An optional region, checked as the server checks it.
+    const arn = 'arn:aws:iam::123456789012:role/gateway-bedrock';
+    expect(buildSecret(role, { role_arn: arn })).toEqual({ secret: { role_arn: arn } });
+    expect(buildSecret(role, { role_arn: arn, region: 'us-east-1' })).toEqual({ secret: { role_arn: arn, region: 'us-east-1' } });
+    expect('errors' in buildSecret(role, { role_arn: arn, region: 'us-east' })).toBe(true);
     const [apiKey] = credentialModes('openai');
     expect(buildSecret(apiKey, { api_key: 'sk-a b' })).toEqual({ errors: { api_key: 'Remove spaces and line breaks.' } });
   });

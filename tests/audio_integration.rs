@@ -796,7 +796,7 @@ async fn audio_is_transcribed_spoken_and_heard_held_settled_and_traced() {
         (clip_form("whisper", clip[..clip.len() - 10].to_vec()), ""),
         (
             clip_form("whisper", clip.clone()).text("response_format", "srt"),
-            "response_format must be json or text",
+            "response_format must be json, text or verbose_json",
         ),
         (
             clip_form("whisper", clip.clone()).text("temperature", "2"),

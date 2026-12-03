@@ -95,6 +95,10 @@ pub enum ProviderSecret {
     /// but stored like one.
     AwsAssumeRole {
         role_arn: String,
+        /// The AWS region the connection calls Bedrock, Polly and
+        /// Transcribe in, instead of the gateway's own (`BEDROCK_AWS_REGION`),
+        /// at the region's public endpoints. `None` is the gateway's.
+        region: Option<String>,
     },
     /// A Microsoft Entra directory that the gateway's own Entra identity
     /// signs in to: as the gateway's multi-tenant app, or as the tenant's
@@ -174,6 +178,9 @@ pub struct ProviderSecretInput {
     pub service_account: Option<String>,
     pub project_id: Option<String>,
     pub location: Option<String>,
+    /// With role_arn (Bedrock only): the AWS region the connection calls,
+    /// instead of the gateway's.
+    pub region: Option<String>,
 }
 
 impl fmt::Debug for ProviderSecretInput {
@@ -212,6 +219,12 @@ impl ProviderSecret {
         family: ProviderFamily,
         input: ProviderSecretInput,
     ) -> Result<Self, CredentialError> {
+        if input.region.is_some() && (family != ProviderFamily::Bedrock || input.role_arn.is_none())
+        {
+            return Err(CredentialError::Invalid(
+                "region is only for bedrock, with role_arn",
+            ));
+        }
         let gemini = family == ProviderFamily::Gemini;
         if !gemini
             && (input.service_account.is_some()
@@ -369,7 +382,13 @@ impl ProviderSecret {
                         ));
                     }
                     validate_role_arn(&role_arn)?;
-                    return Ok(Self::AwsAssumeRole { role_arn });
+                    if let Some(region) = &input.region {
+                        validate_aws_region(region)?;
+                    }
+                    return Ok(Self::AwsAssumeRole {
+                        role_arn,
+                        region: input.region,
+                    });
                 }
                 let access_key_id = input.access_key_id.ok_or(CredentialError::Invalid(
                     "access_key_id is required for bedrock",
@@ -429,7 +448,10 @@ impl ProviderSecret {
                 secret_access_key: secret_access_key.as_str(),
                 session_token: session_token.as_deref().map(String::as_str),
             },
-            Self::AwsAssumeRole { role_arn } => SecretPayload::AwsAssumeRole { role_arn },
+            Self::AwsAssumeRole { role_arn, region } => SecretPayload::AwsAssumeRole {
+                role_arn,
+                region: region.as_deref(),
+            },
             Self::AzureEntra {
                 tenant_id,
                 client_id,
@@ -478,7 +500,9 @@ impl ProviderSecret {
             },
             // An external ID stored before the gateway assigned them is
             // never used.
-            OwnedSecretPayload::AwsAssumeRole { role_arn, .. } => Self::AwsAssumeRole { role_arn },
+            OwnedSecretPayload::AwsAssumeRole {
+                role_arn, region, ..
+            } => Self::AwsAssumeRole { role_arn, region },
             OwnedSecretPayload::AzureEntra {
                 tenant_id,
                 client_id,
@@ -520,6 +544,8 @@ enum SecretPayload<'a> {
     },
     AwsAssumeRole {
         role_arn: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<&'a str>,
     },
     AzureEntra {
         tenant_id: &'a str,
@@ -559,6 +585,9 @@ enum OwnedSecretPayload {
         role_arn: String,
         #[allow(dead_code)]
         external_id: Option<String>,
+        // Roles stored before connections could name a region have none.
+        #[serde(default)]
+        region: Option<String>,
     },
     AzureEntra {
         tenant_id: String,
@@ -801,6 +830,30 @@ fn azure_endpoint(family: ProviderFamily, value: &str) -> Result<String, Credent
 }
 
 /// `arn:{partition}:iam::{12-digit account}:role/{path/}{name}`, as IAM allows.
+/// An AWS region code (`us-east-1`, `eu-north-1`, `us-gov-west-1`): it is
+/// put in endpoint host names.
+fn validate_aws_region(value: &str) -> Result<(), CredentialError> {
+    let parts: Vec<&str> = value.split('-').collect();
+    let valid = (3..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 12
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && parts
+            .last()
+            .is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        Ok(())
+    } else {
+        Err(CredentialError::Invalid(
+            "region must be an AWS region code such as us-east-1",
+        ))
+    }
+}
+
 fn validate_role_arn(value: &str) -> Result<(), CredentialError> {
     let invalid = || {
         CredentialError::Invalid(
@@ -1297,6 +1350,10 @@ impl CredentialCipher {
             field(&mut mac, input.role_arn.as_deref());
             field(&mut mac, input.external_id.as_deref());
         }
+        if input.region.is_some() {
+            mac.update(b"\0region");
+            field(&mut mac, input.region.as_deref());
+        }
         if input.tenant_id.is_some() || input.client_id.is_some() || input.endpoint.is_some() {
             mac.update(b"\0entra");
             field(&mut mac, input.tenant_id.as_deref());
@@ -1715,11 +1772,58 @@ mod tests {
             .open(binding, &sealed.key_id, &sealed.ciphertext)
             .unwrap()
         {
-            ProviderSecret::AwsAssumeRole { role_arn } => {
+            ProviderSecret::AwsAssumeRole { role_arn, region } => {
                 assert_eq!(role_arn, "arn:aws:iam::123456789012:role/gateway-tenant");
+                assert_eq!(region, None);
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        // A role may name the region the connection calls; it is kept.
+        let regional = ProviderSecret::for_family(
+            ProviderFamily::Bedrock,
+            input(r#"{"role_arn":"arn:aws:iam::123456789012:role/r","region":"us-east-1"}"#),
+        )
+        .unwrap();
+        let sealed = cipher.seal(binding, &regional).unwrap();
+        match cipher
+            .open(binding, &sealed.key_id, &sealed.ciphertext)
+            .unwrap()
+        {
+            ProviderSecret::AwsAssumeRole { region, .. } => {
+                assert_eq!(region.as_deref(), Some("us-east-1"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        for refused in [
+            // Not a region code.
+            r#"{"role_arn":"arn:aws:iam::123456789012:role/r","region":"us-east"}"#,
+            r#"{"role_arn":"arn:aws:iam::123456789012:role/r","region":"evil.com/x-1"}"#,
+            r#"{"role_arn":"arn:aws:iam::123456789012:role/r","region":"US-EAST-1"}"#,
+            // Keys use the gateway's region.
+            r#"{"access_key_id":"AKIAEXAMPLE","secret_access_key":"s","region":"us-east-1"}"#,
+        ] {
+            assert!(
+                ProviderSecret::for_family(ProviderFamily::Bedrock, input(refused)).is_err(),
+                "{refused}"
+            );
+        }
+        assert!(
+            ProviderSecret::for_family(
+                ProviderFamily::Gemini,
+                input(r#"{"api_key":"k","region":"us-east-1"}"#)
+            )
+            .is_err()
+        );
+        assert!(
+            ProviderSecret::for_family(
+                ProviderFamily::Bedrock,
+                input(
+                    r#"{"role_arn":"arn:aws:iam::123456789012:role/r","region":"us-gov-west-1"}"#
+                )
+            )
+            .is_ok()
+        );
         // A role stored with a tenant's external ID still opens; the ID is
         // never used.
         let legacy = cipher

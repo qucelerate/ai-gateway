@@ -336,7 +336,7 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
         ...(operation === 'realtime' ? { max_output_tokens: REALTIME_OUTPUT_TOKENS } : {}),
         ...(choice.tools && takesToolDefinitions(operation) ? { tools: true } : {}),
         ...(choice.images && takesTools(operation) ? { images: true } : {}),
-        ...(choice.audioInput && takesTools(operation) && hearsAudio(family, choice.model) ? { audio_input: true } : {}),
+        ...(choice.audioInput && takesTools(operation) && hearsAudio(family, choice.model, operation) ? { audio_input: true } : {}),
         ...(operation === 'image_generation' ? { image_options: images.options } : {}),
         ...(operation === 'realtime' && realtime ? { realtime } : {}),
       })),

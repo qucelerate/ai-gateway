@@ -36,6 +36,11 @@ const DEPLOYMENTS_API_VERSION: &str = "2022-12-01";
 /// The data-plane version of the Files and Batch APIs: the first stable one
 /// with Global and Data Zone Batch, whatever version requests use.
 const BATCH_API_VERSION: &str = "2024-10-21";
+/// The version text to speech is called at (D-038): no stable data-plane
+/// version has `audio/speech` (2024-06-01 and 2024-10-21 answer 404, seen
+/// live on 2026-12-02), so it is the preview the speech models and their
+/// `stream_format: sse` were checked on, whatever version requests use.
+const SPEECH_API_VERSION: &str = "2025-04-01-preview";
 
 pub(crate) struct AzureOpenAiAdapter {
     client: Client,
@@ -105,6 +110,16 @@ impl AzureOpenAiAdapter {
     /// operator-chosen, so validate it the same way Bedrock validates its
     /// `modelId` path parameter before treating it as safe to encode.
     fn endpoint(&self, deployment: &str, suffix: &str) -> Result<Url, ProviderError> {
+        self.endpoint_at(deployment, suffix, &self.api_version)
+    }
+
+    /// [`Self::endpoint`] at a given data-plane version.
+    fn endpoint_at(
+        &self,
+        deployment: &str,
+        suffix: &str,
+        api_version: &str,
+    ) -> Result<Url, ProviderError> {
         if deployment.is_empty() || deployment.contains(['?', '#', ' ', '\n', '\r']) {
             return Err(internal_error());
         }
@@ -114,7 +129,7 @@ impl AzureOpenAiAdapter {
         );
         let mut url = self.base_url.join(&path).map_err(|_| protocol_error())?;
         url.query_pairs_mut()
-            .append_pair("api-version", &self.api_version);
+            .append_pair("api-version", api_version);
         Ok(url)
     }
 
@@ -664,7 +679,7 @@ impl InferenceProviderAdapter for AzureOpenAiAdapter {
         use super::audio;
         let deployment = context.deployment.model().to_owned();
         let body = audio::speech_body(&deployment, &request, audio::azure_speech_streams(&request));
-        let url = self.endpoint(&deployment, "audio/speech")?;
+        let url = self.endpoint_at(&deployment, "audio/speech", SPEECH_API_VERSION)?;
         let response = self
             .request(url, &context)
             .await?
@@ -992,33 +1007,9 @@ fn parse_role(value: Option<&str>) -> Result<ChatRole, ProviderError> {
     }
 }
 
+/// Azure OpenAI reports usage as OpenAI does, audio tokens included (D-038).
 fn parse_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let input = value
-        .get("prompt_tokens")
-        .and_then(Value::as_u64)
-        .ok_or_else(protocol_error)?;
-    let output = value
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .ok_or_else(protocol_error)?;
-    let cached = value
-        .get("prompt_tokens_details")
-        .and_then(|v| v.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .map(crate::domain::inference::TokenCounter::exact);
-    let (output, reasoning) = super::split_reasoning(value, input, output);
-    Usage::complete(
-        crate::domain::inference::TokenCounter::exact(input),
-        crate::domain::inference::TokenCounter::exact(output),
-        cached,
-        reasoning,
-        None,
-    )
-    .map(Some)
-    .map_err(|_| protocol_error())
+    super::openai::parse_usage(value)
 }
 
 fn parse_embedding_usage(value: Option<&Value>) -> Result<Option<Usage>, ProviderError> {
@@ -1931,5 +1922,61 @@ mod tests {
             serde_json::to_value(ChatWireRequest::from_domain(&context(), &plain, false)).unwrap();
         assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
         assert!(body.get("parallel_tool_calls").is_none());
+    }
+
+    /// Seen live (2026-12-02): stable versions answer `audio/speech` with
+    /// 404, so speech is called at its own version, whatever requests use.
+    #[tokio::test]
+    async fn speech_is_called_at_the_preview_version_that_has_it() {
+        let body = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n\
+                    data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":2,\"output_tokens\":30,\"total_tokens\":32}}\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (adapter, receiver) = make_adapter(
+            TcpListener::bind("127.0.0.1:0").expect("listener"),
+            response,
+        );
+        let request = crate::domain::inference::SpeechRequest {
+            input: "Hi.".to_owned(),
+            voice: "alloy".to_owned(),
+            instructions: None,
+            speed: None,
+            response_format: crate::domain::inference::SpeechFormat::Mp3,
+            priced_by_character: false,
+        };
+        let result = adapter.speak(context(), request).await.expect("speech");
+        let wire = receiver.recv().expect("wire request");
+        assert!(wire.contains(
+            "POST /openai/deployments/gpt-deployment/audio/speech?api-version=2025-04-01-preview HTTP/1.1"
+        ));
+        assert!(wire.contains("\"stream_format\":\"sse\""));
+        let usage = result.usage().expect("usage").usage();
+        assert_eq!(
+            usage.audio_output_tokens().and_then(|c| c.value()),
+            Some(30)
+        );
+    }
+
+    /// Seen live (2026-12-02): `gpt-audio-mini` reports the audio it heard
+    /// in `prompt_tokens_details`, which is charged at the audio price.
+    #[tokio::test]
+    async fn chat_usage_carries_the_audio_tokens() {
+        let body = r#"{"id":"c","model":"gpt-deployment","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":14,"prompt_tokens_details":{"audio_tokens":49,"cached_tokens":0,"text_tokens":15},"completion_tokens_details":{"audio_tokens":0,"reasoning_tokens":0,"text_tokens":14}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (adapter, _receiver) = make_adapter(
+            TcpListener::bind("127.0.0.1:0").expect("listener"),
+            response,
+        );
+        let result = adapter.chat(context(), request()).await.expect("chat");
+        let usage = result.usage().expect("usage").usage();
+        assert_eq!(usage.input_tokens().and_then(|c| c.value()), Some(64));
+        assert_eq!(usage.audio_input_tokens().and_then(|c| c.value()), Some(49));
     }
 }

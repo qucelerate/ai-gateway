@@ -6,8 +6,13 @@ import {
 } from './realtime-limits';
 
 describe('realtime limits (D-039)', () => {
-  it('opens realtime sessions on OpenAI and Azure OpenAI only, for realtime models', () => {
-    expect(['openai', 'azure-openai', 'gemini', 'bedrock', 'anthropic'].filter(family => opensRealtime(family as never))).toEqual(['openai', 'azure-openai']);
+  it('opens realtime sessions on OpenAI, Azure OpenAI, Gemini and Bedrock, for realtime models', () => {
+    expect(['openai', 'azure-openai', 'gemini', 'bedrock', 'anthropic'].filter(family => opensRealtime(family as never))).toEqual(['openai', 'azure-openai', 'gemini', 'bedrock']);
+    expect(isRealtimeModel('gemini-live-2.5-flash-native-audio')).toBe(true);
+    expect(isRealtimeModel('gemini-3.1-flash-live-preview')).toBe(true);
+    expect(isRealtimeModel('amazon.nova-2-sonic-v1:0')).toBe(true);
+    expect(isRealtimeModel('gemini-2.5-flash')).toBe(false);
+    expect(isRealtimeModel('amazon.nova-pro-v1:0')).toBe(false);
     expect(isRealtimeModel('gpt-realtime')).toBe(true);
     expect(isRealtimeModel('gpt-4o-mini-Realtime-preview')).toBe(true);
     expect(isRealtimeModel('gpt-4o')).toBe(false);

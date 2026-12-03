@@ -1,6 +1,6 @@
 # Realtime voice
 
-The gateway relays OpenAI's Realtime API at `/api/inference/v1/realtime`: a WebSocket that carries a spoken conversation both ways, with each of the model's responses held against your budgets before it starts and charged at the usage it reports. OpenAI and Azure OpenAI realtime models (`gpt-realtime`, `gpt-realtime-mini`) serve it. Events are OpenAI's, as JSON text frames, so OpenAI's Realtime clients and examples work once pointed at the gateway.
+The gateway relays OpenAI's Realtime API at `/api/inference/v1/realtime`: a WebSocket that carries a spoken conversation both ways, with each of the model's responses held against your budgets before it starts and charged at the usage it reports. OpenAI and Azure OpenAI realtime models (`gpt-realtime`, `gpt-realtime-mini`) serve it, and so do Gemini Live models (on Google Cloud's Agent Platform or the Gemini API) and Amazon Nova Sonic on Bedrock. Events are OpenAI's, as JSON text frames, whichever provider answers, so OpenAI's Realtime clients and examples work once pointed at the gateway.
 
 ## From a server
 
@@ -32,6 +32,23 @@ socket.on('message', data => {
 ```
 
 Send audio as OpenAI's `input_audio_buffer.append` events (base64 PCM16 at 24 kHz by default, or G.711 if the session says so) and play back `response.output_audio.delta`.
+
+## Gemini Live and Nova Sonic
+
+Gemini Live and Nova Sonic speak their own protocols; the gateway translates OpenAI's events to them and back, so the same client code works. What they cannot do is refused with an `error` event `realtime_option_unsupported`, and nothing is sent to the provider or charged for it:
+
+- **Audio** is PCM16 at 24 kHz both ways (the default). The gateway resamples it for the provider; G.711 or another rate is refused.
+- **Voices** are the provider's (Gemini's `Kore`, `Puck`, …; Nova's `matthew`, `tiffany`, …). An OpenAI voice name such as `alloy` means the provider's default voice.
+- **Settings** are fixed once the conversation starts: send one `session.update` with instructions, voice, tools and turn detection before the first audio or `response.create`. Responses are audio, with a transcript; text-only output, `speed` and prompts are refused. A `response.create` may repeat the session's settings but not change them: different instructions, voice, tools or `tool_choice`, a lower `max_output_tokens`, out-of-band responses (`conversation: "none"`), `input` and `metadata` are refused.
+- **Clearing audio:** audio goes to the provider as you send it, so `input_audio_buffer.clear` is refused once you have appended audio since your last commit: the provider has heard it already.
+- **Turns:** both take turns with their own voice activity detection. Gemini also takes manual turns (`turn_detection: null`, then `input_audio_buffer.commit`); Nova Sonic does not, and always lets you interrupt.
+- **Sessions** are shorter: about 10 minutes on Gemini Live and 8 on Nova Sonic, after which the provider ends them and the socket closes.
+
+Usage maps to OpenAI's `response.done` usage (audio and text tokens, cached tokens where Gemini reports them). Providers report it around the response rather than in it, so `response.done` comes when the usage does, at most about 2 seconds after the response's last audio. A response the provider reports no usage for is charged at its hold and reconciled, never free; usage reported for it later is left to that reconciliation, never charged to another response. On Gemini, a turn that calls a function is charged once: the response that called it is charged what Gemini reported before the call (often nothing), and the answer the rest of the turn. Output Gemini reports with no response to put it in is charged as a response of its own; Nova Sonic counts an answer's first tokens before the answer starts, so its output reported with no response is charged to the next response (or, if the session ends first, as a response of its own). One gap: if you disconnect after speaking but before any response starts, the input (and any of Nova's output) the provider counted for those words is not charged.
+
+Gemini Live models are regional: on Agent Platform they answer only in a region that serves them (`gemini-live-2.5-flash-native-audio` in `us-central1`, for example), not at the `global` location many Gemini chat models need. A Gemini connection serves one location, so if yours is `global`, add a second Gemini connection whose credential names a region (`"location": "us-central1"`) and route the realtime alias to a deployment on it. A session at a location without the model closes with `provider_failure` before any response.
+
+Nova Sonic is offered in only some AWS regions (us-east-1, us-west-2, eu-north-1 and ap-northeast-1 when this was written). If your Bedrock adapter runs elsewhere, give the deployment the model's foundation-model ARN in a region that has it (`arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-2-sonic-v1:0`) and the gateway opens the session there. The role needs `bedrock:InvokeModel` on that model: AWS authorizes `InvokeModelWithBidirectionalStream` with `bedrock:InvokeModel` (there is no separate IAM action for it).
 
 ## From a browser
 

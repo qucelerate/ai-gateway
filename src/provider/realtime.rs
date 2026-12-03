@@ -4,7 +4,13 @@
 //!
 //! The adapters only open the socket, with the deployment's credential and
 //! model; the session (`application::realtime`) reads and forwards every
-//! event.
+//! event. Providers that speak another protocol (Gemini Live, Amazon Nova
+//! Sonic) are translated to OpenAI's GA events by a [`bridge`], so the
+//! session reads them alike.
+
+pub(crate) mod bridge;
+pub(crate) mod ga;
+pub(crate) mod pcm;
 
 use std::{fmt, pin::Pin, sync::Arc, time::Duration};
 
@@ -88,16 +94,20 @@ fn tls() -> Result<Arc<rustls::ClientConfig>, ProviderError> {
         .ok_or_else(internal)
 }
 
-/// Opens a realtime WebSocket to `url` with `headers` (the credential), the
-/// handshake bounded by `timeout`. A refused handshake is an error with the
-/// provider's status and request id; a connection never opened was not sent.
-pub(crate) async fn connect(
+/// An open WebSocket to a provider.
+pub(crate) type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a WebSocket to `url` with `headers` (the credential), the
+/// handshake bounded by `timeout`: the socket and the provider's request id.
+/// A refused handshake is an error with the provider's status and request
+/// id; a connection never opened was not sent.
+pub(crate) async fn open_socket(
     provider: &'static str,
     url: Url,
     headers: Vec<(HeaderName, HeaderValue)>,
     timeout: Duration,
-    dialect: crate::domain::realtime::Dialect,
-) -> Result<RealtimeConnection, ProviderError> {
+) -> Result<(Socket, Option<String>), ProviderError> {
     let mut request = url.as_str().into_client_request().map_err(|_| internal())?;
     for (name, value) in headers {
         request.headers_mut().insert(name, value);
@@ -128,6 +138,20 @@ pub(crate) async fn connect(
         .or_else(|| response.headers().get("apim-request-id"))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    Ok((socket, provider_request_id))
+}
+
+/// Opens a realtime WebSocket to `url` with `headers` (the credential), the
+/// handshake bounded by `timeout`, carrying OpenAI Realtime events in
+/// `dialect`.
+pub(crate) async fn connect(
+    provider: &'static str,
+    url: Url,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    timeout: Duration,
+    dialect: crate::domain::realtime::Dialect,
+) -> Result<RealtimeConnection, ProviderError> {
+    let (socket, provider_request_id) = open_socket(provider, url, headers, timeout).await?;
     let (sink, stream) = socket.split();
     let sender = sink
         .sink_map_err(move |_| unavailable(provider))
@@ -218,7 +242,7 @@ fn category_for_status(status: StatusCode) -> ProviderErrorCategory {
     }
 }
 
-fn unavailable(provider: &'static str) -> ProviderError {
+pub(crate) fn unavailable(provider: &'static str) -> ProviderError {
     ProviderError::new(ProviderErrorCategory::Unavailable).with_provider(provider)
 }
 

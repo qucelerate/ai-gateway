@@ -176,7 +176,7 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
           Images: reads images sent in chat messages
         </CheckOption>
       )}
-      {choice.operations.some(takesTools) && hearsAudio(family, choice.model) && (
+      {choice.operations.some(operation => takesTools(operation) && hearsAudio(family, choice.model, operation)) && (
         <CheckOption id={`${id}-audio-input`} checked={choice.audioInput} onChange={() => onChange({ ...choice, audioInput: !choice.audioInput })}>
           Audio: hears audio clips sent in chat messages
         </CheckOption>

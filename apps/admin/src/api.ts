@@ -527,7 +527,7 @@ export type ProviderCredential = {
 };
 /** Write-only: sent once, never returned or kept. */
 export type ProviderSecretInput = Partial<Record<
-  'api_key' | 'access_key_id' | 'secret_access_key' | 'session_token' | 'role_arn' | 'tenant_id' | 'client_id' | 'endpoint' | 'resource_id' | 'service_account' | 'project_id' | 'location',
+  'api_key' | 'access_key_id' | 'secret_access_key' | 'session_token' | 'role_arn' | 'tenant_id' | 'client_id' | 'endpoint' | 'resource_id' | 'service_account' | 'project_id' | 'location' | 'region',
   string
 >>;
 export type CloudTrust = { aws_external_id: string; aws_role_session_name: string };

@@ -140,14 +140,24 @@ impl ProviderFamily {
                 self,
                 Self::OpenAi | Self::AzureOpenAi | Self::Gemini | Self::Bedrock
             ),
-            // The families whose adapters transcribe and speak (D-038).
-            CatalogOperation::Transcription => matches!(self, Self::OpenAi | Self::AzureOpenAi),
-            CatalogOperation::Speech => {
-                matches!(self, Self::OpenAi | Self::AzureOpenAi | Self::Gemini)
-            }
+            // The families whose adapters transcribe and speak (D-038):
+            // Gemini's chat models transcribe, and a Bedrock connection
+            // serves Amazon Transcribe and Polly (`domain::aws_audio`).
+            CatalogOperation::Transcription => matches!(
+                self,
+                Self::OpenAi | Self::AzureOpenAi | Self::Gemini | Self::Bedrock
+            ),
+            CatalogOperation::Speech => matches!(
+                self,
+                Self::OpenAi | Self::AzureOpenAi | Self::Gemini | Self::Bedrock
+            ),
             // The families whose adapters open realtime sessions (D-039):
-            // OpenAI's Realtime events. Gemini Live speaks another protocol.
-            CatalogOperation::Realtime => matches!(self, Self::OpenAi | Self::AzureOpenAi),
+            // OpenAI's Realtime events, passed through or translated from
+            // Gemini Live and Amazon Nova Sonic.
+            CatalogOperation::Realtime => matches!(
+                self,
+                Self::OpenAi | Self::AzureOpenAi | Self::Gemini | Self::Bedrock
+            ),
             CatalogOperation::Embeddings => self != Self::Anthropic,
             _ => true,
         }
@@ -1017,6 +1027,7 @@ impl CatalogManifest {
                 }
                 validate_image_options(operation, capability)?;
                 validate_audio_input(*family, deployment, operation, capability)?;
+                validate_aws_speech(*family, deployment, operation)?;
                 // Transcription, speech (D-038) and realtime responses
                 // (D-039) reserve no reasoning.
                 if capability.reasoning_allowance_tokens > 0
@@ -1272,10 +1283,39 @@ fn validate_image_prices(
     Ok(())
 }
 
+/// A Bedrock deployment of an Amazon speech model serves only its one
+/// operation, and Bedrock's transcription and speech only those models
+/// (D-038): the adapter calls Polly and Transcribe for them alone.
+fn validate_aws_speech(
+    family: ProviderFamily,
+    deployment: &DeploymentManifest,
+    operation: CatalogOperation,
+) -> Result<(), CatalogError> {
+    if family != ProviderFamily::Bedrock {
+        return Ok(());
+    }
+    let speech = super::aws_audio::AwsSpeechModel::of(&deployment.model);
+    let audio = matches!(
+        operation,
+        CatalogOperation::Transcription | CatalogOperation::Speech
+    );
+    match speech {
+        Some(model) if model.operation() == operation => Ok(()),
+        None if !audio => Ok(()),
+        _ => Err(CatalogError::InvalidGraph),
+    }
+}
+
 /// Whether a capability may take audio in chat (D-038): a chat capability,
-/// on a family whose chat API hears audio. Anthropic's and Bedrock's do
-/// not, nor do Gemini partner models and endpoints (their APIs are not
-/// Gemini's); their adapters refuse audio rather than drop it.
+/// on a family whose chat API hears audio. Anthropic's does not, nor do
+/// Gemini partner models and endpoints (their APIs are not Gemini's); their
+/// adapters refuse audio rather than drop it. Bedrock's Converse takes audio
+/// blocks only for the models known to hear them ([`takes_audio_input`]:
+/// Nova 2 Omni), and its batch jobs carry none
+/// ([`crate::provider::bedrock::validate_batch_line`] refuses every audio
+/// line), so a Bedrock batch capability takes no audio. OpenAI-style batch
+/// lines are sent as they are, and Gemini's batch lines go through its
+/// `generateContent` body, which carries audio.
 fn validate_audio_input(
     family: ProviderFamily,
     deployment: &DeploymentManifest,
@@ -1290,7 +1330,10 @@ fn validate_audio_input(
         CatalogOperation::Chat | CatalogOperation::ChatStream | CatalogOperation::ChatBatch
     );
     let hears = match family {
-        ProviderFamily::Anthropic | ProviderFamily::Bedrock => false,
+        ProviderFamily::Anthropic => false,
+        ProviderFamily::Bedrock => {
+            operation != CatalogOperation::ChatBatch && takes_audio_input(family, &deployment.model)
+        }
         ProviderFamily::Gemini => ToolWire::of(family, &deployment.model) == ToolWire::Gemini,
         ProviderFamily::OpenAi
         | ProviderFamily::AzureOpenAi
@@ -1366,30 +1409,39 @@ fn validate_audio_prices(
 }
 
 /// Whether `model` names a speech to text or text to speech model (D-038):
-/// OpenAI's `whisper-*`, `tts-*`, `*-transcribe` and `*-tts`, and Gemini's
-/// `*-tts` models. None answers chat, so auto-offer never offers them as
-/// chat; nor does it offer them for transcription or speech, whose prices
-/// (per second, per character) no listing gives.
+/// OpenAI's `whisper-*`, `tts-*`, `*-transcribe` and `*-tts`, Gemini's
+/// `*-tts` models, and Amazon Polly and Transcribe on a Bedrock connection
+/// (`polly.*`, `transcribe.*`). None answers chat, so auto-offer never
+/// offers them as chat; nor does it offer them for transcription or
+/// speech, whose prices (per second, per character) no listing gives.
 pub fn is_audio_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     model.starts_with("whisper")
         || model.starts_with("tts-")
         || model.contains("-tts")
         || model.contains("transcribe")
+        || model.starts_with(super::aws_audio::POLLY_PREFIX)
 }
 
 /// Whether `model` names a realtime model (D-039): OpenAI's
-/// `gpt-realtime*` and `gpt-4o*-realtime-preview*`. None answers chat
-/// completions, so auto-offer never offers them as chat; an offer for one
-/// on OpenAI or Azure OpenAI is a `realtime` route.
+/// `gpt-realtime*` and `gpt-4o*-realtime-preview*`, Gemini Live's
+/// (`gemini-*-live*`, `gemini-live-*`, `*-native-audio*`) and Amazon Nova
+/// Sonic. None answers chat completions, so auto-offer never offers them as
+/// chat; an offer for one on a family that opens realtime sessions is a
+/// `realtime` route.
 pub fn is_realtime_model(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("realtime")
+    let lower = model.to_ascii_lowercase();
+    lower.contains("realtime")
+        || (lower.contains("gemini") && (lower.contains("-live") || lower.contains("native-audio")))
+        || (lower.contains("nova") && lower.contains("sonic"))
 }
 
 /// Whether `model` on `family` certainly hears audio in chat, so an
 /// automatic offer may set its chat capability to take it (D-038). OpenAI's
 /// audio models (`gpt-4o-audio-preview`, `gpt-4o-mini-audio-preview`,
-/// `gpt-audio`) and Gemini's chat models do; nothing else is assumed.
+/// `gpt-audio`), Gemini's chat models and Amazon Nova 2 Omni on Bedrock
+/// (`*nova-2-omni*`, the Converse audio block's documented model) do;
+/// nothing else is assumed.
 pub fn takes_audio_input(family: ProviderFamily, model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     match family {
@@ -1407,6 +1459,7 @@ pub fn takes_audio_input(family: ProviderFamily, model: &str) -> bool {
                 && !is_audio_model(lower)
                 && ToolWire::of(family, model) == ToolWire::Gemini
         }
+        ProviderFamily::Bedrock => lower.contains("nova-2-omni"),
         _ => false,
     }
 }
@@ -1568,6 +1621,19 @@ mod tests {
         value["routes"][0]["operation"] = operation.as_str().into();
         if operation == CatalogOperation::ImageGeneration {
             value["deployments"][0]["capabilities"][0]["image_options"] = serde_json::json!([{"size": "1024x1024", "quality": "high", "output_tokens": 4160}]);
+        }
+        // A Bedrock connection transcribes and speaks with Amazon's speech
+        // models alone (D-038).
+        if family == ProviderFamily::Bedrock {
+            match operation {
+                CatalogOperation::Transcription => {
+                    value["deployments"][0]["model"] = "transcribe.standard".into();
+                }
+                CatalogOperation::Speech => {
+                    value["deployments"][0]["model"] = "polly.neural".into();
+                }
+                _ => {}
+            }
         }
         value
     }
@@ -2402,8 +2468,70 @@ mod audio_tests {
             )
             .is_ok()
         );
-        assert!(single("gemini", "gemini-x", "transcription", false, second.clone()).is_err());
-        assert!(single("anthropic", "claude", "transcription", false, second).is_err());
+        // Gemini's chat models transcribe, priced by tokens.
+        assert!(
+            single(
+                "gemini",
+                "gemini-2.5-flash",
+                "transcription",
+                false,
+                serde_json::json!({"input_minor_per_token": 1, "output_minor_per_token": 2})
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "anthropic",
+                "claude",
+                "transcription",
+                false,
+                second.clone()
+            )
+            .is_err()
+        );
+        // A Bedrock connection transcribes with Transcribe and speaks with
+        // Polly, and those models serve nothing else.
+        assert!(
+            single(
+                "bedrock",
+                "transcribe.standard",
+                "transcription",
+                false,
+                second.clone()
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "bedrock",
+                "amazon.nova-pro-v1:0",
+                "transcription",
+                false,
+                second.clone()
+            )
+            .is_err()
+        );
+        assert!(single("bedrock", "polly.neural", "transcription", false, second).is_err());
+        assert!(
+            single(
+                "bedrock",
+                "polly.neural",
+                "speech",
+                false,
+                character.clone()
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "bedrock",
+                "polly.neural",
+                "chat",
+                false,
+                serde_json::json!({"input_minor_per_token": 1})
+            )
+            .is_err()
+        );
         assert!(single("openai", "tts-1", "speech", false, character.clone()).is_ok());
         assert!(
             single(
@@ -2415,7 +2543,8 @@ mod audio_tests {
             )
             .is_ok()
         );
-        assert!(single("bedrock", "x", "speech", false, character).is_err());
+        assert!(single("bedrock", "x", "speech", false, character.clone()).is_err());
+        assert!(single("bedrock", "transcribe.standard", "speech", false, character).is_err());
     }
 
     #[test]
@@ -2531,7 +2660,63 @@ mod audio_tests {
         );
         assert!(single("gemini", "gemini-2.5-flash", "chat", true, price.clone()).is_ok());
         assert!(single("anthropic", "claude", "chat", true, price.clone()).is_err());
+        // Converse takes audio blocks (Nova 2 Omni); Amazon's speech models
+        // are not chat models at all.
+        assert!(
+            single(
+                "bedrock",
+                "amazon.nova-2-omni-v1:0",
+                "chat",
+                true,
+                price.clone()
+            )
+            .is_ok()
+        );
+        assert!(single("bedrock", "polly.neural", "chat", true, price.clone()).is_err());
+        // Bedrock's batch jobs carry no audio, Nova 2 Omni's included; Gemini's
+        // and OpenAI's do.
+        assert!(
+            single(
+                "bedrock",
+                "amazon.nova-2-omni-v1:0",
+                "chat_batch",
+                true,
+                price.clone()
+            )
+            .is_err()
+        );
+        assert!(
+            single(
+                "gemini",
+                "gemini-2.5-flash",
+                "chat_batch",
+                true,
+                price.clone()
+            )
+            .is_ok()
+        );
+        assert!(
+            single(
+                "openai",
+                "gpt-4o-audio-preview",
+                "chat_batch",
+                true,
+                price.clone()
+            )
+            .is_ok()
+        );
+        // A Bedrock model not known to hear audio may not take it.
         assert!(single("bedrock", "anthropic.claude", "chat", true, price.clone()).is_err());
+        assert!(
+            single(
+                "bedrock",
+                "amazon.nova-pro-v1:0",
+                "chat",
+                true,
+                price.clone()
+            )
+            .is_err()
+        );
         assert!(
             single(
                 "openai",
@@ -2585,6 +2770,16 @@ mod audio_tests {
             ProviderFamily::Anthropic,
             "claude-sonnet"
         ));
+        assert!(takes_audio_input(
+            ProviderFamily::Bedrock,
+            "us.amazon.nova-2-omni-v1:0"
+        ));
+        assert!(!takes_audio_input(
+            ProviderFamily::Bedrock,
+            "amazon.nova-2-lite-v1:0"
+        ));
+        assert!(is_audio_model("polly.neural"));
+        assert!(is_audio_model("transcribe.standard"));
     }
 
     #[test]
@@ -2630,7 +2825,7 @@ mod audio_tests {
     }
 
     #[test]
-    fn realtime_belongs_to_openai_and_azure_with_its_own_limits() {
+    fn realtime_belongs_to_the_families_that_open_it_with_its_own_limits() {
         let none = serde_json::json!({});
         let audio = serde_json::json!({"audio_input_minor_per_token": 10,
                                        "audio_output_minor_per_token": 20});
@@ -2647,13 +2842,10 @@ mod audio_tests {
             )
             .is_ok()
         );
-        for family in [
-            "gemini",
-            "anthropic",
-            "bedrock",
-            "azure-ai-foundry",
-            "openai-compatible",
-        ] {
+        // Gemini Live and Nova Sonic, translated (D-039).
+        assert!(realtime("gemini", "realtime", none.clone(), audio.clone()).is_ok());
+        assert!(realtime("bedrock", "realtime", limits.clone(), audio.clone()).is_ok());
+        for family in ["anthropic", "azure-ai-foundry", "openai-compatible"] {
             assert!(
                 realtime(family, "realtime", none.clone(), none.clone()).is_err(),
                 "{family}"
@@ -2717,5 +2909,16 @@ mod audio_tests {
         );
         assert!(is_realtime_model("gpt-realtime-mini"));
         assert!(!is_realtime_model("gpt-4o-mini"));
+        assert!(is_realtime_model("gemini-live-2.5-flash-native-audio"));
+        assert!(is_realtime_model("gemini-3.1-flash-live-preview"));
+        assert!(is_realtime_model(
+            "gemini-2.5-flash-native-audio-preview-12-2025"
+        ));
+        assert!(is_realtime_model("amazon.nova-2-sonic-v1:0"));
+        assert!(is_realtime_model(
+            "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-sonic-v1:0"
+        ));
+        assert!(!is_realtime_model("gemini-2.5-flash"));
+        assert!(!is_realtime_model("amazon.nova-pro-v1:0"));
     }
 }

@@ -222,7 +222,7 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
       }
       if (takesToolsFlag(form.operation) && form.audioInput !== before.audioInput) {
         // And audio (D-038), which some families' APIs never hear.
-        if (form.audioInput && !hearsAudio(familyOf(base, deployment.adapter_instance_key), deployment.model)) {
+        if (form.audioInput && !hearsAudio(familyOf(base, deployment.adapter_instance_key), deployment.model, form.operation)) {
           return { problem: `${name} cannot take audio: its provider's API hears none.` };
         }
         if (form.audioInput) capability.audio_input = true;

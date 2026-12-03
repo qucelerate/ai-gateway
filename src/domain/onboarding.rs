@@ -9,7 +9,8 @@
 //!
 //! - **AWS:** a role named [`AWS_ROLE_NAME`] that trusts the gateway's
 //!   principal with the organization's external ID and may only invoke and
-//!   list Bedrock models (CloudFormation quick-create of the published
+//!   list Bedrock models, and speak and transcribe with Amazon Polly and
+//!   Transcribe (CloudFormation quick-create of the published
 //!   template, AWS CLI, Terraform). The role's name is fixed, so its ARN
 //!   follows from the account ID. Opted in, it may also accept models'
 //!   AWS Marketplace agreements (D-035): [`BEDROCK_AGREEMENT_ACTIONS`].
@@ -47,7 +48,7 @@ pub struct OnboardingIdentities {
     pub openai_compatible_private_endpoints: Vec<String>,
     /// The AWS principal tenant roles trust (a user's or role's ARN).
     pub aws_principal_arn: Option<String>,
-    /// The published CloudFormation template (`aws-bedrock-role-v1.yaml`).
+    /// The published CloudFormation template (`aws-bedrock-role-v2.yaml`).
     pub aws_template_url: Option<Url>,
     /// The gateway's multi-tenant Entra app (client) ID.
     pub azure_client_id: Option<String>,
@@ -676,7 +677,9 @@ pub trait CredentialProbe: Send + Sync {
     ) -> Result<Probe, super::inference::ProviderError>;
 }
 
-pub const BEDROCK_ACTIONS: [&str; 10] = [
+pub const BEDROCK_ACTIONS: [&str; 12] = [
+    // Also authorizes InvokeModelWithBidirectionalStream (Nova Sonic): AWS
+    // has no separate action for it.
     "bedrock:InvokeModel",
     "bedrock:InvokeModelWithResponseStream",
     "bedrock:ListFoundationModels",
@@ -690,6 +693,11 @@ pub const BEDROCK_ACTIONS: [&str; 10] = [
     "bedrock:ListMarketplaceModelEndpoints",
     "bedrock:ListCustomModelDeployments",
     "bedrock:GetCustomModelDeployment",
+    // Speech (Amazon Polly) and transcription (Amazon Transcribe's
+    // synchronous TranscribeAudio) through the same connection (D-038;
+    // domain::aws_audio).
+    "polly:SynthesizeSpeech",
+    "transcribe:TranscribeAudio",
 ];
 
 /// What the gateway's Bedrock batch jobs take (D-021; provider::bedrock::batch
@@ -1022,7 +1030,7 @@ mod tests {
             aws_principal_arn: Some("arn:aws:iam::123456789012:user/example-gateway".into()),
             aws_template_url: Some(
                 Url::parse(
-                    "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v1.yaml",
+                    "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v2.yaml",
                 )
                 .unwrap(),
             ),
@@ -1079,13 +1087,17 @@ mod tests {
             params["param_GatewayPrincipalArn"],
             "arn:aws:iam::123456789012:user/example-gateway"
         );
-        assert!(params["templateURL"].ends_with("aws-bedrock-role-v1.yaml"));
+        assert!(params["templateURL"].ends_with("aws-bedrock-role-v2.yaml"));
         shell_parses(&aws.cli);
         terraform_parses(&aws.terraform);
         for script in [&aws.cli, &aws.terraform] {
             assert!(script.contains(&external_id), "{script}");
             assert!(script.contains("arn:aws:iam::123456789012:user/example-gateway"));
             assert!(script.contains("bedrock:InvokeModelWithResponseStream"));
+            // Speech and transcription (D-038).
+            for action in ["polly:SynthesizeSpeech", "transcribe:TranscribeAudio"] {
+                assert!(script.contains(action), "{action}");
+            }
             assert!(script.contains("QucelerateGateway"));
         }
         // GovCloud and China roles are in their own partitions, and their

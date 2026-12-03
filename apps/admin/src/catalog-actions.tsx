@@ -145,7 +145,7 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
                       Images: reads images sent in chat messages
                     </CheckOption>
                   )}
-                  {takesToolsFlag(form.operation) && (form.audioInput || (manifest !== null && hearsAudio(deploymentFamily(manifest, name), model))) && (
+                  {takesToolsFlag(form.operation) && (form.audioInput || (manifest !== null && hearsAudio(deploymentFamily(manifest, name), model, form.operation))) && (
                     <CheckOption id={`${id}-audio-input`} checked={form.audioInput} onChange={event => update(index, { ...form, audioInput: event.target.checked })}>
                       Audio: hears audio clips sent in chat messages
                     </CheckOption>

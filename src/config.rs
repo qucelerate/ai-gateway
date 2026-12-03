@@ -141,9 +141,34 @@ pub(crate) struct BedrockConfig {
     /// `BEDROCK_S3_BASE_URL`: S3 for batch staging, addressed path-style,
     /// instead of the bucket's regional endpoint (for a VPC endpoint).
     pub(crate) s3_base_url: Option<String>,
+    /// `BEDROCK_POLLY_BASE_URL`: Amazon Polly, instead of the region's
+    /// endpoint (for a VPC endpoint), for the connection's speech (D-038).
+    pub(crate) polly_base_url: Option<String>,
+    /// `BEDROCK_TRANSCRIBE_BASE_URL`: Amazon Transcribe (`TranscribeAudio`), instead
+    /// of the region's endpoint, for the connection's transcription.
+    pub(crate) transcribe_base_url: Option<String>,
     pub(crate) request_timeout: Duration,
     pub(crate) connect_timeout: Duration,
     pub(crate) max_response_bytes: usize,
+}
+
+impl BedrockConfig {
+    /// The configuration for a connection in `region` (a tenant role's own,
+    /// D-038): the region's public Bedrock, Polly and Transcribe endpoints,
+    /// since the configured ones (`BEDROCK_BASE_URL`, VPC endpoints) serve
+    /// the gateway's region. Unchanged in the gateway's own region. STS and
+    /// S3 batch staging keep their configuration.
+    pub(crate) fn in_region(mut self, region: &str) -> Self {
+        if region == self.region {
+            return self;
+        }
+        self.base_url = format!("https://bedrock-runtime.{region}.amazonaws.com");
+        self.control_base_url = format!("https://bedrock.{region}.amazonaws.com");
+        self.polly_base_url = None;
+        self.transcribe_base_url = None;
+        self.region = region.to_owned();
+        self
+    }
 }
 
 /// How an Azure adapter authenticates: an API key, or an Entra token.
@@ -2688,6 +2713,14 @@ fn bedrock_from_env(
     if let Some(endpoint) = &s3_base_url {
         validate_bedrock_base_url(endpoint)?;
     }
+    let polly_base_url = set("BEDROCK_POLLY_BASE_URL");
+    if let Some(endpoint) = &polly_base_url {
+        validate_bedrock_base_url(endpoint)?;
+    }
+    let transcribe_base_url = set("BEDROCK_TRANSCRIBE_BASE_URL");
+    if let Some(endpoint) = &transcribe_base_url {
+        validate_bedrock_base_url(endpoint)?;
+    }
     let base_url = provider_env("BEDROCK_BASE_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -2723,6 +2756,8 @@ fn bedrock_from_env(
         credentials,
         sts_endpoint,
         s3_base_url: s3_base_url.map(|url| url.trim_end_matches('/').to_owned()),
+        polly_base_url: polly_base_url.map(|url| url.trim_end_matches('/').to_owned()),
+        transcribe_base_url: transcribe_base_url.map(|url| url.trim_end_matches('/').to_owned()),
         request_timeout: Duration::from_secs(request_timeout),
         connect_timeout: Duration::from_secs(connect_timeout),
         max_response_bytes,
@@ -3491,7 +3526,7 @@ mod tests {
             ),
             (
                 "GATEWAY_ONBOARDING_AWS_TEMPLATE_URL",
-                "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v1.yaml",
+                "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v2.yaml",
             ),
             ("AZURE_CLIENT_ID", "00000000-0000-4000-8000-000000000020"),
             (

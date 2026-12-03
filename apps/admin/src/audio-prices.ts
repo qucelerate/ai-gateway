@@ -20,20 +20,29 @@ export type AudioPriceField = keyof AudioPriceForm;
 
 export const blankAudioPrices = (): AudioPriceForm => ({ audioInput: '', audioOutput: '', perMinute: '', perMillionCharacters: '' });
 
-/** The families whose adapters transcribe audio. */
-export const transcribes = (family: ProviderFamily) => family === 'openai' || family === 'azure-openai';
-/** The families whose adapters speak text. */
-export const speaks = (family: ProviderFamily) => family === 'openai' || family === 'azure-openai' || family === 'gemini';
+/** The families whose adapters transcribe audio: Gemini with its chat
+ * models, Bedrock with Amazon Transcribe (`transcribe.standard`). */
+export const transcribes = (family: ProviderFamily) => family === 'openai' || family === 'azure-openai' || family === 'gemini' || family === 'bedrock';
+/** The families whose adapters speak text: Bedrock with Amazon Polly
+ * (`polly.<engine>`). */
+export const speaks = (family: ProviderFamily) => family === 'openai' || family === 'azure-openai' || family === 'gemini' || family === 'bedrock';
+
+/** Whether `model` is one of Amazon's speech models a Bedrock connection
+ * serves: Polly's engines and Transcribe (`transcribe.standard`). */
+export const isAwsSpeechModel = (model: string) => model.startsWith('polly.') || model === 'transcribe.standard';
 
 /** Gemini publishers whose models are called through another wire API than
  * Gemini's, which hears no audio here. */
 const NOT_GEMINI_WIRE = new Set(['anthropic', 'mistralai', 'xai', 'meta', 'deepseek-ai', 'qwen', 'openai']);
 
-/** Whether a chat deployment of `model` on `family` may take audio clips:
- * never on Anthropic or Bedrock, nor a Gemini endpoint or partner model
- * called through another API. */
-export function hearsAudio(family: ProviderFamily | null, model: string): boolean {
-  if (family === null || family === 'anthropic' || family === 'bedrock') return false;
+/** Whether a chat deployment of `model` on `family` may take audio clips
+ * (on `operation`, when one is named): never on Anthropic, nor a Gemini
+ * endpoint or partner model called through another API. Bedrock's Converse
+ * takes audio blocks only for models known to hear them (Nova 2 Omni, as
+ * the catalog's `takes_audio_input`), and its batch jobs carry none. */
+export function hearsAudio(family: ProviderFamily | null, model: string, operation?: CatalogOperation): boolean {
+  if (family === null || family === 'anthropic') return false;
+  if (family === 'bedrock') return operation !== 'chat_batch' && model.toLowerCase().includes('nova-2-omni');
   if (family !== 'gemini') return true;
   const slash = model.indexOf('/');
   if (slash < 0) return true;
@@ -42,10 +51,11 @@ export function hearsAudio(family: ProviderFamily | null, model: string): boolea
 }
 
 /** Whether `model` is a speech to text or text to speech model, as the
- * gateway decides it: `whisper-*`, `tts-*`, `*-tts*` and `*transcribe*`. */
+ * gateway decides it: `whisper-*`, `tts-*`, `*-tts*`, `*transcribe*` and
+ * Amazon Polly's `polly.*`. */
 export function isAudioModel(model: string): boolean {
   const name = model.toLowerCase();
-  return name.startsWith('whisper') || name.startsWith('tts-') || name.includes('-tts') || name.includes('transcribe');
+  return name.startsWith('whisper') || name.startsWith('tts-') || name.includes('-tts') || name.includes('transcribe') || name.startsWith('polly.');
 }
 
 /** The audio operation an audio model serves, or null. */
@@ -68,6 +78,7 @@ export function takesAudioByDefault(family: ProviderFamily, model: string): bool
     const own = name.startsWith('google/') ? name.slice('google/'.length) : name;
     return own.startsWith('gemini-') && !own.includes('/') && !['embedding', 'live', '-image'].some(part => own.includes(part)) && !isAudioModel(own);
   }
+  if (family === 'bedrock') return name.includes('nova-2-omni');
   return false;
 }
 
@@ -116,8 +127,8 @@ export function audioPriceHint(field: AudioPriceField, operation: CatalogOperati
       return operation === 'realtime'
         ? 'The speech the model says; blank charges it at the output price.'
         : 'For a model priced by tokens (gpt-4o-mini-tts); blank charges audio tokens at the output price.';
-    case 'perMinute': return 'For a model priced by duration (Whisper); charged per second, rounded up.';
-    case 'perMillionCharacters': return 'For a model priced by characters (tts-1).';
+    case 'perMinute': return 'For a model priced by duration (Whisper, Amazon Transcribe); charged per second, rounded up.';
+    case 'perMillionCharacters': return 'For a model priced by characters (tts-1, Amazon Polly).';
   }
 }
 

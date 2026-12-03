@@ -9,6 +9,10 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.1
+
+- No changes to this client; it is released with the gateway under the same version.
+
 ## 2026.12.0
 
 Adds symbols only: no existing signature or behavior changes, and the SONAME stays

@@ -489,9 +489,28 @@ async fn database_accepts_every_supported_family_and_operation() {
             _ => (1, 1, 1),
         };
         providers.push(json!({"adapter_instance_key":key,"family":key}));
-        deployments.push(json!({
-            "name":key, "model":"model", "location":null, "adapter_instance_key":key,
-            "capabilities": operations.iter().map(|operation| {
+        // A Bedrock connection transcribes and speaks with Amazon's speech
+        // models only, each a deployment of its own (D-038).
+        let deployment_of = |operation: CatalogOperation| match (family, operation) {
+            (ProviderFamily::Bedrock, CatalogOperation::Speech) => {
+                ("bedrock-speech".to_owned(), "polly.neural")
+            }
+            (ProviderFamily::Bedrock, CatalogOperation::Transcription) => {
+                ("bedrock-transcription".to_owned(), "transcribe.standard")
+            }
+            _ => (key.to_owned(), "model"),
+        };
+        let mut names: Vec<(String, &str)> = Vec::new();
+        for operation in &operations {
+            let deployment = deployment_of(*operation);
+            if !names.contains(&deployment) {
+                names.push(deployment);
+            }
+        }
+        for (name, model) in names {
+            deployments.push(json!({
+            "name":name, "model":model, "location":null, "adapter_instance_key":key,
+            "capabilities": operations.iter().filter(|operation| deployment_of(**operation).0 == name).map(|operation| {
                 let mut capability = json!({
                     "operation":operation.as_str(),"max_input_bytes":4096,"max_output_tokens":32,
                     "max_tokens_per_byte":1,"tokenizer":"configured","reservation_ttl_seconds":17,
@@ -507,16 +526,18 @@ async fn database_accepts_every_supported_family_and_operation() {
                 capability
             }).collect::<Vec<_>>()
         }));
+        }
         for operation in operations {
+            let deployment = deployment_of(operation).0;
             prices.push(json!({
-                "deployment":key, "operation":operation.as_str(),
+                "deployment":deployment, "operation":operation.as_str(),
                 "input_minor_per_token":3, "output_minor_per_token":7,
                 "cached_input_minor_per_token":cached, "reasoning_minor_per_token":reasoning,
                 "other_minor_per_token":other, "currency":"USD", "source":"test",
                 "source_version":"matrix", "confidence":"known"
             }));
             routes.push(json!({
-                "alias":key, "operation":operation.as_str(), "deployment":key
+                "alias":key, "operation":operation.as_str(), "deployment":deployment
             }));
         }
     }

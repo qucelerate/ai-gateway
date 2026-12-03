@@ -385,6 +385,8 @@ mod tests {
             ),
             sts_endpoint: None,
             s3_base_url: None,
+            polly_base_url: None,
+            transcribe_base_url: None,
             request_timeout: TIMEOUT,
             connect_timeout: TIMEOUT,
             max_response_bytes: 1 << 20,
@@ -397,6 +399,12 @@ mod tests {
                 "amazon.nova-micro-v1:0",
                 "anthropic.claude-3-haiku-20240307-v1:0",
                 "anthropic.claude-sonnet-4-6",
+                // Amazon's speech models, served by the connection (D-038).
+                "polly.generative",
+                "polly.long-form",
+                "polly.neural",
+                "polly.standard",
+                "transcribe.standard",
                 "us.anthropic.claude-3-haiku-20240307-v1:0"
             ]
         );

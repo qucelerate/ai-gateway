@@ -28,6 +28,8 @@ use crate::{
 };
 
 mod batch;
+mod sonic;
+mod speech;
 
 const PROVIDER: &str = "bedrock";
 const MAX_ERROR_BODY: usize = 16 * 1024;
@@ -78,6 +80,10 @@ fn crc32(data: &[u8]) -> u32 {
 
 pub(crate) struct BedrockAdapter {
     client: Client,
+    /// HTTP/2 only and without a read timeout, for bidirectional streams
+    /// (Nova Sonic, D-039): a quiet stretch of a voice session is not a
+    /// failure, and the session's own longest duration bounds it.
+    bidi_client: Client,
     base_url: Url,
     control_base_url: Url,
     region: String,
@@ -85,6 +91,10 @@ pub(crate) struct BedrockAdapter {
     /// S3 for batch staging, path-style; `None` for the bucket's regional
     /// endpoint.
     s3_base_url: Option<Url>,
+    /// Amazon Polly and Amazon Transcribe, the connection's speech and
+    /// transcription (D-038; `speech`).
+    polly_base_url: Url,
+    transcribe_base_url: Url,
     max_response_bytes: usize,
     request_timeout: Duration,
     idle_read_timeout: Duration,
@@ -120,8 +130,38 @@ impl BedrockAdapter {
             .read_timeout(config.request_timeout)
             .build()
             .map_err(|_| internal_error())?;
+        let bidi_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(config.connect_timeout)
+            .http2_prior_knowledge()
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(20))
+            .http2_keep_alive_while_idle(true)
+            .build()
+            .map_err(|_| internal_error())?;
+        let endpoint = |configured: &Option<String>, default: String| {
+            Url::parse(&format!(
+                "{}/",
+                configured
+                    .as_deref()
+                    .unwrap_or(&default)
+                    .trim_end_matches('/')
+            ))
+            .map_err(|_| protocol_error())
+        };
+        let polly_base_url = endpoint(
+            &config.polly_base_url,
+            format!("https://polly.{}.amazonaws.com", config.region),
+        )?;
+        let transcribe_base_url = endpoint(
+            &config.transcribe_base_url,
+            format!("https://transcribe.{}.amazonaws.com", config.region),
+        )?;
         Ok(Self {
             client,
+            bidi_client,
+            polly_base_url,
+            transcribe_base_url,
             base_url,
             control_base_url,
             region: config.region.clone(),
@@ -177,8 +217,13 @@ impl BedrockAdapter {
                                                             "format": image.media_type().format(),
                                                             "source": {"bytes": image.base64()},
                             }})),
-                            // Refused before the body is built (`validate_chat_request`).
-                            ContentPart::Audio(_) => None,
+                            // Audio (D-038) as Converse's `audio` block,
+                            // which Nova 2 Omni hears; a model that does not
+                            // refuses the request.
+                            ContentPart::Audio(audio) => Some(json!({"audio": {
+                                "format": audio.format().as_str(),
+                                "source": {"bytes": audio.base64()},
+                            }})),
                         })
                         .collect();
                     messages.push(json!({"role": "user", "content": content}))
@@ -368,10 +413,10 @@ impl BedrockAdapter {
 impl InferenceProviderAdapter for BedrockAdapter {
     fn validate_chat_request(
         &self,
-        _context: &InferenceContext,
+        context: &InferenceContext,
         request: &ChatRequest,
     ) -> Result<(), ProviderError> {
-        validate_chat_request(request)
+        validate_model_request(context.deployment.model(), request)
     }
 
     async fn chat(
@@ -381,6 +426,7 @@ impl InferenceProviderAdapter for BedrockAdapter {
     ) -> Result<ChatResponse, ProviderError> {
         let model = context.deployment.model().to_owned();
         let url = self.endpoint(&model, "converse")?;
+        validate_model_request(&model, &request)?;
         let body =
             serde_json::to_vec(&self.request_body(&request)?).map_err(|_| internal_error())?;
         let response = send_with_timeout(
@@ -409,6 +455,7 @@ impl InferenceProviderAdapter for BedrockAdapter {
     ) -> Result<ChatEventStream, ProviderError> {
         let model = context.deployment.model().to_owned();
         let url = self.endpoint(&model, "converse-stream")?;
+        validate_model_request(&model, &request)?;
         let body =
             serde_json::to_vec(&self.request_body(&request)?).map_err(|_| internal_error())?;
         let response = send_with_timeout(
@@ -532,6 +579,16 @@ impl InferenceProviderAdapter for BedrockAdapter {
         super::images::bedrock_body(context.deployment.model(), request).map(drop)
     }
 
+    /// A realtime session on Amazon Nova Sonic (D-039), through
+    /// `InvokeModelWithBidirectionalStream`, translated to OpenAI's GA
+    /// Realtime events.
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<super::realtime::RealtimeConnection, ProviderError> {
+        sonic::connect(self, &context).await
+    }
+
     async fn generate_images(
         &self,
         context: InferenceContext,
@@ -550,6 +607,37 @@ impl InferenceProviderAdapter for BedrockAdapter {
         images::parse_bedrock(call.value, call.request_id, &model, request.n)
     }
 
+    /// Speech from Amazon Polly (D-038; [`speech`]): the deployment's model
+    /// names the engine.
+    async fn speak(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::SpeechRequest,
+    ) -> Result<crate::domain::inference::SpeechResponse, ProviderError> {
+        let model = context.deployment.model();
+        match crate::domain::aws_audio::AwsSpeechModel::of(model) {
+            Some(crate::domain::aws_audio::AwsSpeechModel::Polly(engine)) => {
+                self.polly_speak(engine, model, &request).await
+            }
+            _ => Err(super::audio::unsupported()),
+        }
+    }
+
+    /// A transcript from Amazon Transcribe (`TranscribeAudio`; D-038; [`speech`]).
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        let model = context.deployment.model();
+        match crate::domain::aws_audio::AwsSpeechModel::of(model) {
+            Some(crate::domain::aws_audio::AwsSpeechModel::Transcribe) => {
+                self.transcribe_audio(model, &request).await
+            }
+            _ => Err(super::audio::unsupported()),
+        }
+    }
+
     /// Foundation models, then the system-defined cross-region inference
     /// profiles, whose identifiers a deployment may name instead, then the
     /// account's own resources by ARN (see [`OWN_RESOURCES`]). A foundation model
@@ -559,7 +647,9 @@ impl InferenceProviderAdapter for BedrockAdapter {
     ///
     /// Each model then carries what `GetFoundationModelAvailability` says
     /// about its foundation model (a profile's, for a profile), when the
-    /// check could be made: see [`Self::entitlements`].
+    /// check could be made: see [`Self::entitlements`]. Amazon Polly and
+    /// Transcribe follow ([`speech::push_speech_models`]): not Bedrock's,
+    /// but served with the connection's region and credentials (D-038).
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
         self.listing(true).await
     }
@@ -583,6 +673,12 @@ impl InferenceProviderAdapter for BedrockAdapter {
 
     fn probes_need_entitlement(&self) -> bool {
         true
+    }
+
+    /// Amazon's speech models are not Bedrock's: no `Converse` reaches them,
+    /// and a call to them costs (D-038).
+    fn probes_model(&self, model: &str) -> bool {
+        crate::domain::aws_audio::AwsSpeechModel::of(model).is_none()
     }
 
     /// An embedding model takes no `Converse`, so it is probed with one
@@ -696,6 +792,7 @@ impl BedrockAdapter {
                         self.own_resources(resources, &mut models, &mut bases)
                             .await?;
                     }
+                    speech::push_speech_models(&mut models, &self.region)?;
                     if !check {
                         return Ok(models.finish());
                     }
@@ -1641,18 +1738,39 @@ fn finish_reason_of(reason: &str) -> FinishReason {
 }
 
 /// Whether a batch job can take `request` as a line: what `Converse` takes.
+/// A batch line is a single request's check, but carries no audio: batch
+/// jobs are not where a clip is heard (D-038).
 pub(crate) fn validate_batch_line(request: &ChatRequest) -> Result<(), ProviderError> {
-    validate_chat_request(request)
-}
-
-fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
-    // Converse hears no audio (D-038): a request carrying a clip is refused
-    // before it is sent, never sent without it.
     if request.uses_audio() {
         return Err(ProviderError::not_sent(
             ProviderErrorCategory::UnsupportedFeature,
         ));
     }
+    validate_chat_request(request)
+}
+
+/// A request for `model`: Converse's audio block is heard only by the
+/// models known to hear it (Nova 2 Omni; `catalog::takes_audio_input`), so
+/// audio for another is refused before it is sent, never sent without it
+/// (D-038).
+pub(crate) fn validate_model_request(
+    model: &str,
+    request: &ChatRequest,
+) -> Result<(), ProviderError> {
+    if request.uses_audio()
+        && !crate::domain::catalog::takes_audio_input(
+            crate::domain::catalog::ProviderFamily::Bedrock,
+            model,
+        )
+    {
+        return Err(ProviderError::not_sent(
+            ProviderErrorCategory::UnsupportedFeature,
+        ));
+    }
+    validate_chat_request(request)
+}
+
+fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
     let mut system_seen = false;
     for (index, message) in request.messages.iter().enumerate() {
         match message.role {
@@ -2302,9 +2420,13 @@ fn category_for_exception_type(value: &str) -> Option<ProviderErrorCategory> {
         "validationException" | "resourceNotFoundException" => {
             Some(ProviderErrorCategory::InvalidRequest)
         }
-        "throttlingException" | "serviceQuotaExceededException" => {
+        // Amazon Transcribe's (`TranscribeAudio`, D-038): a bad request,
+        // too many requests, its own failure.
+        "badRequestException" => Some(ProviderErrorCategory::InvalidRequest),
+        "throttlingException" | "serviceQuotaExceededException" | "limitExceededException" => {
             Some(ProviderErrorCategory::RateLimited)
         }
+        "internalFailureException" => Some(ProviderErrorCategory::Unavailable),
         "modelTimeoutException" => Some(ProviderErrorCategory::Timeout),
         "modelNotReadyException" | "serviceUnavailableException" | "internalServerException" => {
             Some(ProviderErrorCategory::Unavailable)
@@ -2381,13 +2503,6 @@ fn stream_exception_error(
 }
 
 #[cfg(test)]
-pub(crate) fn validate_audio_for_tests(
-    request: &crate::domain::inference::ChatRequest,
-) -> Result<(), ProviderError> {
-    validate_chat_request(request)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::inference::{
@@ -2416,6 +2531,8 @@ mod tests {
             credentials: crate::aws_credentials::AwsCredentialSource::fixed(test_keys()),
             sts_endpoint: None,
             s3_base_url: None,
+            polly_base_url: None,
+            transcribe_base_url: None,
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),
             max_response_bytes: 1024 * 1024,
@@ -3521,9 +3638,12 @@ mod tests {
         None
     }
 
+    /// The listed Bedrock models' entitlements; Amazon's speech models,
+    /// listed after them and never checked, are left out.
     fn entitlements(models: &[DiscoveredModel]) -> Vec<(&str, Option<Entitlement>)> {
         models
             .iter()
+            .filter(|model| crate::domain::aws_audio::AwsSpeechModel::of(&model.model).is_none())
             .map(|model| (model.model.as_str(), model.entitlement))
             .collect()
     }
@@ -3955,7 +4075,11 @@ mod tests {
             .list_models()
             .await
             .unwrap();
-        assert_eq!(models.len(), 5);
+        // Five Bedrock models and Amazon's speech models.
+        assert_eq!(
+            models.len(),
+            5 + crate::domain::aws_audio::AWS_SPEECH_MODELS.len()
+        );
         assert!(models.iter().all(|model| model.entitlement.is_none()));
         // The first refusal ends the checks.
         let checks = seen
@@ -4184,7 +4308,11 @@ mod tests {
             .check_access()
             .await
             .unwrap();
-        assert_eq!(models.len(), 5);
+        // Five Bedrock models and Amazon's speech models.
+        assert_eq!(
+            models.len(),
+            5 + crate::domain::aws_audio::AWS_SPEECH_MODELS.len()
+        );
         assert!(models.iter().all(|model| model.entitlement.is_none()));
         assert!(
             !seen

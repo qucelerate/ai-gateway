@@ -786,8 +786,10 @@ impl<'de> Deserialize<'de> for AudioInput {
     }
 }
 
-/// The clip's format and duration in ms, if its structure is whole. The
-/// reservation is bounded by this duration, so a file must not be able to
+/// The clip's format and duration in ms, if its structure is whole. MP4
+/// AAC and WebM Opus are counted frame by frame (their timestamps can only
+/// lengthen that), and other codecs, or tracks that cannot be read, are
+/// bounded by size. The reservation is bounded by this duration, so a file must not be able to
 /// claim less audio than it carries: PCM is measured from its bytes, MP3
 /// and Ogg are counted frame by frame or packet by packet, and where a
 /// header could lie about compressed audio the bound is at least the size
@@ -1321,7 +1323,8 @@ fn opus_samples(head: &[u8]) -> Option<u64> {
 }
 
 /// An MP4 (or M4A): `ftyp` first, then top-level boxes filling the file,
-/// among them `moov` and `mdat`. Bounded by size.
+/// among them `moov` and `mdat`. Its audio track's frames are counted
+/// ([`mp4_track_duration_ms`]), else it is bounded by size.
 fn mp4_duration(data: &[u8]) -> Option<(u64, DurationSource)> {
     let mut at = 0;
     let (mut moov, mut mdat) = (false, false);
@@ -1339,8 +1342,445 @@ fn mp4_duration(data: &[u8]) -> Option<(u64, DurationSource)> {
         mdat |= kind == b"mdat";
         at = at.checked_add(length)?;
     }
-    (at == data.len() && moov && mdat)
-        .then(|| (size_bound_ms(data.len()), DurationSource::SizeBound))
+    if at != data.len() || !moov || !mdat {
+        return None;
+    }
+    Some(match mp4_track_duration_ms(data) {
+        Some(duration) => (duration, DurationSource::Container),
+        None => (size_bound_ms(data.len()), DurationSource::SizeBound),
+    })
+}
+
+/// The children of the box whose body is `data[start..end]`: each child's
+/// type and body range, read as they are iterated (nothing is collected,
+/// so a file of millions of tiny boxes costs no memory). Stops at a
+/// malformed box.
+fn mp4_children(data: &[u8], start: usize, end: usize) -> Mp4Children<'_> {
+    Mp4Children {
+        data,
+        at: start,
+        end,
+    }
+}
+
+struct Mp4Children<'a> {
+    data: &'a [u8],
+    at: usize,
+    end: usize,
+}
+
+impl Iterator for Mp4Children<'_> {
+    type Item = ([u8; 4], usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (data, at, end) = (self.data, self.at, self.end);
+        // Whatever follows is not read again.
+        self.at = end;
+        if at.checked_add(8)? > end {
+            return None;
+        }
+        let (header, length) = match be32(data, at)? {
+            0 => (8, end - at),
+            1 => (16, usize::try_from(be64(data, at + 8)?).ok()?),
+            size => (8, usize::try_from(size).ok()?),
+        };
+        let stop = at.checked_add(length)?;
+        if length < header || stop > end {
+            return None;
+        }
+        let mut kind = [0; 4];
+        kind.copy_from_slice(data.get(at + 4..at + 8)?);
+        self.at = stop;
+        Some((kind, at + header, stop))
+    }
+}
+
+/// The first child of `kind` in a box body.
+fn mp4_child(data: &[u8], (start, end): (usize, usize), kind: &[u8; 4]) -> Option<(usize, usize)> {
+    mp4_children(data, start, end)
+        .find(|(child, _, _)| child == kind)
+        .map(|(_, start, end)| (start, end))
+}
+
+/// The most tracks (`trak`, `trex`) and fragments (`moof`) an MP4 is read
+/// for: past them, the size bound applies, so a hostile file cannot make
+/// the walk long.
+const MP4_MAX_TRACKS: usize = 64;
+const MP4_MAX_FRAGMENTS: usize = 100_000;
+
+/// The samples an AAC access unit (an MP4 sample) decodes to at its core
+/// rate: 1024 (an HE-AAC frame is 2048 at twice that rate, the same time; a
+/// 960-sample frame is taken as 1024, never less).
+const AAC_FRAME_SAMPLES: u128 = 1024;
+
+/// An MP4 audio track as its `moov` describes it.
+struct Mp4Track {
+    id: u32,
+    /// The AAC core sample rate.
+    rate: u32,
+    timescale: u32,
+    /// The `mdhd` duration, in `timescale` units.
+    header: u64,
+    /// The sample-table durations (`stts`) in `timescale` units, then any
+    /// fragments' runs (`trun`).
+    units: u128,
+    /// The samples: the most of `stsz` and `stts`, then the fragments'.
+    samples: u128,
+    /// The `trex` default sample duration, for fragments.
+    default: u32,
+}
+
+/// The duration of an MP4's longest audio track, from what a decoder
+/// decodes: its AAC frames (the samples of its sample table, `stsz` or
+/// `stts`, and of its fragments' runs, `trun`), each 1024 samples at the
+/// core rate of its `esds` AudioSpecificConfig. The timing tables (`stts`,
+/// `trun`, `mdhd`) can only lengthen that, never shorten it: a decoder makes
+/// audio from the frames, not from their timestamps. `None`, so the size
+/// bound applies, where a track's codec is not AAC (or cannot be read), no
+/// audio track has samples, or the file has more tracks or fragments than
+/// [`MP4_MAX_TRACKS`] and [`MP4_MAX_FRAGMENTS`].
+fn mp4_track_duration_ms(data: &[u8]) -> Option<u64> {
+    let top = || mp4_children(data, 0, data.len());
+    let (_, moov_start, moov_end) = top().find(|(kind, _, _)| kind == b"moov")?;
+    let moov = || mp4_children(data, moov_start, moov_end);
+    let mut trex = Vec::new();
+    if let Some((_, start, end)) = moov().find(|(kind, _, _)| kind == b"mvex") {
+        for (kind, start, _) in mp4_children(data, start, end) {
+            if &kind == b"trex" {
+                if trex.len() == MP4_MAX_TRACKS {
+                    return None;
+                }
+                trex.push((be32(data, start + 4)?, be32(data, start + 12)?));
+            }
+        }
+    }
+    let mut tracks = Vec::new();
+    let traks = moov().filter(|(kind, _, _)| kind == b"trak");
+    for (index, (_, start, end)) in traks.enumerate() {
+        if index == MP4_MAX_TRACKS {
+            return None;
+        }
+        if let Some(track) = mp4_audio_track(data, (start, end), &trex)? {
+            tracks.push(track);
+        }
+    }
+    // Every fragment is walked once, its runs added to their track.
+    let moofs = top().filter(|(kind, _, _)| kind == b"moof");
+    for (index, (_, start, end)) in moofs.enumerate() {
+        if index == MP4_MAX_FRAGMENTS {
+            return None;
+        }
+        for (kind, start, end) in mp4_children(data, start, end) {
+            if &kind == b"traf" {
+                mp4_fragment_runs(data, (start, end), &mut tracks)?;
+            }
+        }
+    }
+    let mut longest = 0;
+    for track in &tracks {
+        let content = track
+            .samples
+            .checked_mul(AAC_FRAME_SAMPLES * 1000)?
+            .div_ceil(u128::from(track.rate));
+        let timed = match track.timescale {
+            0 => 0,
+            timescale => track
+                .units
+                .max(u128::from(track.header))
+                .checked_mul(1000)?
+                .div_ceil(u128::from(timescale)),
+        };
+        longest = longest.max(content.max(timed));
+    }
+    (longest > 0).then(|| u64::try_from(longest).unwrap_or(u64::MAX))
+}
+
+/// The MP4 sample entries that are not audio: video, text and subtitles,
+/// metadata and timecodes. A track with any other entry may be decoded as
+/// audio (a decoder goes by the entry, not the handler), so it is taken as
+/// audio.
+const MP4_NOT_AUDIO: [&[u8; 4]; 47] = [
+    // Video.
+    b"avc1", b"avc2", b"avc3", b"avc4", b"hvc1", b"hev1", b"dvh1", b"dvhe", b"dva1", b"dvav",
+    b"vvc1", b"vvi1", b"mp4v", b"s263", b"h263", b"vp08", b"vp09", b"av01", b"jpeg", b"mjpa",
+    b"mjpb", b"mjp2", b"png ", b"apcn", b"apch", b"apcs", b"apco", b"ap4h", b"ap4x", b"encv",
+    b"resv", // Text and subtitles.
+    b"tx3g", b"text", b"wvtt", b"stpp", b"sbtt", b"stxt", b"c608", b"c708",
+    // Metadata and timecodes.
+    b"mett", b"metx", b"urim", b"tmcd", b"rtp ", b"srtp", b"camm", b"gpmd",
+];
+
+/// A `trak` that is audio (a `soun` handler, or any sample entry not in
+/// [`MP4_NOT_AUDIO`], whatever its handler): `Some(None)` for any other
+/// track, `None` for an audio track that cannot be read (one not AAC
+/// among them), so the size bound applies.
+fn mp4_audio_track(
+    data: &[u8],
+    trak: (usize, usize),
+    trex: &[(u32, u32)],
+) -> Option<Option<Mp4Track>> {
+    let Some(mdia) = mp4_child(data, trak, b"mdia") else {
+        return Some(None);
+    };
+    let stbl = mp4_child(data, mdia, b"minf").and_then(|minf| mp4_child(data, minf, b"stbl"));
+    let sound = mp4_child(data, mdia, b"hdlr")
+        .is_some_and(|hdlr| data.get(hdlr.0 + 8..hdlr.0 + 12) == Some(b"soun"));
+    // Each sample entry after the version, flags and count; entries that do
+    // not fill the box may hide one, so are taken as audio too.
+    let audio_entry = stbl
+        .and_then(|stbl| mp4_child(data, stbl, b"stsd"))
+        .is_some_and(|(stsd, stsd_end)| {
+            let mut filled = stsd.saturating_add(8);
+            let mut audio = false;
+            for (kind, _, stop) in mp4_children(data, stsd + 8, stsd_end) {
+                audio |= !MP4_NOT_AUDIO.contains(&&kind);
+                filled = stop;
+            }
+            audio || filled != stsd_end
+        });
+    if !sound && !audio_entry {
+        return Some(None);
+    }
+    let stbl = stbl?;
+    let rate = mp4_aac_rate(data, stbl)?;
+    let tkhd = mp4_child(data, trak, b"tkhd")?;
+    let id = match *data.get(tkhd.0)? {
+        0 => be32(data, tkhd.0 + 12)?,
+        _ => be32(data, tkhd.0 + 20)?,
+    };
+    let mdhd = mp4_child(data, mdia, b"mdhd")?;
+    let (timescale, header) = match *data.get(mdhd.0)? {
+        0 => (
+            be32(data, mdhd.0 + 12)?,
+            u64::from(be32(data, mdhd.0 + 16)?),
+        ),
+        _ => (be32(data, mdhd.0 + 20)?, be64(data, mdhd.0 + 24)?),
+    };
+    // A duration of all ones is unknown.
+    let header = if header == u64::from(u32::MAX) || header == u64::MAX {
+        0
+    } else {
+        header
+    };
+    let (mut units, mut timed_samples) = (0u128, 0u128);
+    if let Some((stts, stts_end)) = mp4_child(data, stbl, b"stts") {
+        let entries = usize::try_from(be32(data, stts + 4)?).ok()?;
+        if entries.checked_mul(8)?.checked_add(8)? > stts_end - stts {
+            return None;
+        }
+        for entry in 0..entries {
+            let at = stts + 8 + entry * 8;
+            let count = u128::from(be32(data, at)?);
+            timed_samples = timed_samples.checked_add(count)?;
+            units = units.checked_add(count * u128::from(be32(data, at + 4)?))?;
+        }
+    }
+    let samples = u128::from(mp4_sample_count(data, stbl)?).max(timed_samples);
+    let default = trex
+        .iter()
+        .find(|(track, _)| *track == id)
+        .map_or(0, |(_, duration)| *duration);
+    Some(Some(Mp4Track {
+        id,
+        rate,
+        timescale,
+        header,
+        units,
+        samples,
+        default,
+    }))
+}
+
+/// The samples a sample table's sizes (`stsz` or `stz2`) list, the table
+/// whole; zero where there is none (a fragmented file's `moov`).
+fn mp4_sample_count(data: &[u8], stbl: (usize, usize)) -> Option<u32> {
+    if let Some((stsz, end)) = mp4_child(data, stbl, b"stsz") {
+        let count = be32(data, stsz + 8)?;
+        let table = match be32(data, stsz + 4)? {
+            0 => usize::try_from(count).ok()?.checked_mul(4)?,
+            _ => 0,
+        };
+        return (table.checked_add(12)? <= end - stsz).then_some(count);
+    }
+    if let Some((stz2, end)) = mp4_child(data, stbl, b"stz2") {
+        let count = be32(data, stz2 + 8)?;
+        let bits = match *data.get(stz2 + 7)? {
+            bits @ (4 | 8 | 16) => bits,
+            _ => return None,
+        };
+        let table = usize::try_from(count)
+            .ok()?
+            .checked_mul(usize::from(bits))?
+            .div_ceil(8);
+        return (table.checked_add(12)? <= end - stz2).then_some(count);
+    }
+    Some(0)
+}
+
+/// Adds a track fragment's (`traf`) runs to its track, if that is an audio
+/// track: their samples, and their durations (each sample's, else the
+/// `tfhd` default, else the `trex` one). `None` where a run cannot be read.
+fn mp4_fragment_runs(data: &[u8], traf: (usize, usize), tracks: &mut [Mp4Track]) -> Option<()> {
+    let (tfhd, _) = mp4_child(data, traf, b"tfhd")?;
+    let flags = be32(data, tfhd)? & 0x00FF_FFFF;
+    let id = be32(data, tfhd + 4)?;
+    let Some(track) = tracks.iter_mut().find(|track| track.id == id) else {
+        return Some(());
+    };
+    let mut at = tfhd + 8;
+    if flags & 0x01 != 0 {
+        at += 8;
+    }
+    if flags & 0x02 != 0 {
+        at += 4;
+    }
+    let default = if flags & 0x08 != 0 {
+        be32(data, at)?
+    } else {
+        track.default
+    };
+    for (kind, start, end) in mp4_children(data, traf.0, traf.1) {
+        if &kind != b"trun" {
+            continue;
+        }
+        let flags = be32(data, start)? & 0x00FF_FFFF;
+        let count = usize::try_from(be32(data, start + 4)?).ok()?;
+        let mut at = start + 8;
+        if flags & 0x01 != 0 {
+            at += 4;
+        }
+        if flags & 0x04 != 0 {
+            at += 4;
+        }
+        let per_sample = [0x100, 0x200, 0x400, 0x800]
+            .iter()
+            .filter(|bit| flags & **bit != 0)
+            .count()
+            * 4;
+        if count.checked_mul(per_sample)?.checked_add(at)? > end {
+            return None;
+        }
+        track.samples = track.samples.checked_add(count as u128)?;
+        let units = if flags & 0x100 != 0 {
+            (0..count).try_fold(0u128, |units, sample| {
+                units.checked_add(u128::from(be32(data, at + sample * per_sample)?))
+            })?
+        } else {
+            (count as u128).checked_mul(u128::from(default))?
+        };
+        track.units = track.units.checked_add(units)?;
+    }
+    Some(())
+}
+
+/// The AAC core sample rate of a sample table's one sample entry: an
+/// `mp4a` whose `esds` names MPEG-4 or MPEG-2 AAC, with an
+/// AudioSpecificConfig of AAC Main, LC, SSR or LTP (or SBR or PS over one
+/// of them, whose first rate is the core one). `None` for anything else.
+fn mp4_aac_rate(data: &[u8], stbl: (usize, usize)) -> Option<u32> {
+    let (stsd, stsd_end) = mp4_child(data, stbl, b"stsd")?;
+    // Version and flags, then the entry count: one codec per track.
+    if be32(data, stsd + 4)? != 1 {
+        return None;
+    }
+    let (kind, start, end) = mp4_children(data, stsd + 8, stsd_end).next()?;
+    if &kind != b"mp4a" {
+        return None;
+    }
+    // An audio sample entry's fields, by version (QuickTime's 1 and 2 add
+    // 16 and 36 bytes), then its boxes.
+    let boxes = match be16(data, start + 8)? {
+        0 => start + 28,
+        1 => start + 44,
+        2 => start + 64,
+        _ => return None,
+    };
+    if boxes > end {
+        return None;
+    }
+    let (esds, esds_end) = mp4_child(data, (boxes, end), b"esds")?;
+    // Version and flags, then the ES descriptor: its ID, its flags and
+    // the optional fields they name, then the decoder configuration.
+    let (tag, es, es_end) = mp4_descriptor(data, esds + 4, esds_end)?;
+    let flags = *data.get(es + 2)?;
+    let mut at = es + 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*data.get(at)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let (config_tag, config, config_end) = mp4_descriptor(data, at, es_end)?;
+    // The object type, then 12 bytes of stream type, buffer and bitrates.
+    let object = *data.get(config)?;
+    let (info_tag, info, info_end) = mp4_descriptor(data, config + 13, config_end)?;
+    if tag != 0x03
+        || config_tag != 0x04
+        || !matches!(object, 0x40 | 0x66 | 0x67 | 0x68)
+        || info_tag != 0x05
+    {
+        return None;
+    }
+    aac_core_rate(data.get(info..info_end)?)
+}
+
+/// An MPEG-4 descriptor at `at`, inside `end`: its tag and body range.
+fn mp4_descriptor(data: &[u8], at: usize, end: usize) -> Option<(u8, usize, usize)> {
+    if at >= end {
+        return None;
+    }
+    let tag = *data.get(at)?;
+    let mut size = 0usize;
+    for length in 1..=4 {
+        let byte = *data.get(at + length)?;
+        size = size << 7 | usize::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            let start = at + length + 1;
+            let stop = start.checked_add(size)?;
+            return (stop <= end).then_some((tag, start, stop));
+        }
+    }
+    None
+}
+
+/// The sampling rates an AudioSpecificConfig's index names.
+const AAC_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+/// The core sample rate of an AAC AudioSpecificConfig (ISO 14496-3
+/// 1.6.2.1): its object type, then its rate (an index, or 24 bits). Under
+/// SBR or PS (object type 5 or 29) the first rate is the core's and the
+/// core's object type follows the output rate. `None` for other object
+/// types, and for rates past 96 kHz.
+fn aac_core_rate(config: &[u8]) -> Option<u32> {
+    let mut bit = 0usize;
+    let mut read = |bits: usize| -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..bits {
+            let byte = *config.get(bit / 8)?;
+            value = value << 1 | u32::from(byte >> (7 - bit % 8) & 1);
+            bit += 1;
+        }
+        Some(value)
+    };
+    let mut object = read(5)?;
+    let rate = match read(4)? {
+        15 => read(24)?,
+        index => *AAC_RATES.get(usize::try_from(index).ok()?)?,
+    };
+    if matches!(object, 5 | 29) {
+        let _channels = read(4)?;
+        if read(4)? == 15 {
+            read(24)?;
+        }
+        object = read(5)?;
+    }
+    (matches!(object, 1..=4) && (1..=96_000).contains(&rate)).then_some(rate)
 }
 
 /// An EBML element ID at `at` (its marker bit kept) and its length.
@@ -1375,9 +1815,9 @@ fn ebml_size(data: &[u8], at: usize) -> Option<(Option<u64>, usize)> {
 }
 
 /// A WebM: the EBML header, its children filling it and its DocType `webm`
-/// (or `matroska`), then a Segment to the end of the file. A recorder
-/// streams the Segment with an unknown size, so clusters are not walked:
-/// bounded by size.
+/// (or `matroska`), then a Segment to the end of the file (a recorder
+/// streams it with an unknown size). Its Opus packets are counted
+/// ([`webm_blocks_duration_ms`]), else it is bounded by size.
 fn webm_duration(data: &[u8]) -> Option<(u64, DurationSource)> {
     let (size, length) = ebml_size(data, 4)?;
     let mut at = 4 + length;
@@ -1415,7 +1855,358 @@ fn webm_duration(data: &[u8]) -> Option<(u64, DurationSource)> {
             return None;
         }
     }
-    Some((size_bound_ms(data.len()), DurationSource::SizeBound))
+    Some(
+        match webm_blocks_duration_ms(
+            data,
+            end + 4 + length,
+            size.and_then(|size| usize::try_from(size).ok()),
+        ) {
+            Some(duration) => (duration, DurationSource::Container),
+            None => (size_bound_ms(data.len()), DurationSource::SizeBound),
+        },
+    )
+}
+
+/// What a decoder takes for the last Matroska frame's length when no
+/// `BlockDuration` gives it: the longest Opus packet.
+const WEBM_LAST_FRAME_MS: u64 = 120;
+
+/// The most tracks (in `Tracks`, or named by blocks) a WebM is read for:
+/// past them, the size bound applies.
+const WEBM_MAX_TRACKS: usize = 64;
+
+/// The Matroska level-1 element IDs: one of them ends a Cluster of unknown
+/// size.
+const MATROSKA_LEVEL_1: [u32; 8] = [
+    0x1F43_B675, // Cluster
+    0x1C53_BB6B, // Cues
+    0x1254_C367, // Tags
+    0x1043_A770, // Chapters
+    0x1941_A469, // Attachments
+    0x1549_A966, // Info
+    0x1654_AE6B, // Tracks
+    0x114D_9B74, // SeekHead
+];
+
+/// A Matroska track as its `TrackEntry` describes it.
+struct WebmTrack {
+    number: u64,
+    audio: bool,
+    /// `A_OPUS`, its frames stored as they are (no `ContentEncodings`).
+    opus: bool,
+}
+
+/// What a WebM Segment's blocks hold, as they are walked.
+#[derive(Default)]
+struct WebmBlocks {
+    /// The latest block end, in ticks, and whether its length was given.
+    last: Option<(i128, bool)>,
+    /// Each track's samples at 48 kHz, its frames read as Opus packets;
+    /// `None` once one is not one.
+    samples: Vec<(u64, Option<u64>)>,
+}
+
+impl WebmBlocks {
+    /// A Block or SimpleBlock (`data[start..stop]`) in a Cluster at
+    /// `cluster` ticks, with its BlockGroup's `BlockDuration` if any: the
+    /// track number, a signed 16-bit timecode relative to the Cluster's,
+    /// the flags with its lacing, then its frames.
+    fn block(
+        &mut self,
+        data: &[u8],
+        cluster: i128,
+        (start, stop): (usize, usize),
+        duration: Option<u64>,
+    ) -> Option<()> {
+        let (track, track_length) = ebml_size(data, start)?;
+        let at = start + track_length;
+        let header = data.get(at..at + 3).filter(|_| at + 3 <= stop)?;
+        let relative = i16::from_be_bytes([header[0], header[1]]);
+        let time = cluster
+            .checked_add(i128::from(relative))?
+            .checked_add(i128::from(duration.unwrap_or(0)))?;
+        if self.last.is_none_or(|(latest, _)| time >= latest) {
+            self.last = Some((time, duration.is_some()));
+        }
+        let track = track?;
+        let samples = matroska_opus_samples(data, at + 3, stop, (header[2] >> 1) & 0x03);
+        match self.samples.iter().position(|(number, _)| *number == track) {
+            Some(index) => {
+                let total = &mut self.samples[index].1;
+                *total = total
+                    .zip(samples)
+                    .and_then(|(total, more)| total.checked_add(more));
+            }
+            None if self.samples.len() == WEBM_MAX_TRACKS => return None,
+            None => self.samples.push((track, samples)),
+        }
+        Some(())
+    }
+}
+
+/// The samples at 48 kHz of a Matroska block's frames
+/// (`data[at..stop]`), each read as an Opus packet from its TOC byte as
+/// the Ogg path reads them, with the block's lacing (none, Xiph, fixed or
+/// EBML). `None` where the lacing or a packet cannot be read.
+fn matroska_opus_samples(data: &[u8], mut at: usize, stop: usize, lacing: u8) -> Option<u64> {
+    if lacing == 0 {
+        return opus_samples(data.get(at..stop)?);
+    }
+    let count = usize::from(*data.get(at)?) + 1;
+    at += 1;
+    let mut sizes = Vec::with_capacity(count);
+    match lacing {
+        // Xiph: each size but the last as a run of 255s and a remainder.
+        1 => {
+            for _ in 1..count {
+                let mut size = 0usize;
+                loop {
+                    let byte = *data.get(at).filter(|_| at < stop)?;
+                    at += 1;
+                    size += usize::from(byte);
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        // EBML: the first size, then each one's difference from the last.
+        3 => {
+            let mut size = 0i128;
+            for index in 1..count {
+                let (value, length) = ebml_size(data, at)?;
+                let value = i128::from(value?);
+                at += length;
+                size = if index == 1 {
+                    value
+                } else {
+                    let bias = (1i128 << (7 * length - 1)) - 1;
+                    size.checked_add(value - bias)?
+                };
+                sizes.push(usize::try_from(size).ok()?);
+            }
+        }
+        // Fixed: the frames share the rest equally.
+        _ => {
+            let rest = stop.checked_sub(at)?;
+            if rest % count != 0 {
+                return None;
+            }
+            sizes.resize(count - 1, rest / count);
+        }
+    }
+    let laced = sizes
+        .iter()
+        .try_fold(0usize, |total, size| total.checked_add(*size))?;
+    sizes.push(stop.checked_sub(at)?.checked_sub(laced)?);
+    let mut samples = 0u64;
+    for size in sizes {
+        let end = at.checked_add(size)?;
+        samples = samples.checked_add(opus_samples(data.get(at..end)?)?)?;
+        at = end;
+    }
+    Some(samples)
+}
+
+/// A WebM Segment's duration, from what a decoder decodes: its Opus audio
+/// tracks' frames, each packet's samples read from its TOC byte. The
+/// timing (the end of the last block: Cluster `Timecode` plus the block's
+/// relative timecode, plus its `BlockDuration`, else
+/// [`WEBM_LAST_FRAME_MS`]; or the Info `Duration` if that is later, in
+/// `TimecodeScale` units) can only lengthen that, never shorten it. Clusters
+/// of unknown size, as a recorder streams them, end at the next level-1
+/// element. `None`, so the size bound applies, where the Segment cannot be
+/// walked, it has no audio track, an audio track is not Opus (or is
+/// encoded, or a frame is not an Opus packet), or it names more tracks
+/// than [`WEBM_MAX_TRACKS`].
+fn webm_blocks_duration_ms(data: &[u8], body: usize, size: Option<usize>) -> Option<u64> {
+    let end = match size {
+        Some(size) => body.checked_add(size)?.min(data.len()),
+        None => data.len(),
+    };
+    let element = |at: usize| -> Option<(u32, usize, Option<usize>)> {
+        let (id, id_length) = ebml_id(data, at)?;
+        let (size, size_length) = ebml_size(data, at + id_length)?;
+        let size = match size {
+            Some(size) => Some(usize::try_from(size).ok()?),
+            None => None,
+        };
+        Some((id, at + id_length + size_length, size))
+    };
+    // The children of an element of known size, each with its body range,
+    // read as they are iterated (nothing is collected); `None` for a child
+    // that cannot be read, after which the iteration ends.
+    let children = |start: usize, stop: usize| {
+        let mut at = start;
+        std::iter::from_fn(move || {
+            if at >= stop {
+                return None;
+            }
+            let child = element(at).and_then(|(id, start, size)| {
+                let child_stop = start.checked_add(size?)?;
+                (child_stop <= stop).then_some((id, start, child_stop))
+            });
+            at = child.map_or(stop, |(_, _, child_stop)| child_stop);
+            Some(child)
+        })
+    };
+    let uint = |start: usize, stop: usize| -> Option<u64> {
+        let bytes = data.get(start..stop)?;
+        (bytes.len() <= 8).then(|| {
+            bytes
+                .iter()
+                .fold(0, |value, &byte| value << 8 | u64::from(byte))
+        })
+    };
+    let mut scale: u64 = 1_000_000;
+    let mut header: Option<f64> = None;
+    let mut tracks: Vec<WebmTrack> = Vec::new();
+    let mut blocks = WebmBlocks::default();
+    let mut at = body;
+    while at < end {
+        let (id, start, size) = element(at)?;
+        match (id, size) {
+            (0x1F43_B675, size) => {
+                // A Cluster: its Timecode, then its blocks.
+                let stop = match size {
+                    Some(size) => start.checked_add(size)?.min(end),
+                    None => end,
+                };
+                let mut cluster: i128 = 0;
+                let mut inner = start;
+                while inner < stop {
+                    let (child, child_start, child_size) = element(inner)?;
+                    if size.is_none() && MATROSKA_LEVEL_1.contains(&child) {
+                        break;
+                    }
+                    let child_stop = child_start.checked_add(child_size?)?;
+                    if child_stop > stop {
+                        return None;
+                    }
+                    match child {
+                        0xE7 => cluster = i128::from(uint(child_start, child_stop)?),
+                        0xA3 => blocks.block(data, cluster, (child_start, child_stop), None)?,
+                        0xA0 => {
+                            let mut found = None;
+                            let mut duration = None;
+                            for child in children(child_start, child_stop) {
+                                let (id, start, stop) = child?;
+                                match id {
+                                    0xA1 => found = Some((start, stop)),
+                                    0x9B => duration = Some(uint(start, stop)?),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(block) = found {
+                                blocks.block(data, cluster, block, duration)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    inner = child_stop;
+                }
+                at = inner;
+            }
+            (0x1549_A966, Some(size)) => {
+                let stop = start.checked_add(size)?;
+                for child in children(start, stop.min(end)) {
+                    let (id, start, stop) = child?;
+                    match id {
+                        0x2AD7B1 => scale = uint(start, stop)?,
+                        0x4489 => {
+                            header = Some(match stop - start {
+                                4 => f64::from(f32::from_be_bytes(
+                                    data.get(start..stop)?.try_into().ok()?,
+                                )),
+                                8 => f64::from_be_bytes(data.get(start..stop)?.try_into().ok()?),
+                                _ => return None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                at = stop;
+            }
+            (0x1654_AE6B, Some(size)) => {
+                let stop = start.checked_add(size)?;
+                for child in children(start, stop.min(end)) {
+                    let (id, start, stop) = child?;
+                    if id != 0xAE {
+                        continue;
+                    }
+                    if tracks.len() == WEBM_MAX_TRACKS {
+                        return None;
+                    }
+                    let (mut number, mut kind, mut codec, mut encoded) = (0, 0, None, false);
+                    for child in children(start, stop) {
+                        let (id, start, stop) = child?;
+                        match id {
+                            0xD7 => number = uint(start, stop)?,
+                            0x83 => kind = uint(start, stop)?,
+                            0x86 => codec = data.get(start..stop),
+                            0x6D80 => encoded = true,
+                            _ => {}
+                        }
+                    }
+                    // A decoder takes an audio codec as audio, whatever
+                    // the track's type says.
+                    let audio_codec = codec.is_some_and(|codec| codec.starts_with(b"A_"));
+                    tracks.push(WebmTrack {
+                        number,
+                        audio: kind == 2 || audio_codec,
+                        opus: codec == Some(b"A_OPUS") && !encoded,
+                    });
+                }
+                at = stop;
+            }
+            (_, Some(size)) => at = start.checked_add(size)?,
+            // Only a Cluster may be of unknown size here.
+            (_, None) => return None,
+        }
+    }
+    // The longest Opus audio track; any other audio track is unreadable.
+    let mut samples: Option<u64> = None;
+    for track in tracks.iter().filter(|track| track.audio) {
+        if !track.opus {
+            return None;
+        }
+        let track_samples = match blocks
+            .samples
+            .iter()
+            .find(|(number, _)| *number == track.number)
+        {
+            Some((_, samples)) => (*samples)?,
+            None => 0,
+        };
+        samples = Some(samples.unwrap_or(0).max(track_samples));
+    }
+    let content = samples?.checked_mul(1000)?.div_ceil(48_000);
+    if scale == 0 {
+        return None;
+    }
+    let to_ms = |ticks: i128| -> Option<u64> {
+        u64::try_from(ticks.max(0).checked_mul(i128::from(scale))? / 1_000_000).ok()
+    };
+    let timed = match blocks.last {
+        Some((ticks, timed)) => {
+            Some(to_ms(ticks)?.checked_add(if timed { 0 } else { WEBM_LAST_FRAME_MS })?)
+        }
+        None => None,
+    };
+    let header = header
+        .filter(|ticks| ticks.is_finite() && *ticks >= 0.0 && *ticks < 1e15)
+        .and_then(|ticks| to_ms(ticks.ceil() as i128));
+    let timed = match (timed, header) {
+        // A Duration the blocks reach past is not trusted.
+        (Some(blocks), Some(header)) if header >= blocks.saturating_sub(WEBM_LAST_FRAME_MS) => {
+            header.max(blocks.saturating_sub(WEBM_LAST_FRAME_MS))
+        }
+        (Some(blocks), _) => blocks,
+        (None, header) => header.unwrap_or(0),
+    };
+    let duration = content.max(timed);
+    (duration > 0).then_some(duration)
 }
 
 #[cfg(test)]
@@ -2313,6 +3104,401 @@ mod audio_tests {
             (0x04, 1, vec![vec![0; 500]]),
         ]);
         assert_eq!(sniff_audio(&speex), sized(AudioFormat::Ogg, &speex));
+    }
+
+    /// Real files (ffmpeg, a 1.5 s 440 Hz tone at 16 kHz): AAC in M4A,
+    /// plain and fragmented (as Safari records), and Opus in WebM, with its
+    /// Duration and streamed without one (as Chrome records).
+    const M4A_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/audio/tone-1500ms.m4a");
+    const M4A_FRAGMENTED_FIXTURE: &[u8] =
+        include_bytes!("../../tests/fixtures/audio/tone-1500ms-fragmented.m4a");
+    const WEBM_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/audio/tone-1500ms.webm");
+    const WEBM_LIVE_FIXTURE: &[u8] =
+        include_bytes!("../../tests/fixtures/audio/tone-1500ms-live.webm");
+
+    #[test]
+    fn mp4_and_webm_durations_are_read_from_their_tracks() {
+        let duration = |data: &[u8]| sniff_audio(data).map(|(_, ms, source)| (ms, source));
+        // ffprobe: 1.500 s after the edit list; 25 AAC frames of 1024
+        // samples at 16 kHz, priming included, decode to 1.600 s, which is
+        // what is held and charged (the sample table's 1.564 s trims the
+        // last frame, which a decoder still decodes).
+        assert_eq!(duration(M4A_FIXTURE), Some((1_600, CONTAINER)));
+        assert_eq!(duration(M4A_FRAGMENTED_FIXTURE), Some((1_600, CONTAINER)));
+        // ffprobe: 1.508 s; 76 Opus packets of 20 ms.
+        assert_eq!(duration(WEBM_FIXTURE), Some((1_520, CONTAINER)));
+        // No Duration: the packets, and the last block's time and a frame.
+        let (ms, source) = duration(WEBM_LIVE_FIXTURE).unwrap();
+        assert_eq!(source, CONTAINER);
+        assert!((1_500..=1_650).contains(&ms), "{ms}");
+        // Each is far below its size bound at 16 kbit/s, which no longer
+        // overcharges.
+        assert!(size_bound_ms(M4A_FIXTURE.len()) > 2_900);
+    }
+
+    /// The offset of the first `needle` in `data`.
+    fn find(data: &[u8], needle: &[u8]) -> usize {
+        data.windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_header_cannot_shorten_the_audio_its_tables_carry() {
+        // An mdhd duration of zero, and every stts delta 1: the frames
+        // still decode to 1.6 s (a 60-minute file so made would have
+        // measured 10 s).
+        let mut lying = M4A_FIXTURE.to_vec();
+        let at = find(&lying, b"mdhd") + 4;
+        assert_eq!(lying[at], 0, "version 0 mdhd");
+        lying[at + 16..at + 20].copy_from_slice(&0u32.to_be_bytes());
+        let stts = find(&lying, b"stts") + 4;
+        let entries = be32(&lying, stts + 4).unwrap() as usize;
+        for entry in 0..entries {
+            let delta = stts + 8 + entry * 8 + 4;
+            lying[delta..delta + 4].copy_from_slice(&1u32.to_be_bytes());
+        }
+        assert_eq!(mp4_track_duration_ms(&lying), Some(1_600));
+        assert_eq!(sniff_audio(&lying).map(|(_, ms, _)| ms), Some(1_600));
+        // The same in a fragment's runs: each sample's duration 1.
+        let mut lying = M4A_FRAGMENTED_FIXTURE.to_vec();
+        let trun = find(&lying, b"trun") + 4;
+        let flags = be32(&lying, trun).unwrap() & 0x00FF_FFFF;
+        let count = be32(&lying, trun + 4).unwrap() as usize;
+        let mut at = trun + 8 + [0x01, 0x04].iter().filter(|bit| flags & **bit != 0).count() * 4;
+        let per_sample = [0x100, 0x200, 0x400, 0x800]
+            .iter()
+            .filter(|bit| flags & **bit != 0)
+            .count()
+            * 4;
+        assert!(flags & 0x100 != 0, "per-sample durations");
+        for _ in 0..count {
+            lying[at..at + 4].copy_from_slice(&1u32.to_be_bytes());
+            at += per_sample;
+        }
+        assert_eq!(mp4_track_duration_ms(&lying), Some(1_600));
+        // A WebM Duration of 1 ms: not trusted, as the blocks run past it
+        // (to 1.501 s and a last frame); the packets alone run 1.52 s.
+        let mut lying = WEBM_FIXTURE.to_vec();
+        let at = find(&lying, &[0x44, 0x89]);
+        let size = usize::from(lying[at + 2] & 0x7F);
+        let value: Vec<u8> = if size == 8 {
+            1.0f64.to_be_bytes().to_vec()
+        } else {
+            1.0f32.to_be_bytes().to_vec()
+        };
+        lying[at + 3..at + 3 + size].copy_from_slice(&value);
+        let (ms, source) = sniff_audio(&lying).map(|(_, ms, s)| (ms, s)).unwrap();
+        assert_eq!(source, CONTAINER);
+        assert!(ms >= 1_520, "{ms}");
+    }
+
+    /// A Matroska element: its ID, an 8-byte size, its body.
+    fn ebml(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut data = id.to_vec();
+        data.push(0x01);
+        data.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
+        data.extend_from_slice(body);
+        data
+    }
+
+    /// A WebM of one audio track of this codec and these SimpleBlocks
+    /// (each after its track number and timecode: the flags, then the
+    /// frames), in one Cluster at `timecode` with this `TimecodeScale`.
+    fn audio_webm(codec: &[u8], scale: u64, timecode: u64, blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = ebml(&[0x1A, 0x45, 0xDF, 0xA3], &ebml(&[0x42, 0x82], b"webm"));
+        let info = ebml(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml(&[0x2A, 0xD7, 0xB1], &scale.to_be_bytes()),
+        );
+        let entry = [
+            ebml(&[0xD7], &[1]),
+            ebml(&[0x83], &[2]),
+            ebml(&[0x86], codec),
+        ]
+        .concat();
+        let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &ebml(&[0xAE], &entry));
+        let mut cluster = ebml(&[0xE7], &timecode.to_be_bytes());
+        for block in blocks {
+            cluster.extend(ebml(&[0xA3], &[&[0x81, 0, 0][..], block].concat()));
+        }
+        let cluster = ebml(&[0x1F, 0x43, 0xB6, 0x75], &cluster);
+        data.extend(ebml(
+            &[0x18, 0x53, 0x80, 0x67],
+            &[info, tracks, cluster].concat(),
+        ));
+        data
+    }
+
+    /// An Opus packet of one 20 ms frame (configuration 1, code 0).
+    const OPUS_20MS: [u8; 2] = [0x08, 0x00];
+
+    #[test]
+    fn webm_timecodes_cannot_shorten_its_packets() {
+        // 500 blocks of 20 ms, every one at timecode 0: 10 s, not 120 ms.
+        let blocks = vec![[&[0x80][..], &OPUS_20MS].concat(); 500];
+        let data = audio_webm(b"A_OPUS", 1_000_000, 0, &blocks);
+        assert_eq!(
+            sniff_audio(&data).map(|(_, ms, s)| (ms, s)),
+            Some((10_000, CONTAINER))
+        );
+        // Laced: Xiph (3 frames), fixed (4), EBML (3, sizes 2, 3, 2), and
+        // a code-3 packet of three 20 ms frames.
+        let blocks = vec![
+            [&[0x82, 2, 2, 2][..], &OPUS_20MS, &OPUS_20MS, &OPUS_20MS].concat(),
+            [&[0x84, 3][..], &OPUS_20MS.repeat(4)].concat(),
+            [
+                &[0x86, 2, 0x82, 0xC0][..],
+                &OPUS_20MS,
+                &[0x08, 0, 0],
+                &OPUS_20MS,
+            ]
+            .concat(),
+            [0x80, 0x0B, 0x03].to_vec(),
+        ];
+        let data = audio_webm(b"A_OPUS", 1_000_000, 0, &blocks);
+        assert_eq!(sniff_audio(&data).map(|(_, ms, _)| ms), Some(260));
+        // Lacing that does not fill its block, or a packet that is not
+        // Opus, leaves only the size bound.
+        for block in [
+            [&[0x82, 2, 2, 9][..], &OPUS_20MS, &OPUS_20MS, &OPUS_20MS].concat(),
+            [&[0x84, 2][..], &OPUS_20MS.repeat(2)].concat(),
+            vec![0x80],
+            [0x80, 0x0B, 0x00].to_vec(),
+        ] {
+            let data = audio_webm(b"A_OPUS", 1_000_000, 0, &[block]);
+            assert_eq!(sniff_audio(&data), sized(AudioFormat::Webm, &data));
+        }
+        // Another codec's frames cannot be counted.
+        let data = audio_webm(b"A_VORBIS", 1_000_000, 0, &blocks);
+        assert_eq!(sniff_audio(&data), sized(AudioFormat::Webm, &data));
+        // An Opus track typed as video is still heard.
+        let blocks = vec![[&[0x80][..], &OPUS_20MS].concat(); 500];
+        let mut data = audio_webm(b"A_OPUS", 1_000_000, 0, &blocks);
+        let at = find(&data, &[0x83, 0x01, 0, 0, 0, 0, 0, 0, 0x01, 0x02]);
+        data[at + 9] = 1;
+        assert_eq!(sniff_audio(&data).map(|(_, ms, _)| ms), Some(10_000));
+    }
+
+    #[test]
+    fn webm_times_that_overflow_are_not_trusted() {
+        let block = [&[0x80][..], &OPUS_20MS].concat();
+        for (scale, timecode) in [
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 1 << 40),
+            (1 << 62, 1 << 62),
+        ] {
+            let data = audio_webm(b"A_OPUS", scale, timecode, std::slice::from_ref(&block));
+            assert_eq!(sniff_audio(&data), sized(AudioFormat::Webm, &data));
+        }
+        // A large time that fits lengthens the clip, past what is taken.
+        let data = audio_webm(b"A_OPUS", 1_000_000, 1 << 40, &[block]);
+        let (_, ms, _) = sniff_audio(&data).unwrap();
+        assert!(ms > MAX_AUDIO_MS, "{ms}");
+    }
+
+    /// The fixture M4A with these boxes added to its `moov` and these
+    /// top-level boxes after it.
+    fn grown_m4a(in_moov: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut data = M4A_FIXTURE.to_vec();
+        let moov = find(&data, b"moov") - 4;
+        let size = be32(&data, moov).unwrap() as usize;
+        let grown = u32::try_from(size + in_moov.len()).unwrap();
+        data[moov..moov + 4].copy_from_slice(&grown.to_be_bytes());
+        data.splice(moov + size..moov + size, in_moov.iter().copied());
+        data.extend_from_slice(after);
+        data
+    }
+
+    #[test]
+    fn mp4_walks_are_capped() {
+        let trak_at = find(M4A_FIXTURE, b"trak") - 4;
+        let trak = &M4A_FIXTURE[trak_at..trak_at + be32(M4A_FIXTURE, trak_at).unwrap() as usize];
+        // 64 audio tracks and 100,000 fragments, each naming one: read,
+        // once each.
+        let fragment = mp4_box(
+            b"moof",
+            &mp4_box(b"traf", &mp4_box(b"tfhd", &[0, 2, 0, 0, 0, 0, 0, 1])),
+        );
+        let data = grown_m4a(&trak.repeat(63), &fragment.repeat(MP4_MAX_FRAGMENTS));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            sniff_audio(&data).map(|(_, ms, s)| (ms, s)),
+            Some((1_600, CONTAINER))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // One more of either: the size bound.
+        let data = grown_m4a(&trak.repeat(64), &[]);
+        assert_eq!(sniff_audio(&data), sized(AudioFormat::Mp4, &data));
+        let data = grown_m4a(&[], &fragment.repeat(MP4_MAX_FRAGMENTS + 1));
+        assert_eq!(sniff_audio(&data), sized(AudioFormat::Mp4, &data));
+        // A track that is not AAC: the size bound.
+        let mut other = M4A_FIXTURE.to_vec();
+        let at = find(&other, b"mp4a");
+        other[at..at + 4].copy_from_slice(b"Opus");
+        assert_eq!(sniff_audio(&other), sized(AudioFormat::Mp4, &other));
+    }
+
+    /// The fixture's audio `trak`, its handler and its sample entry renamed.
+    fn renamed_trak(handler: &[u8; 4], entry: &[u8; 4]) -> Vec<u8> {
+        let at = find(M4A_FIXTURE, b"trak") - 4;
+        let mut trak = M4A_FIXTURE[at..at + be32(M4A_FIXTURE, at).unwrap() as usize].to_vec();
+        let hdlr = find(&trak, b"hdlr") + 4;
+        trak[hdlr + 8..hdlr + 12].copy_from_slice(handler);
+        let mp4a = find(&trak, b"mp4a");
+        trak[mp4a..mp4a + 4].copy_from_slice(entry);
+        trak
+    }
+
+    #[test]
+    fn every_track_a_decoder_could_hear_is_audio() {
+        // A second track whose handler is not `soun` but whose entry is
+        // audio a provider may decode (MP3, Opus, ALAC, AC-3, FLAC, an
+        // unknown one): it cannot be counted, so the size bound applies.
+        for entry in [b".mp3", b"Opus", b"alac", b"ac-3", b"fLaC", b"zzzz"] {
+            for handler in [b"meta", b"\0\0\0\0", b"vide"] {
+                let data = grown_m4a(&renamed_trak(handler, entry), &[]);
+                assert_eq!(
+                    sniff_audio(&data),
+                    sized(AudioFormat::Mp4, &data),
+                    "{handler:?} {entry:?}"
+                );
+            }
+        }
+        // An AAC track under another handler is counted like any other.
+        let data = grown_m4a(&renamed_trak(b"meta", b"mp4a"), &[]);
+        assert_eq!(
+            sniff_audio(&data).map(|(_, ms, s)| (ms, s)),
+            Some((1_600, CONTAINER))
+        );
+        // Video, text and metadata entries are not audio.
+        for entry in [b"avc1", b"tx3g", b"mett"] {
+            let data = grown_m4a(&renamed_trak(b"vide", entry), &[]);
+            assert_eq!(
+                sniff_audio(&data).map(|(_, ms, _)| ms),
+                Some(1_600),
+                "{entry:?}"
+            );
+        }
+        // Nor do sample entries that do not fill their box hide one.
+        let mut trak = renamed_trak(b"vide", b"avc1");
+        let stsd = find(&trak, b"stsd") - 4;
+        let size = be32(&trak, stsd).unwrap() as usize;
+        let entry = be32(&trak, stsd + 16).unwrap();
+        trak[stsd + 16..stsd + 20].copy_from_slice(&(entry - 1).to_be_bytes());
+        assert!(size > 16);
+        let data = grown_m4a(&trak, &[]);
+        assert_eq!(sniff_audio(&data), sized(AudioFormat::Mp4, &data));
+    }
+
+    #[test]
+    fn many_tiny_boxes_are_walked_without_collecting_them() {
+        // Three million empty top-level boxes, and as many in the moov: read
+        // in one pass each, nothing held per box.
+        let free = mp4_box(b"free", &[]);
+        let data = grown_m4a(&free.repeat(3_000_000), &free.repeat(3_000_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            sniff_audio(&data).map(|(_, ms, s)| (ms, s)),
+            Some((1_600, CONTAINER))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // A WebM Tracks of a million empty elements likewise.
+        let mut data = audio_webm(
+            b"A_OPUS",
+            1_000_000,
+            0,
+            &[[&[0x80][..], &OPUS_20MS].concat()],
+        );
+        let tracks = find(&data, &[0x16, 0x54, 0xAE, 0x6B]);
+        let padding = [0xEC, 0x80].repeat(1_000_000);
+        let size = u64::from_be_bytes([
+            0,
+            data[tracks + 5],
+            data[tracks + 6],
+            data[tracks + 7],
+            data[tracks + 8],
+            data[tracks + 9],
+            data[tracks + 10],
+            data[tracks + 11],
+        ]);
+        let grown = (size + padding.len() as u64).to_be_bytes();
+        data[tracks + 5..tracks + 12].copy_from_slice(&grown[1..]);
+        let body = tracks + 12 + usize::try_from(size).unwrap();
+        data.splice(body..body, padding.iter().copied());
+        let segment = find(&data, &[0x18, 0x53, 0x80, 0x67]);
+        let segment_size = (data.len() - segment - 12) as u64;
+        data[segment + 5..segment + 12].copy_from_slice(&segment_size.to_be_bytes()[1..]);
+        assert_eq!(
+            sniff_audio(&data).map(|(_, ms, s)| (ms, s)),
+            Some((120, CONTAINER))
+        );
+    }
+
+    #[test]
+    fn mangled_containers_never_panic_or_stall() {
+        let opus = audio_webm(
+            b"A_OPUS",
+            1_000_000,
+            0,
+            &[[&[0x82, 2, 2, 2][..], &OPUS_20MS.repeat(3)].concat()],
+        );
+        let seeds = [
+            M4A_FIXTURE,
+            M4A_FRAGMENTED_FIXTURE,
+            WEBM_FIXTURE,
+            WEBM_LIVE_FIXTURE,
+            &opus,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let started = std::time::Instant::now();
+        let probe = |data: &[u8]| {
+            let _ = sniff_audio(data);
+            let _ = mp4_track_duration_ms(data);
+            for body in [0, 4, 40] {
+                let _ = webm_blocks_duration_ms(data, body.min(data.len()), None);
+            }
+        };
+        for seed in seeds {
+            for cut in (0..seed.len()).step_by(7) {
+                probe(&seed[..cut]);
+            }
+            for _ in 0..2_000 {
+                let mut data = seed.to_vec();
+                for _ in 0..=random() % 8 {
+                    let at = (random() % data.len() as u64) as usize;
+                    data[at] = random() as u8;
+                }
+                if random() % 4 == 0 {
+                    data.truncate((random() % data.len() as u64) as usize);
+                }
+                probe(&data);
+            }
+        }
+        for _ in 0..2_000 {
+            let data: Vec<u8> = (0..random() % 512).map(|_| random() as u8).collect();
+            probe(&data);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unreadable_tracks_fall_back_to_the_size_bound() {
+        // The structure is whole, the tracks are not readable.
+        assert_eq!(sniff_audio(&m4a()), sized(AudioFormat::Mp4, &m4a()));
+        let streamed = webm(b"webm", false);
+        assert_eq!(sniff_audio(&streamed), sized(AudioFormat::Webm, &streamed));
+        // A truncated sample table is not trusted.
+        let mut cut = M4A_FIXTURE.to_vec();
+        let at = find(&cut, b"stts") + 8;
+        cut[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(sniff_audio(&cut), sized(AudioFormat::Mp4, &cut));
     }
 
     #[test]

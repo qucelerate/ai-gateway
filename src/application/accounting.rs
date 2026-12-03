@@ -1002,7 +1002,8 @@ impl AccountingService {
     /// The reservation of a transcription (D-038). Priced by the second
     /// (Whisper), it holds the clip's seconds, read from its container (or
     /// bounded by its size); priced by tokens, it holds the clip's audio
-    /// tokens at [`crate::domain::media::AUDIO_TOKENS_PER_SECOND`] and the prompt's tokens at the
+    /// tokens at [`crate::domain::media::AUDIO_TOKENS_PER_SECOND`] and the prompt's tokens (with
+    /// the instruction Gemini is sent, [`TranscriptionRequest::framing`]) at the
     /// route's tokens per byte, at the dearest input rate, and the
     /// transcript's tokens at [`TRANSCRIPT_TOKENS_PER_SECOND`] plus
     /// [`TRANSCRIPT_TOKEN_BASE`] in full: a transcription cannot be cut short.
@@ -1020,7 +1021,13 @@ impl AccountingService {
             .policy
             .tokenizer
             .upper_bound_embeddings(&EmbeddingRequest {
-                input: vec![prompt.to_owned()],
+                // A Gemini transcription is also sent the gateway's
+                // instruction (each attempt is planned for its own family).
+                input: if context.provider_family.as_deref() == Some("gemini") {
+                    vec![prompt.to_owned(), TranscriptionRequest::framing()]
+                } else {
+                    vec![prompt.to_owned()]
+                },
             })?
             .checked_add(request.audio.token_bound())
             .ok_or(AccountingServiceError::InputBoundExceeded)?;

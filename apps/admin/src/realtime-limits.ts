@@ -17,12 +17,19 @@ export const MAX_INPUT_TOKENS = 2_000_000;
 export const REALTIME_OUTPUT_TOKENS = 4096;
 
 /** The families whose adapters open realtime sessions: OpenAI's Realtime
- * events. Gemini Live speaks another protocol. */
-export const opensRealtime = (family: ProviderFamily | null) => family === 'openai' || family === 'azure-openai';
+ * events, passed through or translated from Gemini Live and Nova Sonic. */
+export const opensRealtime = (family: ProviderFamily | null) =>
+  family === 'openai' || family === 'azure-openai' || family === 'gemini' || family === 'bedrock';
 
 /** Whether `model` names a realtime model, as the gateway decides it
- * (`gpt-realtime*`, `gpt-4o*-realtime-preview*`). */
-export const isRealtimeModel = (model: string) => model.toLowerCase().includes('realtime');
+ * (`gpt-realtime*`, `gpt-4o*-realtime-preview*`, Gemini Live's
+ * `gemini-*-live*` and `*-native-audio*`, Amazon Nova Sonic). */
+export function isRealtimeModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('realtime')
+    || (lower.includes('gemini') && (lower.includes('-live') || lower.includes('native-audio')))
+    || (lower.includes('nova') && lower.includes('sonic'));
+}
 
 /** The operations whose capability takes function tools: chat, chat batches
  * and realtime sessions. */

@@ -2618,8 +2618,9 @@ mod tests {
 mod audio_tests {
     use crate::domain::inference::{ChatMessage, ChatRequest, ChatRole, ContentPart};
 
-    /// Neither Anthropic nor Bedrock hears audio (D-038): a request with a
-    /// clip is refused before it is sent, never sent without it.
+    /// Anthropic hears no audio (D-038): a request with a clip is refused
+    /// before it is sent, never sent without it. Bedrock hears it in chat
+    /// on the models that listen (Nova 2 Omni), never in a batch line.
     #[test]
     fn audio_is_refused_unsent() {
         let audio = crate::domain::media::AudioInput::new(
@@ -2640,7 +2641,21 @@ mod audio_tests {
             error.category(),
             crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
         );
-        let error = crate::provider::bedrock::validate_audio_for_tests(&request).unwrap_err();
+        let error = crate::provider::bedrock::validate_batch_line(&request).unwrap_err();
         assert!(error.was_not_sent());
+        // In chat, only a Bedrock model known to hear audio takes it.
+        let error = crate::provider::bedrock::validate_model_request(
+            "anthropic.claude-sonnet-4-6",
+            &request,
+        )
+        .unwrap_err();
+        assert!(error.was_not_sent());
+        assert!(
+            crate::provider::bedrock::validate_model_request(
+                "us.amazon.nova-2-omni-v1:0",
+                &request
+            )
+            .is_ok()
+        );
     }
 }

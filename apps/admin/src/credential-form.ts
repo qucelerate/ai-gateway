@@ -37,7 +37,10 @@ const awsRole: CredentialMode = {
   id: 'role',
   label: 'IAM role (recommended)',
   description: 'The gateway assumes a role in your AWS account for short-lived credentials. Its trust policy must allow the gateway with the external ID under Cloud trust.',
-  fields: [{ name: 'role_arn', label: 'Role ARN', pattern: /^arn:aws(-cn|-us-gov)?:iam::[0-9]{12}:role\/.+$/, example: 'arn:aws:iam::123456789012:role/gateway-bedrock' }],
+  fields: [
+    { name: 'role_arn', label: 'Role ARN', pattern: /^arn:aws(-cn|-us-gov)?:iam::[0-9]{12}:role\/.+$/, example: 'arn:aws:iam::123456789012:role/gateway-bedrock' },
+    { name: 'region', label: 'Region', optional: true, pattern: /^[a-z]{2,12}(-[a-z0-9]{1,12}){1,2}-[0-9]{1,12}$/, hint: 'Defaults to the gateway’s region. Set it, such as us-east-1, to call Bedrock, Polly and Transcribe in another region.' },
+  ],
 };
 const awsKeys: CredentialMode = {
   id: 'keys',

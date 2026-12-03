@@ -974,7 +974,7 @@
     "/api/inference/v1/audio/transcriptions": {
       "post": {
         "operationId": "audioTranscriptionsV1",
-        "description": "Text from an audio clip (D-038), sent as a `multipart/form-data` form and served with an `inference` key; OpenAI and Azure OpenAI deployments (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`). The body may be up to 26 MiB whatever the gateway's usual inference body limit. The clip's duration is read from its file: exactly for WAV, MP3, FLAC and Ogg, and bounded by its size at 16 kbit/s for MP4 and WebM. Where the route prices by the second (Whisper) the reservation holds its seconds, rounded up; where it prices by tokens, the clip's audio tokens at 64 a second and the prompt's at the route's tokens per byte, and the transcript's output tokens (32 a second plus 256, no more than the deployment's output cap) in full. Settlement charges the seconds or tokens the provider reports, else the seconds measured. A form outside the bounds is refused with `audio_request_invalid` (422, the detail says which), before anything is held.",
+        "description": "Text from an audio clip (D-038), sent as a `multipart/form-data` form and served with an `inference` key; OpenAI and Azure OpenAI deployments (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`), Gemini chat models (sent the clip with the gateway's fixed transcription instruction; `language` and `prompt` are passed as context, never as instructions) and Amazon Transcribe through a Bedrock connection (`transcribe.standard`, its synchronous `TranscribeAudio` API: every format above, half a second to an hour; without `language` it identifies the language). The body may be up to 26 MiB whatever the gateway's usual inference body limit. The clip's duration is read from its file: exactly for WAV, MP3, FLAC and Ogg, from the frames of MP4 AAC and WebM Opus, and bounded by its size at 16 kbit/s for other codecs or where those cannot be read. Where the route prices by the second (Whisper) the reservation holds its seconds, rounded up; where it prices by tokens, the clip's audio tokens at 64 a second and the prompt's at the route's tokens per byte, and the transcript's output tokens (32 a second plus 256, no more than the deployment's output cap) in full. Settlement charges the seconds or tokens the provider reports, else the seconds measured. A form outside the bounds is refused with `audio_request_invalid` (422, the detail says which); a request a deployment the route may reach cannot serve as asked (Amazon Transcribe given a `prompt`, a `temperature`, a language it does not transcribe, a clip under half a second or over an hour, or one whose duration the gateway can only bound by its size; a Gemini partner model or endpoint, or Gemini given an MP4 or WebM clip or one over 14 MB) with `audio_options_unsupported` (422), before anything is held.",
         "security": [
           {
             "gatewayApiKey": []
@@ -1012,7 +1012,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TranscriptionResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TranscriptionResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerboseTranscriptionResponse"
+                    }
+                  ]
                 },
                 "examples": {
                   "completed": {
@@ -1026,6 +1033,33 @@
                         "reasoning_tokens": null,
                         "other_tokens": null,
                         "audio_seconds": 3,
+                        "quality": "exact",
+                        "completeness": "complete"
+                      }
+                    }
+                  },
+                  "verbose": {
+                    "summary": "`response_format` `verbose_json`, from Amazon Transcribe",
+                    "value": {
+                      "task": "transcribe",
+                      "language": "en-US",
+                      "duration": 1.0,
+                      "text": "Hello, world.",
+                      "segments": [
+                        {
+                          "id": 0,
+                          "start": 0.1,
+                          "end": 0.9,
+                          "text": "Hello, world."
+                        }
+                      ],
+                      "usage": {
+                        "input_tokens": null,
+                        "output_tokens": null,
+                        "cached_input_tokens": null,
+                        "reasoning_tokens": null,
+                        "other_tokens": null,
+                        "audio_seconds": 1,
                         "quality": "exact",
                         "completeness": "complete"
                       }
@@ -1096,7 +1130,7 @@
     "/api/inference/v1/audio/speech": {
       "post": {
         "operationId": "audioSpeechV1",
-        "description": "Audio from text (D-038), served with an `inference` key; OpenAI and Azure OpenAI deployments (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) and Gemini speech models. The body is the audio in the format asked for, not streamed, and its usage is in `X-Gateway-Usage-*` headers. Where the route prices by the character (`tts-1`) the reservation holds the input's characters; where it prices by tokens, the input's and instructions' tokens at the route's tokens per byte and the audio's output tokens (16 a character plus 256, no more than the deployment's output cap) in full. Settlement charges the characters spoken or the tokens the provider reports. A body outside the bounds is refused with `audio_request_invalid` (422, the detail says which); a request a deployment cannot serve as asked (a Gemini deployment asked for a format other than `wav` or `pcm`, a `speed` or `instructions`) with `audio_options_unsupported` (422), before anything is held.",
+        "description": "Audio from text (D-038), served with an `inference` key; OpenAI and Azure OpenAI deployments (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`), Gemini speech models and Amazon Polly through a Bedrock connection (`polly.standard`, `polly.neural`, `polly.long-form`, `polly.generative`, priced by the character and settled on the characters Polly bills). The body is the audio in the format asked for, not streamed, and its usage is in `X-Gateway-Usage-*` headers. Where the route prices by the character (`tts-1`) the reservation holds the input's characters; where it prices by tokens, the input's and instructions' tokens at the route's tokens per byte and the audio's output tokens (16 a character plus 256, no more than the deployment's output cap) in full. Settlement charges the characters spoken or the tokens the provider reports. A body outside the bounds is refused with `audio_request_invalid` (422, the detail says which); a request a deployment cannot serve as asked (a Gemini deployment asked for a format other than `wav` or `pcm`, a `speed` or `instructions`; a Polly deployment asked for `aac` or `flac`, `instructions`, a `speed` outside 0.25 to 2, an OpenAI voice, or more than 3,000 characters) with `audio_options_unsupported` (422), before anything is held.",
         "security": [
           {
             "gatewayApiKey": []
@@ -1347,7 +1381,7 @@
     "/api/inference/v1/realtime": {
       "get": {
         "operationId": "realtimeV1",
-        "description": "Opens a realtime voice session (D-039): a WebSocket (an HTTP/1.1 upgrade, or an HTTP/2 extended CONNECT; HTTP/3 carries no WebSockets) relaying OpenAI Realtime events to an OpenAI or Azure OpenAI deployment. Authenticate with an `inference` key as a bearer, or, from a browser, with a client secret offered as the subprotocol `gateway-client-secret.<secret>` beside `realtime` (`model` may then be omitted; a secret for another alias is refused and stays unspent).\n\nThe session is one request against rate limits however many responses it has. Each response is held before it starts, at the route's output cap and the input the conversation holds (counted from the text and audio sent, at most the route's `max_input_tokens`), and settled at the usage its `response.done` reports; the next is held as soon as one settles. The gateway sets the session's `max_output_tokens` to the cap and refuses a `session.update` or `response.create` above it with an `error` event (`realtime_output_cap_exceeded`), as it does tools where the route takes none (`tools_unsupported`), an event that is not JSON (`realtime_event_invalid`) or one over 1 MiB (`realtime_event_too_large`); a refused event is not forwarded and the session goes on. When a budget or limit refuses the next response the client gets an `error` event with that problem code and a close with code 1008; the session ends with an `error` event (`realtime_session_expired`) and 1000 at the route's `max_session_seconds`, and with `provider_failure` and 1011 when the provider's socket fails. A response cut off by a disconnect settles as unknown and is reconciled. Traces keep transcripts and usage, never audio.\n\nBefore the upgrade, refusals are problems: not a WebSocket upgrade or no `model` (`realtime_request_invalid`, 400), no credential or a bad key (401), a spent, expired or mismatched client secret (`realtime_secret_invalid`, 401), an alias with no realtime route (`realtime_unsupported`, 404), and budgets, limits and provider failures as on every inference request.",
+        "description": "Opens a realtime voice session (D-039): a WebSocket (an HTTP/1.1 upgrade, or an HTTP/2 extended CONNECT; HTTP/3 carries no WebSockets) relaying OpenAI Realtime events to an OpenAI or Azure OpenAI deployment, or translating them to and from Gemini Live (Agent Platform or the Gemini API) or Amazon Nova Sonic on Bedrock. Translated sessions take PCM16 at 24 kHz, resampled for the provider, and refuse what the provider cannot honour (G.711, another voice, text-only output, a settings change once the conversation started, and on Nova Sonic manual turns) with an `error` event (`realtime_option_unsupported`) before anything is sent or charged. Authenticate with an `inference` key as a bearer, or, from a browser, with a client secret offered as the subprotocol `gateway-client-secret.<secret>` beside `realtime` (`model` may then be omitted; a secret for another alias is refused and stays unspent).\n\nThe session is one request against rate limits however many responses it has. Each response is held before it starts, at the route's output cap and the input the conversation holds (counted from the text and audio sent, at most the route's `max_input_tokens`), and settled at the usage its `response.done` reports; the next is held as soon as one settles. The gateway sets the session's `max_output_tokens` to the cap and refuses a `session.update` or `response.create` above it with an `error` event (`realtime_output_cap_exceeded`), as it does tools where the route takes none (`tools_unsupported`), an event that is not JSON (`realtime_event_invalid`) or one over 1 MiB (`realtime_event_too_large`); a refused event is not forwarded and the session goes on. When a budget or limit refuses the next response the client gets an `error` event with that problem code and a close with code 1008; the session ends with an `error` event (`realtime_session_expired`) and 1000 at the route's `max_session_seconds`, and with `provider_failure` and 1011 when the provider's socket fails. A response cut off by a disconnect settles as unknown and is reconciled. Traces keep transcripts and usage, never audio.\n\nBefore the upgrade, refusals are problems: not a WebSocket upgrade or no `model` (`realtime_request_invalid`, 400), no credential or a bad key (401), a spent, expired or mismatched client secret (`realtime_secret_invalid`, 401), an alias with no realtime route (`realtime_unsupported`, 404), and budgets, limits and provider failures as on every inference request.",
         "security": [
           {
             "gatewayApiKey": []
@@ -3190,7 +3224,7 @@
           "file": {
             "type": "string",
             "contentMediaType": "application/octet-stream",
-            "description": "The audio: FLAC, MP3, MP4 (M4A), Ogg, WAV or WebM, at most 25 MB, recognised by its bytes (its file name and part type are ignored)."
+            "description": "The audio: FLAC, MP3, MP4 (M4A), Ogg, WAV or WebM, at most 25 MB, recognised by its bytes (its file name and part type are ignored). Amazon Transcribe takes clips from half a second to an hour."
           },
           "model": {
             "type": "string",
@@ -3202,12 +3236,12 @@
             "minLength": 1,
             "maxLength": 16,
             "pattern": "^[A-Za-z0-9-]+$",
-            "description": "The language spoken, as an ISO-639-1 code such as `en`."
+            "description": "The language spoken, as an ISO-639-1 code such as `en`. Amazon Transcribe takes `en`, `es`, `fr`, `it`, `de`, `ja`, `pt`, `ko` and `zh` (`zh-CN`, `zh-TW`, `zh-HK`), a code with a region as its language (`en-GB` as `en`); without one it identifies the language."
           },
           "prompt": {
             "type": "string",
             "maxLength": 4096,
-            "description": "Text to guide the transcript's style or vocabulary; at most 4,096 characters."
+            "description": "Text to guide the transcript's style or vocabulary; at most 4,096 characters. Amazon Transcribe deployments refuse it."
           },
           "temperature": {
             "type": "number",
@@ -3218,10 +3252,11 @@
             "type": "string",
             "enum": [
               "json",
-              "text"
+              "text",
+              "verbose_json"
             ],
             "default": "json",
-            "description": "`json` returns the transcript and its usage; `text` the transcript alone, as `text/plain`."
+            "description": "`json` returns the transcript and its usage; `text` the transcript alone, as `text/plain`; `verbose_json` adds the language, the clip's duration where its container states it, and timed segments where the provider times them (Amazon Transcribe, a segment a sentence)."
           },
           "user": {
             "type": "string",
@@ -3240,6 +3275,80 @@
         "properties": {
           "text": {
             "type": "string"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Usage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "VerboseTranscriptionResponse": {
+        "type": "object",
+        "required": [
+          "task",
+          "language",
+          "text",
+          "usage"
+        ],
+        "properties": {
+          "task": {
+            "type": "string",
+            "enum": [
+              "transcribe"
+            ]
+          },
+          "language": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The language the provider identified (Amazon Transcribe, as a locale such as `en-US`), else the one asked for."
+          },
+          "duration": {
+            "type": "number",
+            "description": "The clip's seconds, where its container states them (left out for MP4 and WebM)."
+          },
+          "text": {
+            "type": "string"
+          },
+          "segments": {
+            "type": "array",
+            "description": "Timed segments, where the provider times them (Amazon Transcribe); left out otherwise.",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "start",
+                "end",
+                "text"
+              ],
+              "properties": {
+                "id": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "start": {
+                  "type": "number",
+                  "description": "Seconds from the clip's start."
+                },
+                "end": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "usage": {
             "oneOf": [
@@ -3277,18 +3386,18 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "A voice of the provider's (`alloy`, `nova` for OpenAI; `Kore`, `Puck` for Gemini)."
+            "description": "A voice of the provider's (`alloy`, `nova` for OpenAI; `Kore`, `Puck` for Gemini; a Polly voice ID such as `Joanna` or `Matthew` for Amazon Polly, which must be one the engine offers)."
           },
           "instructions": {
             "type": "string",
             "maxLength": 4096,
-            "description": "How to speak (`gpt-4o-mini-tts` only; Gemini deployments refuse it, say how to speak in `input` instead)."
+            "description": "How to speak (`gpt-4o-mini-tts` only; Gemini and Polly deployments refuse it, say how to speak in `input` instead)."
           },
           "speed": {
             "type": "number",
             "minimum": 0.25,
             "maximum": 4,
-            "description": "OpenAI only; Gemini deployments refuse it."
+            "description": "OpenAI, and Amazon Polly from 0.25 to 2 (sent as SSML prosody); Gemini deployments refuse it."
           },
           "response_format": {
             "type": "string",
@@ -3301,7 +3410,7 @@
               "pcm"
             ],
             "default": "mp3",
-            "description": "Gemini deployments return `wav` or `pcm` only (24 kHz 16-bit mono); `pcm` is raw samples, little-endian."
+            "description": "Gemini deployments return `wav` or `pcm` only (24 kHz 16-bit mono); `pcm` is raw samples, little-endian. Polly deployments return `mp3`, `opus` (Ogg), `wav` or `pcm` (24 kHz, resampled from Polly's 16 kHz)."
           },
           "user": {
             "type": "string",

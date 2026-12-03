@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod batch;
+mod live;
 mod partner;
 
 const PROVIDER: &str = "gemini";
@@ -1150,6 +1151,37 @@ impl InferenceProviderAdapter for GeminiAdapter {
         }
     }
 
+    /// A realtime session on Gemini Live (D-039), translated to OpenAI's
+    /// GA Realtime events.
+    async fn connect_realtime(
+        &self,
+        context: InferenceContext,
+    ) -> Result<super::realtime::RealtimeConnection, ProviderError> {
+        live::connect(self, &context).await
+    }
+
+    /// A transcript from a Gemini chat model (D-038), through
+    /// `generateContent`: the clip with the gateway's fixed instruction
+    /// (`audio::gemini_transcription_body`), priced by tokens as audio in
+    /// chat is. Partner models and endpoints are called for chat only.
+    async fn transcribe(
+        &self,
+        context: InferenceContext,
+        request: crate::domain::inference::TranscriptionRequest,
+    ) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+        use super::audio;
+        let model = context.deployment.model();
+        if model.contains('/') {
+            return Err(audio::unsupported());
+        }
+        let body = audio::gemini_transcription_body(&request)?;
+        let url = self.endpoint(model, "generateContent", false)?;
+        let value = self
+            .post_json_within(url, &body, self.max_response_bytes)
+            .await?;
+        parse_transcription(value, model)
+    }
+
     /// Speech from a Gemini speech model (D-038), through `generateContent`.
     async fn speak(
         &self,
@@ -1943,6 +1975,45 @@ fn parse_response(value: Value, model: String) -> Result<ChatResponse, ProviderE
     .map_err(|_| protocol_error())
 }
 
+/// A transcription's answer (D-038): the one candidate's text, trimmed (a
+/// candidate with no parts, for a clip with no speech, is an empty
+/// transcript), and its usage, audio tokens apart.
+fn parse_transcription(
+    value: Value,
+    model: &str,
+) -> Result<crate::domain::inference::TranscriptionResponse, ProviderError> {
+    let candidates = value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(protocol_error)?;
+    let [candidate] = candidates.as_slice() else {
+        return Err(protocol_error());
+    };
+    let text = if candidate
+        .get("content")
+        .and_then(|content| content.get("parts"))
+        .is_none()
+        && candidate.get("finishReason").and_then(Value::as_str) == Some("STOP")
+    {
+        String::new()
+    } else {
+        extract_text(candidate)?
+    };
+    let usage = parse_usage(value.get("usageMetadata").ok_or_else(protocol_error)?)?;
+    let usage = UsageSnapshot::final_(usage).map_err(|_| protocol_error())?;
+    let id = value
+        .get("responseId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    crate::domain::inference::TranscriptionResponse::new(
+        id,
+        model.to_owned(),
+        text.trim().to_owned(),
+        Some(usage),
+    )
+    .map_err(|_| protocol_error())
+}
+
 fn extract_text(candidate: &Value) -> Result<String, ProviderError> {
     let parts = candidate
         .get("content")
@@ -2525,6 +2596,39 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn a_transcription_answer_is_its_text_and_token_usage() {
+        let response = parse_transcription(
+            serde_json::json!({
+                "responseId": "r1",
+                "candidates": [{"content": {"role": "model", "parts": [{"text": " Guten Tag.\n"}]},
+                                "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 4,
+                    "totalTokenCount": 94,
+                    "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": 64},
+                                            {"modality": "TEXT", "tokenCount": 26}]}
+            }),
+            "gemini-2.5-flash",
+        )
+        .unwrap();
+        assert_eq!(response.text(), "Guten Tag.");
+        assert_eq!(response.provider_request_id(), Some("r1"));
+        let usage = response.usage().unwrap().usage();
+        assert_eq!(usage.output_tokens(), Some(TokenCounter::exact(4)));
+        // Silence: a candidate with no parts is an empty transcript.
+        let silent = parse_transcription(
+            serde_json::json!({
+                "candidates": [{"content": {"role": "model"}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 0,
+                                  "totalTokenCount": 40}
+            }),
+            "gemini-2.5-flash",
+        )
+        .unwrap();
+        assert_eq!(silent.text(), "");
+        assert!(parse_transcription(serde_json::json!({"candidates": []}), "m").is_err());
+    }
 
     fn config(base_url: String) -> GeminiConfig {
         GeminiConfig {

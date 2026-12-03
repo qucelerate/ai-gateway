@@ -1874,6 +1874,11 @@ pub async fn transcriptions(
             Ok(value) => value,
             Err(detail) => return audio_invalid(detail, path, &id),
         };
+    // What `verbose_json` states besides the provider's answer.
+    let language = request.language.clone();
+    let duration_ms = (request.audio.duration_source()
+        == crate::domain::media::DurationSource::Container)
+        .then(|| request.audio.duration_ms());
     match state
         .inference()
         .transcribe(&identity, &alias, request, &key, correlation(&id))
@@ -1883,6 +1888,14 @@ pub async fn transcriptions(
             let mut result = match format {
                 crate::domain::public_request::TranscriptFormat::Json => Json(
                     crate::domain::public_request::transcription_response(&response),
+                )
+                .into_response(),
+                crate::domain::public_request::TranscriptFormat::VerboseJson => Json(
+                    crate::domain::public_request::verbose_transcription_response(
+                        &response,
+                        language.as_deref(),
+                        duration_ms,
+                    ),
                 )
                 .into_response(),
                 crate::domain::public_request::TranscriptFormat::Text => (

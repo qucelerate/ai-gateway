@@ -71,6 +71,11 @@ pub mod codes {
     pub const SESSION_EXPIRED: &str = "realtime_session_expired";
     /// The provider's socket failed or closed abnormally.
     pub const PROVIDER_FAILURE: &str = "provider_failure";
+    /// The event asks for something the provider's protocol has no
+    /// equivalent of (Gemini Live, Amazon Nova Sonic): an audio format
+    /// other than PCM16 at 24 kHz, a voice it lacks, settings changed after
+    /// the conversation started, and the like.
+    pub const OPTION_UNSUPPORTED: &str = "realtime_option_unsupported";
 }
 
 /// The wire dialect of the upstream: OpenAI's GA Realtime API, or the beta

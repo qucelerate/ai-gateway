@@ -241,7 +241,7 @@ impl gateway::domain::onboarding::CredentialProbe for FakeProbe {
             onboarding::Probe,
         };
         match secret {
-            ProviderSecret::AwsAssumeRole { role_arn } if role_arn.ends_with("/Refused") => {
+            ProviderSecret::AwsAssumeRole { role_arn, .. } if role_arn.ends_with("/Refused") => {
                 Err(ProviderError::new(ProviderErrorCategory::Authentication))
             }
             ProviderSecret::AwsAssumeRole { .. } => Ok(Probe::Listed {
@@ -267,7 +267,7 @@ fn identities() -> OnboardingIdentities {
         openai_compatible_private_endpoints: vec!["http://models.internal:8080".into()],
         aws_principal_arn: Some("arn:aws:iam::123456789012:user/example-gateway".into()),
         aws_template_url: Some(
-            "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v1.yaml"
+            "https://bucket.s3.us-east-2.amazonaws.com/templates/aws-bedrock-role-v2.yaml"
                 .parse()
                 .unwrap(),
         ),
