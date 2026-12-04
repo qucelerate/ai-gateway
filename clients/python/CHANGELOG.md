@@ -9,6 +9,18 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.2
+
+### Added
+
+- Structured output (D-040): `Client.chat` and `Client.chat_stream` (and their `AsyncClient`
+  counterparts) take `response_format`, a `JsonSchemaFormat(name, schema, description=None,
+  strict=None)` or its wire dict, sent as `{"type": "json_schema", "json_schema": {...}}` and
+  left out when None. `schema` is a JSON Schema whose `type` is `object`; `{"type": "text"}`
+  asks for no constraint. The reply's JSON comes back as the message's ordinary text. A bad
+  format is refused with `response_format_invalid`, and a model alias whose route does not take
+  structured output with `structured_output_unsupported`, both as `ProblemError`.
+
 ## 2026.12.1
 
 - No changes to this client; it is released with the gateway under the same version.

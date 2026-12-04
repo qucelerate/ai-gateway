@@ -31,6 +31,7 @@ export type OperationForm = {
   price: PriceForm;
   tools: boolean;
   images: boolean;
+  structuredOutput: boolean;
   imageOptions?: ImageOptionForm[];
   imagePricing?: ImagePricing;
   audioInput: boolean;
@@ -85,6 +86,7 @@ export function operationForms(manifest: Manifest, deployment: string): Operatio
       },
       tools: capability.tools === true,
       images: capability.images === true,
+      structuredOutput: capability.structured_output === true,
       audioInput: capability.audio_input === true,
       ...(audioPriceFields(capability.operation).length ? { audio: audioPriceForm(price, currency) } : {}),
       ...(capability.operation === 'realtime' ? { realtime: realtimeLimitsForm(capability.realtime) } : {}),
@@ -218,6 +220,12 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
         // Likewise for images (D-036).
         if (form.images) capability.images = true;
         else delete capability.images;
+        changed = true;
+      }
+      if (takesToolsFlag(form.operation) && form.structuredOutput !== before.structuredOutput) {
+        // And structured output (D-040).
+        if (form.structuredOutput) capability.structured_output = true;
+        else delete capability.structured_output;
         changed = true;
       }
       if (takesToolsFlag(form.operation) && form.audioInput !== before.audioInput) {

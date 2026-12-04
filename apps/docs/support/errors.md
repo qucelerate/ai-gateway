@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 55 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 57 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -79,6 +79,8 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 422 | [`max_tokens_invalid`](#max_tokens_invalid) | no |
 | 422 | [`provider_invalid_request`](#provider_invalid_request) | no |
 | 422 | [`request_body_unprocessable`](#request_body_unprocessable) | no |
+| 422 | [`response_format_invalid`](#response_format_invalid) | no |
+| 422 | [`structured_output_unsupported`](#structured_output_unsupported) | no |
 | 422 | [`temperature_invalid`](#temperature_invalid) | no |
 | 422 | [`tools_unsupported`](#tools_unsupported) | no |
 | 429 | [`concurrency_limit_exceeded`](#concurrency_limit_exceeded) | after Retry-After |
@@ -594,6 +596,30 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | The JSON does not match the request schema, for example an unknown field. |
 | Likely causes | The JSON is well formed but does not match the request schema: an unknown or misspelled field, a wrong type, or a missing required field such as `model`. |
 | What to do | Compare the body with the OpenAPI schema for the endpoint; `detail` names the field at fault. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### response_format_invalid {#response_format_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `response_format_invalid` |
+| Meaning | The request's response_format breaks the contract's rules: a type other than text or json_schema (json_object is refused), a json_schema without a valid name, a schema that is not an object schema, or a schema over 64 KiB; the detail says which. |
+| Likely causes | The request's `response_format` is malformed: a `type` other than `text` or `json_schema` (`json_object` is refused), a `json_schema` without a valid `name` (1 to 64 letters, digits, underscores or hyphens), a `schema` that is not an object schema with `"type": "object"`, a schema over 64 KiB, or a field the format does not have. |
+| What to do | Send `{"type": "json_schema", "json_schema": {"name": ..., "schema": {"type": "object", ...}}}`; for a list or a single value, wrap it in an object. The detail names what to fix. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### structured_output_unsupported {#structured_output_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `structured_output_unsupported` |
+| Meaning | The request asks for structured output (a json_schema response_format), and the model alias's route does not take it. |
+| Likely causes | The request asks for structured output and the alias's route does not take it: not every deployment it routes to is set to take it. |
+| What to do | Use an alias whose model holds answers to a schema, or ask an administrator to set Structured output on its deployments' chat capability. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 

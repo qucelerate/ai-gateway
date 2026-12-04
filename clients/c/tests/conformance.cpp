@@ -688,6 +688,18 @@ gateway::ChatRequest chat_request(yyjson_val *body) {
     if (yyjson_val *parallel = yyjson_obj_get(body, "parallel_tool_calls")) {
         request.parallel_tool_calls = yyjson_get_bool(parallel);
     }
+    if (yyjson_val *schema = yyjson_obj_get(yyjson_obj_get(body, "response_format"), "json_schema")) {
+        char *json = yyjson_val_write(yyjson_obj_get(schema, "schema"), 0, nullptr);
+        gateway::JsonSchemaFormat format{str(yyjson_obj_get(schema, "name")), json ? json : ""};
+        std::free(json);
+        if (yyjson_val *description = yyjson_obj_get(schema, "description")) {
+            format.description = str(description);
+        }
+        if (yyjson_val *strict = yyjson_obj_get(schema, "strict")) {
+            format.strict = yyjson_get_bool(strict);
+        }
+        request.response_format = std::move(format);
+    }
     if (yyjson_val *t = yyjson_obj_get(body, "temperature")) {
         request.temperature = yyjson_get_num(t);
     }
@@ -965,6 +977,27 @@ void wrapper_sends_image_parts() {
 }
 
 /** Audio parts go out base64-encoded as input_audio, after the content as the first text part. */
+/** A json_schema response format goes out as response_format; unset, none goes. */
+void wrapper_sends_response_format() {
+    const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
+                             "\"assistant\",\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}";
+    const std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    Server server({reply, reply});
+    gateway::Client client({server.url(), "gw_conformance_key"});
+    gateway::ChatRequest request{"m", {gateway::Message::user("Name a colour.")}};
+    client.chat(request);
+    request.response_format = gateway::JsonSchemaFormat{"colour", "{\"type\":\"object\"}", "One colour", true};
+    client.chat(request);
+    auto requests = server.requests();
+    require(requests.size() == 2 && requests[0].body.find("response_format") == std::string::npos,
+            "unset format: " + (requests.empty() ? std::string() : requests[0].body));
+    require(requests[1].body.find("\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":"
+                                  "\"colour\",\"description\":\"One colour\",\"schema\":{\"type\":\"object\"},"
+                                  "\"strict\":true}}") != std::string::npos,
+            "json_schema format: " + requests[1].body);
+}
+
 void wrapper_sends_audio_parts() {
     const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
                              "\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
@@ -1047,6 +1080,13 @@ int main(int argc, char **argv) {
     } catch (const std::exception &error) {
         failed++;
         std::cout << "FAIL wrapper sends image parts: " << error.what() << "\n";
+    }
+    try {
+        wrapper_sends_response_format();
+        std::cout << "ok   wrapper sends response format\n";
+    } catch (const std::exception &error) {
+        failed++;
+        std::cout << "FAIL wrapper sends response format: " << error.what() << "\n";
     }
     try {
         wrapper_sends_audio_parts();

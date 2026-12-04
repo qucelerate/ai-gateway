@@ -13,9 +13,9 @@ use crate::{
         inference::{
             ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent, EmbeddingRequest,
             EmbeddingResponse, ImageGenerationRequest, ImageGenerationResponse, InferenceContext,
-            ProviderError, ProviderErrorCategory, SpeechRequest, SpeechResponse, TokenCounter,
-            ToolChoice, ToolDefinition, TranscriptionRequest, TranscriptionResponse, Usage,
-            UsageSnapshot,
+            JsonSchemaFormat, ProviderError, ProviderErrorCategory, SpeechRequest, SpeechResponse,
+            TokenCounter, ToolChoice, ToolDefinition, TranscriptionRequest, TranscriptionResponse,
+            Usage, UsageSnapshot,
         },
         model_card::{RequestTimings, finish_reason_code, millis},
     },
@@ -60,6 +60,10 @@ const TOOL_FRAMING_OVERHEAD_BYTES: usize = 64;
 /// tool-use system prompt is several hundred tokens), bounded as bytes at
 /// the route's tokens per byte, like everything else (D-032).
 const TOOL_USE_OVERHEAD_BYTES: usize = 2048;
+/// The instructions providers add to a request for structured output (the
+/// schema restated as a system prompt), beyond the schema's own bytes,
+/// bounded as for tools (D-040).
+const STRUCTURED_OUTPUT_OVERHEAD_BYTES: usize = 2048;
 
 fn derive_accounting_fingerprint_key(secret: &[u8]) -> [u8; 32] {
     let hkdf = Hkdf::<Sha256>::new(None, secret);
@@ -159,9 +163,17 @@ impl TokenizerBound for ConfiguredTokenizerBound {
         } else {
             0
         };
+        // Structured output adds its schema, restated by the provider
+        // (D-040).
+        let format_framing = if request.uses_structured_output() {
+            STRUCTURED_OUTPUT_OVERHEAD_BYTES
+        } else {
+            0
+        };
         let bytes = request_bytes(request)?
             .checked_add(framing_bytes)
             .and_then(|bytes| bytes.checked_add(tool_framing))
+            .and_then(|bytes| bytes.checked_add(format_framing))
             .ok_or(AccountingServiceError::InputBoundExceeded)?;
         let bytes = u64::try_from(bytes).map_err(|_| AccountingServiceError::InputBoundExceeded)?;
         // Images count by their pixels, not bytes (D-036), and audio clips
@@ -512,7 +524,11 @@ impl AccountingService {
             // leave out the instructions a provider adds for tools, and the
             // bound includes an allowance for them (D-032). Settled against
             // reported usage, as `Unsupported` is.
-            Some(ChatInputCountMode::ProviderApiExact) if request.uses_tools() => {
+            // Likewise structured output: a count may leave out the schema
+            // the provider restates (D-040).
+            Some(ChatInputCountMode::ProviderApiExact)
+                if request.uses_tools() || request.uses_structured_output() =>
+            {
                 let count = self.policy.tokenizer.upper_bound(request)?;
                 Ok((count, Some(ChatInputCountMode::Unsupported)))
             }
@@ -1878,6 +1894,7 @@ impl AccountingService {
             }
         }
         frame_tools(&mut mac, request);
+        frame_response_format(&mut mac, request);
         Ok(mac.finalize().into_bytes().into())
     }
 
@@ -2678,8 +2695,33 @@ fn frame_tools(mac: &mut HmacSha256, request: &ChatRequest) {
     }
 }
 
+/// Frames a chat request's structured output into a fingerprint, only where
+/// present, so requests without it keep their fingerprints (D-040).
+fn frame_response_format(mac: &mut HmacSha256, request: &ChatRequest) {
+    if let Some(format) = &request.response_format {
+        frame(mac, b"response-format");
+        frame(mac, format.name.as_bytes());
+        frame(mac, format.description.as_deref().unwrap_or("-").as_bytes());
+        frame(
+            mac,
+            serde_json::to_string(&format.schema)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        frame(
+            mac,
+            match format.strict {
+                None => b"-",
+                Some(true) => b"1",
+                Some(false) => b"0",
+            },
+        );
+    }
+}
+
 /// The bytes a chat request carries: its messages, with their tool calls,
-/// and its tool definitions (D-032). Never framing or allowances.
+/// its tool definitions (D-032) and its response schema (D-040). Never
+/// framing or allowances.
 fn request_bytes(request: &ChatRequest) -> Result<usize, AccountingServiceError> {
     request
         .messages
@@ -2690,6 +2732,12 @@ fn request_bytes(request: &ChatRequest) -> Result<usize, AccountingServiceError>
             Some(ToolChoice::Function(name)) => Some(name.len()),
             _ => None,
         })
+        .chain(
+            request
+                .response_format
+                .as_ref()
+                .map(JsonSchemaFormat::bytes),
+        )
         .try_fold(0usize, usize::checked_add)
         .ok_or(AccountingServiceError::InputBoundExceeded)
 }
@@ -3064,6 +3112,76 @@ mod tests {
                     + r#"{"q":"x"}"#.len()
                     + TOOL_FRAMING_OVERHEAD_BYTES) as u64
         );
+    }
+
+    #[test]
+    fn the_byte_bound_covers_a_response_schema_and_its_allowance() {
+        let bound = ConfiguredTokenizerBound::new(NonZeroU32::new(1).unwrap());
+        let plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hello")],
+            ..Default::default()
+        };
+        let format = JsonSchemaFormat {
+            name: "answer".into(),
+            description: None,
+            schema: serde_json::json!({"type": "object"}),
+            strict: None,
+        };
+        let structured = ChatRequest {
+            response_format: Some(format.clone()),
+            ..plain.clone()
+        };
+        assert_eq!(
+            bound.upper_bound(&structured).unwrap(),
+            bound.upper_bound(&plain).unwrap()
+                + (format.bytes() + STRUCTURED_OUTPUT_OVERHEAD_BYTES) as u64
+        );
+    }
+
+    #[test]
+    fn fingerprints_change_with_the_response_format_and_stay_put_without_it() {
+        let policy = AccountingPolicy::for_tests();
+        let plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hello")],
+            ..Default::default()
+        };
+        let format = JsonSchemaFormat {
+            name: "answer".into(),
+            description: None,
+            schema: serde_json::json!({"type": "object"}),
+            strict: None,
+        };
+        let structured = ChatRequest {
+            response_format: Some(format.clone()),
+            ..plain.clone()
+        };
+        let other_schema = ChatRequest {
+            response_format: Some(JsonSchemaFormat {
+                schema: serde_json::json!({"type": "object", "required": ["a"]}),
+                ..format.clone()
+            }),
+            ..plain.clone()
+        };
+        let strict = ChatRequest {
+            response_format: Some(JsonSchemaFormat {
+                strict: Some(true),
+                ..format
+            }),
+            ..plain.clone()
+        };
+        let digest = |request: &ChatRequest| {
+            let mut mac = HmacSha256::new_from_slice(&policy.fingerprint_key).unwrap();
+            frame_response_format(&mut mac, request);
+            mac.finalize().into_bytes()
+        };
+        let empty = HmacSha256::new_from_slice(&policy.fingerprint_key)
+            .unwrap()
+            .finalize()
+            .into_bytes();
+        assert_eq!(digest(&plain), empty);
+        assert_ne!(digest(&structured), empty);
+        assert_ne!(digest(&structured), digest(&other_schema));
+        assert_ne!(digest(&structured), digest(&strict));
     }
 
     #[test]

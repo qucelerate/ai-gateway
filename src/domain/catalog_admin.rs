@@ -53,6 +53,8 @@ pub struct CapabilityView {
     pub tools: bool,
     /// Whether the deployment takes images in chat (D-036).
     pub images: bool,
+    /// Whether the deployment takes structured output (D-040).
+    pub structured_output: bool,
     /// The sizes and qualities an image generation deployment takes
     /// (D-037); absent elsewhere.
     #[serde(skip_serializing_if = "Vec::is_empty")]

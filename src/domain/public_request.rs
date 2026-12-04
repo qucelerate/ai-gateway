@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::inference::{ChatChoice, EmbeddingResponse, FinishReason};
 
 use super::inference::{
-    ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, ToolCall, ToolChoice,
-    ToolDefinition,
+    ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, JsonSchemaFormat, ToolCall,
+    ToolChoice, ToolDefinition,
 };
 use super::media::{AudioInput, ImageDetail, ImageInput, MAX_AUDIO_CLIPS, MAX_IMAGES};
 
@@ -53,6 +53,9 @@ pub struct ChatBody {
     pub tool_choice: Option<PublicToolChoice>,
     #[serde(default)]
     pub parallel_tool_calls: Option<bool>,
+    /// `text`, or a JSON Schema the answer must follow (D-040).
+    #[serde(default)]
+    pub response_format: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -519,6 +522,9 @@ pub enum RequestBoundError {
     ChatToolsInvalid(&'static str),
     /// Content parts that break the rules of D-036; the detail says which.
     ChatContentInvalid(&'static str),
+    /// A `response_format` that breaks the rules of D-040; the detail says
+    /// which.
+    ResponseFormatInvalid(&'static str),
 }
 
 impl RequestBoundError {
@@ -534,6 +540,7 @@ impl RequestBoundError {
             Self::EmbeddingInputBoundExceeded => "embedding_input_bound_exceeded",
             Self::ChatToolsInvalid(_) => "chat_tools_invalid",
             Self::ChatContentInvalid(_) => "chat_content_invalid",
+            Self::ResponseFormatInvalid(_) => "response_format_invalid",
         }
     }
 }
@@ -558,6 +565,14 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
     let tools = tools(body.tools.unwrap_or_default())?;
     for tool in &tools {
         add(tool.bytes())?;
+    }
+    let response_format = body
+        .response_format
+        .map(response_format)
+        .transpose()?
+        .flatten();
+    if let Some(format) = &response_format {
+        add(format.bytes())?;
     }
     let names: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let tool_choice = match body.tool_choice {
@@ -586,7 +601,9 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
             "tool_choice and parallel_tool_calls need tools",
         ));
     }
-    let mut messages = Vec::with_capacity(body.messages.len());
+    // Grown as read, not sized from the request (bounded by MAX_MESSAGES
+    // above all the same).
+    let mut messages = Vec::new();
     let mut media = MediaCount::default();
     // The calls of the latest assistant message not yet answered.
     let mut pending: Vec<String> = Vec::new();
@@ -632,7 +649,7 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
         if calls.len() > MAX_TOOL_CALLS {
             return Err(tools_invalid("a message carries at most 128 tool calls"));
         }
-        let mut tool_calls = Vec::with_capacity(calls.len());
+        let mut tool_calls = Vec::new();
         for call in calls {
             if !valid_call_id(&call.id) || pending.contains(&call.id) {
                 return Err(tools_invalid(
@@ -698,8 +715,95 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
             tools,
             tool_choice,
             parallel_tool_calls: body.parallel_tool_calls,
+            response_format,
         },
     ))
+}
+
+/// The most bytes a structured output's schema may take as compact JSON.
+pub const MAX_RESPONSE_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// Reads OpenAI's `response_format` (D-040): `text` asks for nothing,
+/// `json_schema` names a schema the answer must follow. `json_object` (JSON
+/// of any shape) is refused, since not every provider can hold an answer to
+/// it; a schema says the same and every provider takes one.
+fn response_format(value: Value) -> Result<Option<JsonSchemaFormat>, RequestBoundError> {
+    let invalid = RequestBoundError::ResponseFormatInvalid;
+    let Value::Object(mut format) = value else {
+        return Err(invalid("response_format must be an object"));
+    };
+    let kind = format.remove("type");
+    match kind.as_ref().and_then(Value::as_str) {
+        Some("text") if format.is_empty() => return Ok(None),
+        Some("text") => return Err(invalid("a text response_format has only type")),
+        Some("json_schema") => {}
+        Some("json_object") => {
+            return Err(invalid(
+                "json_object is not supported: send a json_schema response_format",
+            ));
+        }
+        _ => return Err(invalid("response_format type must be text or json_schema")),
+    }
+    let Some(Value::Object(mut spec)) = format.remove("json_schema") else {
+        return Err(invalid(
+            "a json_schema response_format needs a json_schema object",
+        ));
+    };
+    if !format.is_empty() {
+        return Err(invalid(
+            "a json_schema response_format has only type and json_schema",
+        ));
+    }
+    let name = match spec.remove("name") {
+        Some(Value::String(name)) if valid_schema_name(&name) => name,
+        _ => {
+            return Err(invalid(
+                "json_schema.name is 1 to 64 letters, digits, underscores or hyphens",
+            ));
+        }
+    };
+    let description = match spec.remove("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text).filter(|text| !text.is_empty()),
+        Some(_) => return Err(invalid("json_schema.description must be a string")),
+    };
+    let strict = match spec.remove("strict") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(strict)) => Some(strict),
+        Some(_) => return Err(invalid("json_schema.strict must be true or false")),
+    };
+    let Some(schema) = spec.remove("schema") else {
+        return Err(invalid("json_schema.schema is required"));
+    };
+    if !spec.is_empty() {
+        return Err(invalid(
+            "json_schema has only name, description, schema and strict",
+        ));
+    }
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(invalid(
+            "json_schema.schema must be a JSON Schema object with \"type\": \"object\"",
+        ));
+    }
+    if serde_json::to_string(&schema).map_or(usize::MAX, |text| text.len())
+        > MAX_RESPONSE_SCHEMA_BYTES
+    {
+        return Err(invalid("json_schema.schema is at most 64 KiB as JSON"));
+    }
+    Ok(Some(JsonSchemaFormat {
+        name,
+        description,
+        schema,
+        strict,
+    }))
+}
+
+/// A structured output's name: what OpenAI takes (`[A-Za-z0-9_-]{1,64}`).
+fn valid_schema_name(name: &str) -> bool {
+    (1..=MAX_TOOL_NAME_CHARS).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn tools_invalid(detail: &'static str) -> RequestBoundError {
@@ -729,7 +833,7 @@ fn content_parts(
     if parts.is_empty() {
         return Err(content_invalid("content must not be an empty array"));
     }
-    let mut out = Vec::with_capacity(parts.len());
+    let mut out = Vec::new();
     for part in parts {
         let Value::Object(mut part) = part else {
             return Err(content_invalid("a content part must be an object"));
@@ -1247,6 +1351,77 @@ mod tool_tests {
                 json!({"model": "m", "messages": [{"role": "user", "content": "x"}],
                 "tools": [{"type": "function", "function": {"name": "a", "description": big}}]})
             )
+            .unwrap_err(),
+            RequestBoundError::ChatInputBoundExceeded
+        );
+    }
+
+    fn with_format(format: Value) -> Result<ChatRequest, RequestBoundError> {
+        parse(
+            json!({"model": "m", "messages": [{"role": "user", "content": "x"}],
+                     "response_format": format}),
+        )
+    }
+
+    fn format_invalid(format: Value) -> &'static str {
+        match with_format(format) {
+            Err(RequestBoundError::ResponseFormatInvalid(detail)) => detail,
+            other => panic!("expected response_format_invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_json_schema_response_format_parses_into_the_domain() {
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}},
+                            "required": ["n"], "additionalProperties": false});
+        let request = with_format(json!({"type": "json_schema", "json_schema": {
+            "name": "count", "description": "A count", "schema": schema, "strict": true}}))
+        .unwrap();
+        let format = request.response_format.as_ref().unwrap();
+        assert_eq!(format.name, "count");
+        assert_eq!(format.description.as_deref(), Some("A count"));
+        assert_eq!(format.schema, schema);
+        assert_eq!(format.strict, Some(true));
+        assert!(request.uses_structured_output());
+        // The schema stays out of debug output, as tool parameters do.
+        assert!(!format!("{format:?}").contains("integer"));
+        // Text asks for nothing.
+        let text = with_format(json!({"type": "text"})).unwrap();
+        assert!(!text.uses_structured_output());
+    }
+
+    #[test]
+    fn malformed_response_formats_are_refused_with_a_reason() {
+        let schema = json!({"type": "object"});
+        assert!(format_invalid(json!("json")).contains("object"));
+        assert!(format_invalid(json!({"type": "json_object"})).contains("json_schema"));
+        assert!(format_invalid(json!({"type": "xml"})).contains("text or json_schema"));
+        assert!(format_invalid(json!({"type": "text", "json_schema": {}})).contains("only type"));
+        assert!(format_invalid(json!({"type": "json_schema"})).contains("json_schema object"));
+        let spec =
+            |spec: Value| format_invalid(json!({"type": "json_schema", "json_schema": spec}));
+        assert!(spec(json!({"schema": schema})).contains("name"));
+        assert!(spec(json!({"name": "a b", "schema": schema})).contains("name"));
+        assert!(spec(json!({"name": "x".repeat(65), "schema": schema})).contains("name"));
+        assert!(spec(json!({"name": "a"})).contains("schema is required"));
+        assert!(spec(json!({"name": "a", "schema": {"type": "array"}})).contains("\"object\""));
+        assert!(spec(json!({"name": "a", "schema": schema, "strict": "yes"})).contains("strict"));
+        assert!(spec(json!({"name": "a", "schema": schema, "extra": 1})).contains("only name"));
+        let big = json!({"type": "object", "description": "x".repeat(MAX_RESPONSE_SCHEMA_BYTES)});
+        assert!(spec(json!({"name": "a", "schema": big})).contains("64 KiB"));
+    }
+
+    #[test]
+    fn a_response_schema_counts_toward_the_text_bound() {
+        let text = "x".repeat(MAX_CHAT_TEXT_BYTES - 16);
+        let body = |format: Value| {
+            json!({"model": "m", "messages": [{"role": "user", "content": text}],
+                   "response_format": format})
+        };
+        assert!(parse(body(json!({"type": "text"}))).is_ok());
+        assert_eq!(
+            parse(body(json!({"type": "json_schema", "json_schema": {
+                "name": "a", "schema": {"type": "object", "description": "x".repeat(32)}}})))
             .unwrap_err(),
             RequestBoundError::ChatInputBoundExceeded
         );

@@ -1855,6 +1855,9 @@
           "parallel_tool_calls": {
             "type": "boolean",
             "description": "`false` asks for at most one call per response. Needs `tools`. Bedrock and Gemini cannot honour `false` and refuse it with `tools_unsupported`."
+          },
+          "response_format": {
+            "$ref": "#/components/schemas/ResponseFormat"
           }
         }
       },
@@ -3468,6 +3471,73 @@
             "description": "The model alias it is bound to."
           }
         }
+      },
+      "ResponseFormat": {
+        "description": "Structured output (D-040): `json_schema` holds the answer's text to a JSON Schema, and `text` asks for nothing. `json_object` is refused with `response_format_invalid`: send a schema instead. Only a model alias whose every deployment takes structured output accepts a schema; others refuse the request with `structured_output_unsupported`, never drop it. The answer is the assistant message's text, JSON that follows the schema, unless the response stops early (`finish_reason` `length` or `content_filter`).",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "text"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "json_schema"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "json_schema"
+              },
+              "json_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "schema"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                    "description": "The schema's name; sent to providers that take one."
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "What the answer is; sent to providers that take one."
+                  },
+                  "schema": {
+                    "type": "object",
+                    "description": "A JSON Schema object: `type` must be `object`; at most 64 KiB as compact JSON. Providers differ in the JSON Schema they take: Anthropic and Bedrock take objects closed to other properties only, and the gateway closes any object that does not say (`additionalProperties: false`). A schema a provider refuses fails as `provider_invalid_request`.",
+                    "required": [
+                      "type"
+                    ],
+                    "properties": {
+                      "type": {
+                        "const": "object"
+                      }
+                    }
+                  },
+                  "strict": {
+                    "type": "boolean",
+                    "description": "OpenAI's strict schema adherence, sent where the provider takes it. Anthropic, Bedrock and Gemini always hold the answer to the schema."
+                  }
+                }
+              }
+            }
+          }
+        ]
       }
     }
   }

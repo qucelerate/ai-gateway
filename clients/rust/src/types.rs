@@ -414,6 +414,59 @@ impl<'de> Deserialize<'de> for ToolChoice {
     }
 }
 
+/// Structured output (D-040): `JsonSchema` makes the reply's text JSON
+/// matching a schema; `Text` asks for no constraint. A bad format is refused
+/// (`response_format_invalid`), and a model alias whose route does not take
+/// structured output refuses the request (`structured_output_unsupported`).
+/// The answer comes back as the message's ordinary text.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ResponseFormat {
+    Text,
+    JsonSchema { json_schema: JsonSchema },
+}
+
+/// A `json_schema` response format's schema. `name` is 1 to 64 of `A-Z`,
+/// `a-z`, `0-9`, `_` and `-`; `schema` is a JSON Schema whose `type` is
+/// `object`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct JsonSchema {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl ResponseFormat {
+    pub fn json_schema(name: impl Into<String>, schema: serde_json::Value) -> Self {
+        Self::JsonSchema {
+            json_schema: JsonSchema {
+                name: name.into(),
+                description: None,
+                schema,
+                strict: None,
+            },
+        }
+    }
+    /// Describes a `JsonSchema` format; `Text` is unchanged.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        if let Self::JsonSchema { json_schema } = &mut self {
+            json_schema.description = Some(description.into());
+        }
+        self
+    }
+    /// Sets a `JsonSchema` format's `strict`; `Text` is unchanged.
+    pub fn strict(mut self, strict: bool) -> Self {
+        if let Self::JsonSchema { json_schema } = &mut self {
+            json_schema.strict = Some(strict);
+        }
+        self
+    }
+}
+
 /// `POST /api/inference/v1/chat/completions` and its `/stream` variant.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -436,6 +489,9 @@ pub struct ChatRequest {
     /// `false` asks for at most one call per response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    /// Structured output; `None` sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 impl ChatRequest {
@@ -448,6 +504,7 @@ impl ChatRequest {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            response_format: None,
         }
     }
     pub fn temperature(mut self, temperature: f64) -> Self {
@@ -468,6 +525,10 @@ impl ChatRequest {
     }
     pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
         self.parallel_tool_calls = Some(parallel);
+        self
+    }
+    pub fn response_format(mut self, response_format: ResponseFormat) -> Self {
+        self.response_format = Some(response_format);
         self
     }
 }
@@ -1328,6 +1389,43 @@ mod tests {
         assert_eq!(
             image_data_url("image/webp", &[0xff, 0xfe, 0xfd, 0x00]),
             "data:image/webp;base64,//79AA=="
+        );
+    }
+
+    #[test]
+    fn response_format_goes_on_the_wire() {
+        let schema = json!({"type": "object", "properties": {"colour": {"type": "string"}}});
+        let request = ChatRequest::new("chat-default", vec![Message::user("Name a colour.")])
+            .response_format(
+                ResponseFormat::json_schema("colour", schema.clone())
+                    .description("One colour")
+                    .strict(true),
+            );
+        let wire = json!({
+            "model": "chat-default",
+            "messages": [{"role": "user", "content": "Name a colour."}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "colour", "description": "One colour", "schema": schema, "strict": true}},
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let back: ChatRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(
+            serde_json::to_value(ResponseFormat::json_schema(
+                "colour",
+                json!({"type": "object"})
+            ))
+            .unwrap(),
+            json!({"type": "json_schema", "json_schema": {"name": "colour", "schema": {"type": "object"}}})
+        );
+        assert_eq!(
+            serde_json::to_value(ResponseFormat::Text.strict(true)).unwrap(),
+            json!({"type": "text"})
+        );
+        let plain = ChatRequest::new("chat-default", vec![Message::user("hi")]);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]})
         );
     }
 

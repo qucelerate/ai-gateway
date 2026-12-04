@@ -6,12 +6,14 @@ on:
     branches: [main]
     paths:
       - ".github/actions/apt-packages/**"
+      - ".github/maven/**"
       - "clients/java/**"
       - "clients/conformance/**"
       - ".github/workflows/clients-java.yml"
   pull_request:
     paths:
       - ".github/actions/apt-packages/**"
+      - ".github/maven/**"
       - "clients/java/**"
       - "clients/conformance/**"
       - ".github/workflows/clients-java.yml"
@@ -28,10 +30,13 @@ defaults:
     working-directory: clients/java
 
 env:
-  # Maven Central answers bursts with HTTP 429. Maven 3.9 retries a 429 or
-  # 503 only 3 times, from 5 s apart, by default; retry longer so a short rate
-  # limit doesn't fail the job. Maven reads MAVEN_ARGS on every call.
-  MAVEN_ARGS: -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000
+  # Downloads come from Google's mirror of Maven Central (.github/maven/
+  # settings.xml says why): Central itself rate-limits the shared addresses
+  # of GitHub's runners. Retries stay as a fallback for a slow mirror. Maven
+  # 3.10 (Resolver 2) reads only the aether.transport.* retry names and 3.9
+  # only aether.connector.*, so both are set. Maven reads MAVEN_ARGS on
+  # every call.
+  MAVEN_ARGS: -gs ${{ github.workspace }}/.github/maven/settings.xml -Daether.transport.http.retryHandler.count=6 -Daether.transport.http.retryHandler.interval=10000 -Daether.connector.http.retryHandler.count=6 -Daether.connector.http.retryHandler.interval=10000
 
 jobs:
   check-and-test:
@@ -49,7 +54,19 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
-          cache: maven
+
+      # Not setup-java's `cache: maven`: its key is the pom's hash with no
+      # fallback, and each release changes the pom's version, so every
+      # release push started with an empty cache and downloaded everything
+      # again. A miss here restores the newest cache for the same Java and
+      # fetches only what changed.
+      - name: Cache Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-java${{ matrix.java }}-${{ hashFiles('clients/java/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-java${{ matrix.java }}-
 
       - name: Install Maven
         uses: ./.github/actions/apt-packages

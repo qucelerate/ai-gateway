@@ -2481,7 +2481,7 @@ async fn a_release_reads_back_as_its_manifest() {
     created["deployments"][0]["capabilities"][0] = json!({
         "operation": "chat", "max_input_bytes": 4097, "max_output_tokens": 33,
         "max_tokens_per_byte": 2, "tokenizer": "configured", "reservation_ttl_seconds": 19,
-        "chat_input_count_mode": "unsupported"
+        "chat_input_count_mode": "unsupported", "structured_output": true
     });
     let release = harness
         .release(org, &serde_json::from_value(created.clone()).unwrap())

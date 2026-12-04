@@ -253,6 +253,11 @@ impl GeminiAdapter {
         if let Some(max_tokens) = request.max_tokens {
             generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
+        // Structured output (D-040): JSON held to the schema as it is.
+        if let Some(format) = &request.response_format {
+            generation_config.insert("responseMimeType".to_owned(), json!("application/json"));
+            generation_config.insert("responseJsonSchema".to_owned(), format.schema.clone());
+        }
         if !generation_config.is_empty() {
             body["generationConfig"] = Value::Object(generation_config);
         }
@@ -4916,6 +4921,21 @@ mod tests {
                 {"inlineData": {"mimeType": "image/png", "data": image}},
                 {"text": "Be brief."}
             ])
+        );
+    }
+
+    #[test]
+    fn structured_output_maps_to_a_json_response_schema() {
+        let body = adapter()
+            .request_body(&crate::provider::tools::structured_request())
+            .unwrap();
+        assert_eq!(
+            body["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            body["generationConfig"]["responseJsonSchema"],
+            crate::provider::tools::structured_schema()
         );
     }
 

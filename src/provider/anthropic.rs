@@ -757,6 +757,14 @@ fn message_params(model: &str, request: &ChatRequest) -> Result<Value, ProviderE
             body["tool_choice"] = choice;
         }
     }
+    // Structured output (D-040): Claude holds the answer to the schema;
+    // the name, description and `strict` have no place on its API.
+    if let Some(format) = &request.response_format {
+        body["output_config"] = json!({"format": {
+            "type": "json_schema",
+            "schema": super::tools::closed_objects(&format.schema),
+        }});
+    }
     Ok(body)
 }
 
@@ -2432,6 +2440,31 @@ mod tests {
     }
 
     use crate::provider::tools::tool_conversation;
+
+    #[test]
+    fn structured_output_maps_to_output_config_format() {
+        let mut request = crate::provider::tools::structured_request();
+        let body = message_params("claude-x", &request).unwrap();
+        assert_eq!(
+            body["output_config"],
+            json!({"format": {"type": "json_schema",
+                              "schema": crate::provider::tools::structured_schema()}})
+        );
+        // Objects that do not say are closed, as Claude requires.
+        request.response_format.as_mut().unwrap().schema =
+            json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        let body = message_params("claude-x", &request).unwrap();
+        assert_eq!(
+            body["output_config"]["format"]["schema"]["additionalProperties"],
+            false
+        );
+        assert!(
+            message_params("claude-x", &tool_conversation())
+                .unwrap()
+                .get("output_config")
+                .is_none()
+        );
+    }
 
     #[test]
     fn images_map_to_base64_image_blocks_in_order() {

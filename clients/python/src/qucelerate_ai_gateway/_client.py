@@ -10,7 +10,8 @@ from . import _base
 from ._errors import DecodeError, TransportError
 from ._types import (
     Batch, BatchList, ChatResponse, EmbeddingResponse, FileObject, ImageGenerationResponse, MessageLike,
-    RealtimeClientSecret, SpeechResponse, StreamEvent, ToolChoice, ToolLike, TranscriptionResponse,
+    RealtimeClientSecret, ResponseFormatLike, SpeechResponse, StreamEvent, ToolChoice, ToolLike,
+    TranscriptionResponse,
 )
 
 
@@ -73,12 +74,16 @@ class Client:
         tools: Optional[Sequence[ToolLike]] = None,
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
+        response_format: Optional[ResponseFormatLike] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> ChatResponse:
         """Create a chat completion. Messages are `Message`s or dicts with
-        ``role`` and ``content``."""
-        body = _base.chat_body(model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls)
+        ``role`` and ``content``. `response_format` (a `JsonSchemaFormat` or
+        its wire dict) asks for a JSON reply matching a schema (D-040)."""
+        body = _base.chat_body(
+            model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+        )
         response, content = self._send(_base.CHAT_PATH, body, idempotency_key, request_id, stream=False)
         return _decode(ChatResponse.from_dict, response, content)
 
@@ -177,13 +182,16 @@ class Client:
         tools: Optional[Sequence[ToolLike]] = None,
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
+        response_format: Optional[ResponseFormatLike] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> "ChatStream":
         """Stream a chat completion. Iterate the result for events until
         `ResponseCompleted`; a terminal error or an early close raises. Use it
         as a context manager, or iterate it to the end, to close it."""
-        body = _base.chat_body(model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls)
+        body = _base.chat_body(
+            model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+        )
         response, _ = self._send(_base.STREAM_PATH, body, idempotency_key, request_id, stream=True)
         return ChatStream(response)
 

@@ -31,7 +31,9 @@ const OUTPUT_PATH = join(DOCS, 'support/errors.md');
 const TRANSPORT = join(REPO, 'src/transport');
 const DOMAIN = join(REPO, 'src/domain');
 // Inference-side transport: its codes come from ProblemCode / errors.json.
-const INFERENCE_FILES = new Set(['inference.rs', 'batches.rs', 'realtime.rs']);
+// gemini_api.rs answers in Google's error shape (Phase 18); its own reasons
+// are documented with it, in the Gemini API quickstart.
+const INFERENCE_FILES = new Set(['inference.rs', 'batches.rs', 'realtime.rs', 'gemini_api.rs']);
 
 const STATUS = {
   BAD_REQUEST: 400,
@@ -83,7 +85,9 @@ function source(path) {
   for (let at = text.indexOf('#[cfg(test)]'); at >= 0; at = text.indexOf('#[cfg(test)]', at)) {
     const open = text.indexOf('{', at);
     const semicolon = text.indexOf(';', at);
-    const end = semicolon >= 0 && semicolon < open ? semicolon + 1 : blockEnd(text, open);
+    // `#[cfg(test)] mod tests;` ends at its semicolon, with or without a
+    // brace later in the file.
+    const end = semicolon >= 0 && (open < 0 || semicolon < open) ? semicolon + 1 : blockEnd(text, open);
     text = text.slice(0, at) + text.slice(end);
   }
   return text

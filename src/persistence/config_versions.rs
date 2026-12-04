@@ -161,6 +161,9 @@ pub struct DocumentCapability {
     /// Absent (false) unless set (D-036).
     #[serde(default)]
     pub images: bool,
+    /// Absent (false) unless set (D-040).
+    #[serde(default)]
+    pub structured_output: bool,
     /// Absent (empty) unless set (D-037).
     #[serde(default)]
     pub image_options: Vec<crate::domain::catalog::ImageOption>,
@@ -270,6 +273,8 @@ impl ConfigDocument {
             let tools = rows().all(|row| row.tools);
             // Likewise images: only where every deployment takes them (D-036).
             let images = rows().all(|row| row.images);
+            // And structured output (D-040).
+            let structured_output = rows().all(|row| row.structured_output);
             // And audio (D-038).
             let audio_input = rows().all(|row| row.audio_input);
             // A realtime session lasts no longer than any deployment allows,
@@ -310,6 +315,7 @@ impl ConfigDocument {
                     reasoning_allowance_tokens.unwrap_or(row.reasoning_allowance_tokens);
                 row.tools = tools;
                 row.images = images;
+                row.structured_output = structured_output;
                 row.audio_input = audio_input;
                 if row.operation == CatalogOperation::Realtime.as_str() {
                     row.realtime = realtime;
@@ -435,6 +441,7 @@ impl ConfigDocument {
             reasoning_allowance_tokens: capability.reasoning_allowance_tokens,
             tools: capability.tools,
             images: capability.images,
+            structured_output: capability.structured_output,
             image_options: capability.image_options.clone(),
             image_prices: price.image_prices.clone(),
             audio_input: capability.audio_input,

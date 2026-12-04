@@ -331,6 +331,20 @@
       "description": "A message carries an image, and the model alias's route does not take images."
     },
     {
+      "code": "response_format_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request's response_format breaks the contract's rules: a type other than text or json_schema (json_object is refused), a json_schema without a valid name, a schema that is not an object schema, or a schema over 64 KiB; the detail says which."
+    },
+    {
+      "code": "structured_output_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request asks for structured output (a json_schema response_format), and the model alias's route does not take it."
+    },
+    {
       "code": "image_options_unsupported",
       "status": 422,
       "reserved": false,

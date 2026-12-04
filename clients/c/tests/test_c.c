@@ -687,6 +687,44 @@ static void test_tools(void) {
                       "\"content\":null,\"tool_calls\":[{\"id\":1}]}}]}") == GW_E_DECODE);
 }
 
+/* ----------------------------------------------------- structured output */
+
+static void test_response_format(void) {
+    gw_chat_request *request = gw_chat_request_new("m");
+    CHECK(gw_chat_request_add_message(request, "user", "Name a colour.") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && !strstr(json, "response_format")); /* unset: left out */
+    free(json);
+    CHECK(gw_chat_request_set_response_format_strict(request, true) == GW_E_CONFIG); /* no json_schema */
+    CHECK(gw_chat_request_set_response_format_json_schema(NULL, "colour", NULL, "{}") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_response_format_json_schema(request, NULL, NULL, "{}") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_response_format_json_schema(request, "colour", NULL, NULL) == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_response_format_json_schema(request, "colour", NULL, "[1]") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_response_format_json_schema(request, "colour", NULL, "{\"type\":") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_response_format_text(request) == GW_OK);
+    json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "\"response_format\":{\"type\":\"text\"}"));
+    free(json);
+    CHECK(gw_chat_request_set_response_format_strict(request, true) == GW_E_CONFIG); /* text */
+    CHECK(gw_chat_request_set_response_format_json_schema(
+              request, "colour", "One colour",
+              "{\"type\":\"object\",\"properties\":{\"colour\":{\"type\":\"string\"}}}") == GW_OK); /* replaces */
+    CHECK(gw_chat_request_set_response_format_strict(request, false) == GW_OK);
+    CHECK(gw_chat_request_set_response_format_strict(request, true) == GW_OK); /* replaces */
+    json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"colour\","
+                               "\"description\":\"One colour\",\"schema\":{\"type\":\"object\",\"properties\":"
+                               "{\"colour\":{\"type\":\"string\"}}},\"strict\":true}}"));
+    CHECK(json && !strstr(json, "\"text\"") && !strstr(json, "\"strict\":false"));
+    free(json);
+    CHECK(gw_chat_request_set_response_format_json_schema(request, "colour", NULL, "{\"type\":\"object\"}") == GW_OK);
+    json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"colour\","
+                               "\"schema\":{\"type\":\"object\"}}}"));
+    free(json);
+    gw_chat_request_free(request);
+}
+
 /* --------------------------------------------------------- content parts */
 
 static void test_content_parts(void) {
@@ -1588,6 +1626,7 @@ int main(void) {
         {"timeout_and_cancel", test_timeout_and_cancel},
         {"body_limits", test_body_limits},
         {"tools", test_tools},
+        {"response_format", test_response_format},
         {"content_parts", test_content_parts},
         {"images", test_images},
         {"audio_part", test_audio_part},

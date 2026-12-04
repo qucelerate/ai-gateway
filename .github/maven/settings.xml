@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CI downloads from Google's mirror of Maven Central, not from
+  repo.maven.apache.org. Sonatype rate-limits Central per IP address, and
+  GitHub's hosted runners share their addresses with many other projects, so
+  our few requests got HTTP 429 when others had used up the allowance.
+  Passed as global settings (-gs), so the user settings that setup-java
+  writes for publishing (the `central` server) still apply; publishing
+  itself goes to the Central Portal, which this mirror doesn't touch.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <name>Google's mirror of Maven Central</name>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

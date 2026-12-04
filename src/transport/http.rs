@@ -187,6 +187,8 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .merge(crate::transport::batches::routes())
+        // The Gemini API's shape (Phase 18).
+        .merge(crate::transport::gemini_api::routes(inference_body))
         .with_state(state.clone());
 
     let access = crate::transport::admin_access::admin_access_router(
@@ -488,6 +490,8 @@ pub fn data_plane_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .merge(crate::transport::batches::routes())
+        // The Gemini API's shape (Phase 18).
+        .merge(crate::transport::gemini_api::routes(inference_body))
         .with_state(state);
     harden(routes, None)
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -803,7 +807,11 @@ async fn track(request: Request, next: Next) -> Response {
         TRANSCRIPTIONS_PATH => Some("transcription"),
         SPEECH_PATH => Some("speech"),
         crate::transport::realtime::REALTIME_PATH => Some("realtime"),
-        _ => None,
+        // A route that serves several operations names the one it served.
+        _ => response
+            .extensions()
+            .get::<crate::metrics::InferenceOperation>()
+            .map(|operation| operation.0),
     };
     if let Some(operation) = operation {
         let outcome = match response.extensions().get::<ProblemCode>() {

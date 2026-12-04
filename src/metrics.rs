@@ -760,6 +760,12 @@ pub fn provider_family_label(family: Option<&str>) -> &'static str {
         .map_or("unknown", ProviderFamily::as_str)
 }
 
+/// The inference operation a response served, where its route alone does
+/// not say (the Gemini API serves several on one route), for the inference
+/// request metrics.
+#[derive(Clone, Copy, Debug)]
+pub struct InferenceOperation(pub &'static str);
+
 /// The problem code an inference response carries, for the outcome label.
 #[derive(Clone, Copy, Debug)]
 pub struct ProblemCode(pub &'static str);

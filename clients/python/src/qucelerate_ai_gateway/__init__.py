@@ -12,7 +12,7 @@ settlement stay on the gateway. Every inference call sends an Idempotency-Key
 the request before reserving anything.
 """
 
-__version__ = "2026.12.1"
+__version__ = "2026.12.2"
 
 from ._async import AsyncChatStream, AsyncClient  # noqa: E402
 from ._base import realtime_subprotocols  # noqa: E402
@@ -42,6 +42,7 @@ from ._types import (  # noqa: E402
     ImageContentPart,
     ImageGenerationResponse,
     InputAudioContentPart,
+    JsonSchemaFormat,
     Message,
     MessageResponse,
     RealtimeClientSecret,
@@ -64,9 +65,9 @@ __all__ = [
     "AsyncChatStream", "AsyncClient", "Batch", "BatchCounts", "BatchList", "ChatResponse", "ChatStream",
     "Choice", "ChoiceDelta", "ChoiceFinished", "Client", "ConfigError", "DecodeError", "Embedding",
     "EmbeddingResponse", "FileObject", "GatewayError", "GeneratedImage", "HTTPError", "ImageContentPart",
-    "ImageGenerationResponse", "InputAudioContentPart", "Message", "MessageResponse", "ProblemError",
-    "ProtocolError", "RealtimeClientSecret", "ResponseCompleted", "ResponseStarted", "SafetyAnnotation",
-    "SpeechResponse", "StreamError", "StreamEvent", "TextContentPart", "Tool", "ToolCall", "ToolCallDelta",
-    "TranscriptionResponse", "TransportError", "Usage", "UsageReport", "__version__", "image_data_url",
-    "realtime_subprotocols",
+    "ImageGenerationResponse", "InputAudioContentPart", "JsonSchemaFormat", "Message", "MessageResponse",
+    "ProblemError", "ProtocolError", "RealtimeClientSecret", "ResponseCompleted", "ResponseStarted",
+    "SafetyAnnotation", "SpeechResponse", "StreamError", "StreamEvent", "TextContentPart", "Tool",
+    "ToolCall", "ToolCallDelta", "TranscriptionResponse", "TransportError", "Usage", "UsageReport",
+    "__version__", "image_data_url", "realtime_subprotocols",
 ]

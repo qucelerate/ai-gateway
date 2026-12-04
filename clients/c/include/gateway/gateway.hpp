@@ -245,6 +245,20 @@ struct Message {
     }
 };
 
+/**
+ * Structured output (D-040): the reply's text is JSON matching `schema_json`,
+ * a JSON Schema object whose type is object. `name` is 1 to 64 of A-Z, a-z,
+ * 0-9, _ and -. A bad format is refused (response_format_invalid), and an
+ * alias whose route does not take structured output refuses it
+ * (structured_output_unsupported).
+ */
+struct JsonSchemaFormat {
+    std::string name;
+    std::string schema_json;
+    std::optional<std::string> description = std::nullopt;
+    std::optional<bool> strict = std::nullopt;
+};
+
 struct ChatRequest {
     std::string model;
     std::vector<Message> messages;
@@ -257,6 +271,8 @@ struct ChatRequest {
     /** Make the model call this function (instead of tool_choice). */
     std::optional<std::string> tool_choice_function = std::nullopt;
     std::optional<bool> parallel_tool_calls = std::nullopt;
+    /** Ask for a JSON reply matching a schema; unset sends no response_format. */
+    std::optional<JsonSchemaFormat> response_format = std::nullopt;
 };
 
 struct EmbeddingRequest {
@@ -1044,6 +1060,15 @@ private:
         }
         if (request.parallel_tool_calls) {
             detail::check(gw_chat_request_set_parallel_tool_calls(out.get(), *request.parallel_tool_calls));
+        }
+        if (request.response_format) {
+            const JsonSchemaFormat &format = *request.response_format;
+            detail::check(gw_chat_request_set_response_format_json_schema(
+                out.get(), format.name.c_str(), format.description ? format.description->c_str() : nullptr,
+                format.schema_json.c_str()));
+            if (format.strict) {
+                detail::check(gw_chat_request_set_response_format_strict(out.get(), *format.strict));
+            }
         }
         if (request.temperature) {
             detail::check(gw_chat_request_set_temperature(out.get(), *request.temperature));

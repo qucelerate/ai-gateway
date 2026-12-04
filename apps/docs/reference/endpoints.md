@@ -34,4 +34,8 @@ Chat messages may carry `input_audio` parts (base64 WAV or MP3). See [Audio](/qu
 
 `POST /api/inference/v1/realtime/client_secrets` takes `model`, and optional `expires_in` (10–600 seconds, 60 by default) and `user`, and returns `{"value", "expires_at", "model"}`: a single-use secret for one session on that alias. It takes no `Idempotency-Key`. See [Realtime voice](/quickstarts/realtime.md).
 
+## Gemini API shape
+
+`POST /api/inference/gemini/v1beta/models/<alias>:generateContent`, `:streamGenerateContent`, `:embedContent` and `:batchEmbedContents` (also under `/v1`) take and return Google's Gemini API shapes, for apps on Google's SDKs. They take the gateway key in `x-goog-api-key` or `Authorization`, and an optional `Idempotency-Key`; errors are Google's error shape with the problem code in an `ErrorInfo` detail. They are not in the OpenAPI artifact, which describes the gateway's own API. See [Gemini API apps](/quickstarts/gemini-api.md).
+
 For exact schemas, response fields, and status references, use the [OpenAPI JSON artifact](/openapi/inference-v1.json).

@@ -63,6 +63,9 @@ pub struct ResolvedCatalogRoute {
     pub tools: bool,
     /// Whether every deployment the route may reach takes images (D-036).
     pub images: bool,
+    /// Whether every deployment the route may reach takes structured
+    /// output (D-040).
+    pub structured_output: bool,
     /// The sizes and qualities every deployment the route may reach takes,
     /// with the largest output token bound of any (D-037); empty for other
     /// operations.
@@ -125,6 +128,7 @@ pub(crate) struct RouteRow {
     pub(crate) reasoning_allowance_tokens: i64,
     pub(crate) tools: bool,
     pub(crate) images: bool,
+    pub(crate) structured_output: bool,
     /// The capability's image options (D-037), narrowed to the route's.
     pub(crate) image_options: Vec<crate::domain::catalog::ImageOption>,
     /// The catalog's per-image prices (D-037); an override never sets them.
@@ -334,6 +338,7 @@ pub(crate) fn route_from_row(row: RouteRow) -> Result<ResolvedCatalogRoute, Cata
             .map_err(|_| CatalogStoreError::Graph)?,
         tools: row.tools,
         images: row.images,
+        structured_output: row.structured_output,
         image_options: row.image_options,
         image_prices: row.image_prices,
         audio_input: row.audio_input,
@@ -416,7 +421,7 @@ pub(crate) async fn insert_release(
                 reservation_ttl_seconds,
                 count_mode,
             ) = capability.limits();
-            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools,images,image_options,audio_input,realtime_session_seconds,realtime_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18)")
+            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools,images,image_options,audio_input,realtime_session_seconds,realtime_input_tokens,structured_output) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18,$19)")
                 .bind(Uuid::new_v4()).bind(organization_id.0).bind(release_id)
                 .bind(id).bind(capability.operation())
                 .bind(i64::try_from(max_input_bytes).map_err(|_| CatalogStoreError::Graph)?)
@@ -431,6 +436,7 @@ pub(crate) async fn insert_release(
                 .bind(capability.audio_input)
                 .bind(capability.realtime.map(|limits| i32::try_from(limits.max_session_seconds)).transpose().map_err(|_| CatalogStoreError::Graph)?)
                 .bind(capability.realtime.map(|limits| i32::try_from(limits.max_input_tokens)).transpose().map_err(|_| CatalogStoreError::Graph)?)
+                .bind(capability.structured_output)
                 .execute(&mut *conn).await?;
         }
     }

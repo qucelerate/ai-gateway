@@ -17,7 +17,9 @@ import httpx
 from . import __version__
 from ._errors import ConfigError, GatewayError, DecodeError, HTTPError, ProblemError, ProtocolError, StreamError
 from ._sse import MAX_EVENT_BYTES, OversizedEvent, SseParser
-from ._types import KNOWN_EVENTS, MessageLike, StreamEvent, ToolChoice, ToolLike, Usage, content_wire, decode_event
+from ._types import (
+    KNOWN_EVENTS, MessageLike, ResponseFormatLike, StreamEvent, ToolChoice, ToolLike, Usage, content_wire, decode_event,
+)
 
 CHAT_PATH = "/api/inference/v1/chat/completions"
 STREAM_PATH = "/api/inference/v1/chat/completions/stream"
@@ -91,6 +93,12 @@ def _tool(tool: ToolLike) -> Dict[str, Any]:
     return tool.to_dict() if dataclasses.is_dataclass(tool) else dict(tool)  # type: ignore[union-attr]
 
 
+def _response_format(response_format: ResponseFormatLike) -> Dict[str, Any]:
+    if dataclasses.is_dataclass(response_format):
+        return response_format.to_dict()  # type: ignore[union-attr]
+    return dict(response_format)
+
+
 def chat_body(
     model: str,
     messages: Sequence[MessageLike],
@@ -99,6 +107,7 @@ def chat_body(
     tools: Optional[Sequence[ToolLike]] = None,
     tool_choice: Optional[ToolChoice] = None,
     parallel_tool_calls: Optional[bool] = None,
+    response_format: Optional[ResponseFormatLike] = None,
 ) -> Dict[str, Any]:
     body: Dict[str, Any] = {"model": model, "messages": [_message(message) for message in messages]}
     if temperature is not None:
@@ -111,6 +120,8 @@ def chat_body(
         body["tool_choice"] = tool_choice if isinstance(tool_choice, str) else dict(tool_choice)
     if parallel_tool_calls is not None:
         body["parallel_tool_calls"] = parallel_tool_calls
+    if response_format is not None:
+        body["response_format"] = _response_format(response_format)
     return body
 
 

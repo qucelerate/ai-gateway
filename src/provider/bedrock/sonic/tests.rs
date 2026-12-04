@@ -162,9 +162,12 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn each_event_is_signed_chained_to_the_one_before() {
+    // A secret made for this run, not a constant: the test needs only that
+    // the signatures chain from whatever key it is given.
+    let secret = uuid::Uuid::new_v4().simple().to_string();
     let credentials = crate::aws::AwsCredentials {
         access_key_id: "AKIDEXAMPLE".into(),
-        secret_access_key: zeroize::Zeroizing::new("test-secret".into()),
+        secret_access_key: zeroize::Zeroizing::new(secret.clone()),
         session_token: None,
     };
     let url = Url::parse(
@@ -240,7 +243,7 @@ fn each_event_is_signed_chained_to_the_one_before() {
             hex(&Sha256::digest(&message))
         );
         let expected = hmac(
-            &key("test-secret", "20261202", "us-east-1"),
+            &key(&secret, "20261202", "us-east-1"),
             string_to_sign.as_bytes(),
         );
         assert_eq!(signature, expected.as_slice());

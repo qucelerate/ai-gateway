@@ -9,6 +9,18 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.2
+
+### Added
+
+- Structured output (D-040): `ChatRequest.ResponseFormat` (a `*ResponseFormat`, left out when
+  nil) asks for a JSON reply matching a schema, on `Chat` and `ChatStream`.
+  `JSONSchemaFormat(name, description, schema, strict)` builds
+  `{"type": "json_schema", "json_schema": {...}}` (`JSONSchema`: `Name`, `Description`,
+  `Schema` as `json.RawMessage`, `Strict`); `ResponseFormatText` asks for no constraint. The
+  reply's JSON comes back as the message's ordinary text. Refusals come as a `*ProblemError`
+  with `response_format_invalid` or `structured_output_unsupported`.
+
 ## 2026.12.1
 
 - No changes to this client; it is released with the gateway under the same version.

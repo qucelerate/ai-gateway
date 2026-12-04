@@ -9,6 +9,24 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.2
+
+Adds symbols only: no existing signature or behavior changes, and the SONAME stays
+`libqucelerate-ai-gateway.so.0`.
+
+### Added
+
+- Structured output (D-040): `gw_chat_request_set_response_format_json_schema` (`name`, an
+  optional `description`, and `schema_json`, a JSON Schema object as text; `GW_E_CONFIG` when it
+  is not a JSON object) sends `response_format` `{"type": "json_schema", "json_schema": {...}}`;
+  `gw_chat_request_set_response_format_strict` sets its `strict`, and
+  `gw_chat_request_set_response_format_text` asks for no constraint. Unset, no `response_format`
+  is sent. The reply's JSON comes back as the message's ordinary text. `GW_HAS_STRUCTURED_OUTPUT`
+  is defined by headers that declare them. Refusals are the problems `response_format_invalid`
+  and `structured_output_unsupported` (422).
+- `gateway.hpp`: `JsonSchemaFormat` (`name`, `schema_json`, `description`, `strict`) and
+  `ChatRequest::response_format` (a new last member, so existing initializers keep compiling).
+
 ## 2026.12.1
 
 - No changes to this client; it is released with the gateway under the same version.

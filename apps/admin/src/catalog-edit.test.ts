@@ -107,6 +107,7 @@ describe('catalog edits', () => {
       price: { input: '2.5', output: '10', cachedInput: '1.25' },
       tools: false,
       images: false,
+      structuredOutput: false,
       audioInput: false,
       audio: { audioInput: '', audioOutput: '', perMinute: '', perMillionCharacters: '' },
     });
@@ -125,6 +126,19 @@ describe('catalog edits', () => {
     back[0].images = false;
     const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
     expect('images' in off.deployments[0].capabilities[0]).toBe(false);
+  });
+
+  it('turns structured output on and off for chat, leaving the flag out when off', () => {
+    const original = operationForms(manifest(), 'gpt');
+    const forms = structuredClone(original);
+    forms[0].structuredOutput = true;
+    const on = applied(editDeployment('gpt', original, forms, now));
+    expect(on.deployments[0].capabilities[0]).toEqual({ ...capability('chat'), structured_output: true });
+    expect(operationForms(on, 'gpt')[0].structuredOutput).toBe(true);
+    const back = structuredClone(operationForms(on, 'gpt'));
+    back[0].structuredOutput = false;
+    const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
+    expect('structured_output' in off.deployments[0].capabilities[0]).toBe(false);
   });
 
   it('turns tool calling on and off for chat, leaving the flag out when off', () => {

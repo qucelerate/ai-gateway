@@ -278,6 +278,20 @@ impl BedrockAdapter {
         if let Some(tool_config) = tool_config(request)? {
             body["toolConfig"] = tool_config;
         }
+        // Structured output (D-040) as Converse's text format, whose schema
+        // is JSON text, not an object; objects closed as Claude requires.
+        if let Some(format) = &request.response_format {
+            let schema = serde_json::to_string(&super::tools::closed_objects(&format.schema))
+                .map_err(|_| internal_error())?;
+            let mut json_schema = json!({"schema": schema, "name": format.name});
+            if let Some(description) = &format.description {
+                json_schema["description"] = json!(description);
+            }
+            body["outputConfig"] = json!({"textFormat": {
+                "type": "json_schema",
+                "structure": {"jsonSchema": json_schema},
+            }});
+        }
         if let Some(system) = system {
             body["system"] = json!([{"text": system}]);
         }
@@ -4392,6 +4406,28 @@ mod tests {
             None,
         );
         assert_eq!(denied.category(), ProviderErrorCategory::Authorization);
+    }
+
+    #[test]
+    fn structured_output_maps_to_output_config_text_format() {
+        let body = adapter()
+            .request_body(&crate::provider::tools::structured_request())
+            .unwrap();
+        let format = &body["outputConfig"]["textFormat"];
+        assert_eq!(format["type"], "json_schema");
+        let spec = &format["structure"]["jsonSchema"];
+        assert_eq!(spec["name"], "colour");
+        assert_eq!(spec["description"], "One colour");
+        // The schema goes as JSON text.
+        let schema: Value = serde_json::from_str(spec["schema"].as_str().unwrap()).unwrap();
+        assert_eq!(schema, crate::provider::tools::structured_schema());
+        assert!(
+            adapter()
+                .request_body(&crate::provider::tools::tool_conversation())
+                .unwrap()
+                .get("outputConfig")
+                .is_none()
+        );
     }
 
     #[test]

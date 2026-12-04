@@ -14,6 +14,7 @@ pub mod credentials;
 pub mod discovery;
 pub mod email_domains;
 pub mod end_user;
+pub mod gemini_api;
 pub mod identity;
 pub mod identity_provider;
 pub mod inference;

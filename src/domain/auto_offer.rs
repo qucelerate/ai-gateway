@@ -568,6 +568,9 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, &'static str> {
                         && takes_tools(input.family, &listed.model),
                     images: takes_tool_operation(*operation)
                         && takes_images(input.family, &listed.model),
+                    // Structured output is left for an admin to set: which
+                    // models take it is no simple rule (D-040).
+                    structured_output: false,
                     image_options: Vec::new(),
                     // Audio in chat only for models known to hear it
                     // (D-038).

@@ -12,6 +12,7 @@ pub mod config_versions;
 pub mod deployment;
 pub mod email_domains;
 pub mod end_users;
+pub mod gemini_api;
 pub mod http;
 pub mod identity_provider;
 pub mod inference;

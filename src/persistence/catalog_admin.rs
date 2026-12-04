@@ -53,6 +53,7 @@ struct ManifestCapabilityRow {
     audio_input: bool,
     realtime_session_seconds: Option<i32>,
     realtime_input_tokens: Option<i32>,
+    structured_output: bool,
 }
 
 #[derive(FromRow)]
@@ -226,6 +227,7 @@ struct CapabilityRow {
     audio_input: bool,
     realtime_session_seconds: Option<i32>,
     realtime_input_tokens: Option<i32>,
+    structured_output: bool,
 }
 
 #[derive(FromRow)]
@@ -328,7 +330,7 @@ impl CatalogAdminStore {
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds,
                     chat_input_count_mode, reasoning_allowance_tokens, tools, images,
                     image_options::TEXT AS image_options, audio_input,
-                    realtime_session_seconds, realtime_input_tokens
+                    realtime_session_seconds, realtime_input_tokens, structured_output
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2
              ORDER BY deployment_id, operation",
@@ -354,6 +356,7 @@ impl CatalogAdminStore {
                     .map_err(|_| CatalogAdminStoreError::InvalidState)?,
                 tools: row.tools,
                 images: row.images,
+                structured_output: row.structured_output,
                 image_options: json_list(row.image_options.as_deref())?,
                 audio_input: row.audio_input,
                 realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,
@@ -626,7 +629,7 @@ impl CatalogAdminStore {
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds, chat_input_count_mode,
                     reasoning_allowance_tokens, tools, images,
                     image_options::TEXT AS image_options, audio_input,
-                    realtime_session_seconds, realtime_input_tokens
+                    realtime_session_seconds, realtime_input_tokens, structured_output
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2 AND deployment_id = ANY($3)",
         )
@@ -667,6 +670,7 @@ impl CatalogAdminStore {
                 reasoning_allowance_tokens: row.reasoning_allowance_tokens,
                 tools: row.tools,
                 images: row.images,
+                structured_output: row.structured_output,
                 image_options: json_list(row.image_options.as_deref())?,
                 audio_input: row.audio_input,
                 realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,

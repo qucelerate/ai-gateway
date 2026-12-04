@@ -175,6 +175,36 @@ class Tool(_Wire):
 
 
 ToolLike = Union[Tool, Mapping[str, Any]]
+
+
+@dataclass
+class JsonSchemaFormat(_Wire):
+    """Structured output (D-040): the reply's text is JSON matching `schema`,
+    sent as ``response_format`` ``{"type": "json_schema", "json_schema": ...}``.
+    `name` is 1 to 64 of ``A-Z a-z 0-9 _ -``; `schema` is a JSON Schema whose
+    ``type`` is ``object``. A bad format is refused (``response_format_invalid``),
+    and a model alias whose route does not take structured output refuses the
+    request (``structured_output_unsupported``). The answer comes back as the
+    message's ordinary text."""
+
+    name: str
+    schema: Dict[str, Any]
+    description: Optional[str] = None
+    strict: Optional[bool] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        json_schema: Dict[str, Any] = {"name": self.name}
+        if self.description is not None:
+            json_schema["description"] = self.description
+        json_schema["schema"] = self.schema
+        if self.strict is not None:
+            json_schema["strict"] = self.strict
+        return {"type": "json_schema", "json_schema": json_schema}
+
+
+#: A `JsonSchemaFormat`, or the wire dict itself (``{"type": "text"}`` asks
+#: for no constraint).
+ResponseFormatLike = Union[JsonSchemaFormat, Mapping[str, Any]]
 #: ``"auto"``, ``"none"``, ``"required"``, or ``{"type": "function",
 #: "function": {"name": ...}}`` to make the model call that tool.
 ToolChoice = Union[str, Mapping[str, Any]]

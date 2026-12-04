@@ -8,6 +8,13 @@ updates:
     groups:
       cargo: { patterns: ["*"] }
       cargo-security: { applies-to: security-updates, patterns: ["*"] }
+    ignore:
+      # Kept at the version axum's `ws` feature uses (0.29 through axum
+      # 0.8.9): a newer one adds a second tungstenite (and sha1) to the
+      # build for nothing. Raise this with the axum release that moves.
+      # The daily security task's cargo audit still reports an advisory.
+      - dependency-name: tokio-tungstenite
+        versions: [">=0.30"]
   - package-ecosystem: cargo
     directory: /clients/rust
     schedule: { interval: weekly }

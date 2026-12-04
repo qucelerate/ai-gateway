@@ -13,7 +13,8 @@ from ._client import _decode
 from ._errors import TransportError
 from ._types import (
     Batch, BatchList, ChatResponse, EmbeddingResponse, FileObject, ImageGenerationResponse, MessageLike,
-    RealtimeClientSecret, SpeechResponse, StreamEvent, ToolChoice, ToolLike, TranscriptionResponse,
+    RealtimeClientSecret, ResponseFormatLike, SpeechResponse, StreamEvent, ToolChoice, ToolLike,
+    TranscriptionResponse,
 )
 
 
@@ -64,10 +65,13 @@ class AsyncClient:
         tools: Optional[Sequence[ToolLike]] = None,
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
+        response_format: Optional[ResponseFormatLike] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> ChatResponse:
-        body = _base.chat_body(model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls)
+        body = _base.chat_body(
+            model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+        )
         response, content = await self._send(_base.CHAT_PATH, body, idempotency_key, request_id, stream=False)
         return _decode(ChatResponse.from_dict, response, content)
 
@@ -164,12 +168,15 @@ class AsyncClient:
         tools: Optional[Sequence[ToolLike]] = None,
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
+        response_format: Optional[ResponseFormatLike] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> "AsyncChatStream":
         """Stream a chat completion: ``async for event in await client.chat_stream(...)``.
         Use ``async with`` or iterate to the end to close it."""
-        body = _base.chat_body(model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls)
+        body = _base.chat_body(
+            model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+        )
         response, _ = await self._send(_base.STREAM_PATH, body, idempotency_key, request_id, stream=True)
         return AsyncChatStream(response)
 

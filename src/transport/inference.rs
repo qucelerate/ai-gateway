@@ -243,6 +243,8 @@ mod tests {
                 ProblemCode::RealtimeUnsupported => 52,
                 ProblemCode::RealtimeSecretInvalid => 53,
                 ProblemCode::RealtimeRequestInvalid => 54,
+                ProblemCode::ResponseFormatInvalid => 55,
+                ProblemCode::StructuredOutputUnsupported => 56,
             }
         }
         let all = [
@@ -301,6 +303,8 @@ mod tests {
             ProblemCode::RealtimeUnsupported,
             ProblemCode::RealtimeSecretInvalid,
             ProblemCode::RealtimeRequestInvalid,
+            ProblemCode::ResponseFormatInvalid,
+            ProblemCode::StructuredOutputUnsupported,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -731,6 +735,11 @@ pub(crate) enum ProblemCode {
     /// `model`, or a client secret request out of bounds; the detail says
     /// which.
     RealtimeRequestInvalid,
+    /// A `response_format` that breaks D-040's rules; the detail says
+    /// which.
+    ResponseFormatInvalid,
+    /// The alias's route does not take structured output (D-040).
+    StructuredOutputUnsupported,
 }
 
 impl ProblemCode {
@@ -791,6 +800,8 @@ impl ProblemCode {
             Self::RealtimeUnsupported => "realtime_unsupported",
             Self::RealtimeSecretInvalid => "realtime_secret_invalid",
             Self::RealtimeRequestInvalid => "realtime_request_invalid",
+            Self::ResponseFormatInvalid => "response_format_invalid",
+            Self::StructuredOutputUnsupported => "structured_output_unsupported",
         }
     }
 
@@ -875,6 +886,10 @@ impl ProblemCode {
                 "the realtime client secret is unknown, already used, expired, bound to another model alias, or its API key is no longer active"
             }
             Self::RealtimeRequestInvalid => "the realtime request is invalid",
+            Self::ResponseFormatInvalid => "the request's response_format is invalid",
+            Self::StructuredOutputUnsupported => {
+                "this model alias does not take structured output: not every deployment it routes to is set to take it"
+            }
         }
     }
 }
@@ -1230,7 +1245,7 @@ fn provider_problems_pass_on_retry_after() {
     assert!(response.headers().get(RETRY_AFTER).is_none());
 }
 
-fn provider_event_code(
+pub(crate) fn provider_event_code(
     category: crate::domain::inference::ProviderErrorCategory,
 ) -> (&'static str, u16) {
     match category {
@@ -1336,13 +1351,18 @@ impl From<RequestBoundError> for ProblemCode {
             RequestBoundError::EmbeddingInputBoundExceeded => Self::EmbeddingInputBoundExceeded,
             RequestBoundError::ChatToolsInvalid(_) => Self::ChatToolsInvalid,
             RequestBoundError::ChatContentInvalid(_) => Self::ChatContentInvalid,
+            RequestBoundError::ResponseFormatInvalid(_) => Self::ResponseFormatInvalid,
         }
     }
 }
 
 /// The request `body` asks for, or the 422 problem that says why it is out
 /// of bounds.
-fn chat_request(body: ChatBody, path: &str, id: &str) -> Result<(String, ChatRequest), Response> {
+pub(crate) fn chat_request(
+    body: ChatBody,
+    path: &str,
+    id: &str,
+) -> Result<(String, ChatRequest), Response> {
     crate::domain::public_request::chat_request(body).map_err(|error| match error {
         RequestBoundError::ChatToolsInvalid(detail) => problem_with_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1358,11 +1378,20 @@ fn chat_request(body: ChatBody, path: &str, id: &str) -> Result<(String, ChatReq
             path,
             id,
         ),
+        RequestBoundError::ResponseFormatInvalid(detail) => problem_with_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::ResponseFormatInvalid,
+            detail,
+            path,
+            id,
+        ),
         other => problem(StatusCode::UNPROCESSABLE_ENTITY, other.into(), path, id),
     })
 }
 
-fn embedding_request(body: EmbeddingBody) -> Result<(String, EmbeddingRequest), ProblemCode> {
+pub(crate) fn embedding_request(
+    body: EmbeddingBody,
+) -> Result<(String, EmbeddingRequest), ProblemCode> {
     crate::domain::public_request::embedding_request(body).map_err(Into::into)
 }
 
@@ -1398,6 +1427,12 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::ImagesUnsupported => problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::ImagesUnsupported,
+            path,
+            id,
+        ),
+        InferenceFacadeError::StructuredOutputUnsupported => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::StructuredOutputUnsupported,
             path,
             id,
         ),
@@ -2064,12 +2099,19 @@ pub async fn chat_stream(
 /// `incomplete` when it ends otherwise, and `abandoned` when the client
 /// leaves first. Requests refused before streaming are counted by the HTTP
 /// metrics layer.
-struct CountedStream {
+pub(crate) struct CountedStream {
     inner: AccountedEventStream,
     counted: bool,
 }
 
 impl CountedStream {
+    pub(crate) fn new(inner: AccountedEventStream) -> Self {
+        Self {
+            inner,
+            counted: false,
+        }
+    }
+
     fn record(&mut self, outcome: &'static str) {
         if !self.counted {
             self.counted = true;

@@ -318,6 +318,46 @@ impl fmt::Debug for ToolDefinition {
     }
 }
 
+/// The JSON Schema a chat answer's text must follow (D-040), as the client
+/// named and defined it.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JsonSchemaFormat {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A JSON Schema object.
+    pub schema: Value,
+    /// OpenAI's `strict`, passed on where the provider takes it; the
+    /// others always hold the answer to the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl JsonSchemaFormat {
+    /// The bytes the format adds to a request: its name, description and
+    /// schema as compact JSON.
+    pub fn bytes(&self) -> usize {
+        self.name
+            .len()
+            .saturating_add(self.description.as_ref().map_or(0, String::len))
+            .saturating_add(serde_json::to_string(&self.schema).map_or(0, |text| text.len()))
+    }
+}
+
+impl fmt::Debug for JsonSchemaFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonSchemaFormat")
+            .field("name", &self.name)
+            .field(
+                "description",
+                &self.description.as_ref().map(|_| "REDACTED"),
+            )
+            .field("schema", &"REDACTED")
+            .field("strict", &self.strict)
+            .finish()
+    }
+}
+
 /// Whether and which tools the model must call (D-032).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -347,9 +387,18 @@ pub struct ChatRequest {
     /// `Some(false)` asks for at most one tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    /// The JSON Schema the answer's text must follow (D-040).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<JsonSchemaFormat>,
 }
 
 impl ChatRequest {
+    /// Whether the request asks for structured output: only a deployment
+    /// that takes it can serve the request (D-040).
+    pub fn uses_structured_output(&self) -> bool {
+        self.response_format.is_some()
+    }
+
     /// Whether the request defines tools or carries tool calls or results:
     /// only a deployment that takes tools can serve it (D-032).
     pub fn uses_tools(&self) -> bool {

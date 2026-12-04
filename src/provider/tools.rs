@@ -84,7 +84,8 @@ pub(crate) fn wire_content(message: &ChatMessage) -> Option<Value> {
 }
 
 /// The request's tools, tool choice and parallel calls as OpenAI's Chat
-/// Completions fields, or nothing when it defines no tools.
+/// Completions fields, or nothing when it defines no tools; and its
+/// structured output as `response_format` (D-040).
 #[derive(Serialize)]
 pub(crate) struct WireTools {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,14 +94,79 @@ pub(crate) struct WireTools {
     pub(crate) tool_choice: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) response_format: Option<Value>,
+}
+
+/// The request's structured output as OpenAI's `response_format` (D-040).
+pub(crate) fn wire_response_format(request: &ChatRequest) -> Option<Value> {
+    request.response_format.as_ref().map(|format| {
+        let mut spec = json!({"name": format.name, "schema": format.schema});
+        if let Some(description) = &format.description {
+            spec["description"] = json!(description);
+        }
+        if let Some(strict) = format.strict {
+            spec["strict"] = json!(strict);
+        }
+        json!({"type": "json_schema", "json_schema": spec})
+    })
+}
+
+/// `schema` with every object schema in it closed (`additionalProperties:
+/// false`) where it does not say: Anthropic's structured outputs, and
+/// Bedrock's, take only closed objects (D-040), as their SDKs send them.
+/// An object that sets `additionalProperties` keeps it, so a provider
+/// refuses what it cannot hold rather than the gateway changing it.
+pub(crate) fn closed_objects(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len() + 1);
+            for (key, value) in map {
+                let value = match key.as_str() {
+                    // Maps of names to schemas.
+                    "properties" | "$defs" | "definitions" | "patternProperties" => match value {
+                        Value::Object(entries) => Value::Object(
+                            entries
+                                .iter()
+                                .map(|(name, entry)| (name.clone(), closed_objects(entry)))
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    },
+                    // Schemas, or lists of them.
+                    "items" | "prefixItems" | "anyOf" | "allOf" | "oneOf" | "not"
+                    | "additionalItems" | "contains" => match value {
+                        Value::Array(entries) => {
+                            Value::Array(entries.iter().map(closed_objects).collect())
+                        }
+                        other => closed_objects(other),
+                    },
+                    _ => value.clone(),
+                };
+                out.insert(key.clone(), value);
+            }
+            let is_object = match map.get("type") {
+                Some(Value::String(kind)) => kind == "object",
+                Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "object"),
+                _ => false,
+            };
+            if is_object && !out.contains_key("additionalProperties") {
+                out.insert("additionalProperties".to_owned(), Value::Bool(false));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 pub(crate) fn wire_tools(request: &ChatRequest) -> WireTools {
+    let response_format = wire_response_format(request);
     if request.tools.is_empty() {
         return WireTools {
             tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
+            response_format,
         };
     }
     WireTools {
@@ -129,6 +195,7 @@ pub(crate) fn wire_tools(request: &ChatRequest) -> WireTools {
             }
         }),
         parallel_tool_calls: request.parallel_tool_calls,
+        response_format,
     }
 }
 
@@ -196,9 +263,81 @@ pub(crate) fn image_request() -> ChatRequest {
     }
 }
 
+/// A request for an answer held to a schema (D-040): what every adapter's
+/// structured output mapping is tested with.
+#[cfg(test)]
+pub(crate) fn structured_request() -> ChatRequest {
+    use crate::domain::inference::{ChatRole, JsonSchemaFormat};
+    ChatRequest {
+        messages: vec![ChatMessage::text(ChatRole::User, "Name a colour")],
+        response_format: Some(JsonSchemaFormat {
+            name: "colour".into(),
+            description: Some("One colour".into()),
+            schema: structured_schema(),
+            strict: Some(true),
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn structured_schema() -> Value {
+    json!({"type": "object", "properties": {"name": {"type": "string"}},
+           "required": ["name"], "additionalProperties": false})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objects_are_closed_where_they_do_not_say() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "list": {"type": "array", "items": {"type": "object", "properties": {}}},
+                "either": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                "open": {"type": "object", "additionalProperties": true},
+                "maybe": {"type": ["object", "null"]},
+            },
+            "$defs": {"thing": {"type": "object"}},
+        });
+        assert_eq!(
+            closed_objects(&schema),
+            json!({
+                "type": "object",
+                "properties": {
+                    "list": {"type": "array", "items": {"type": "object", "properties": {},
+                                                        "additionalProperties": false}},
+                    "either": {"anyOf": [{"type": "object", "additionalProperties": false},
+                                         {"type": "string"}]},
+                    "open": {"type": "object", "additionalProperties": true},
+                    "maybe": {"type": ["object", "null"], "additionalProperties": false},
+                },
+                "$defs": {"thing": {"type": "object", "additionalProperties": false}},
+                "additionalProperties": false,
+            })
+        );
+        // A property named like a keyword is a name, not a keyword.
+        let named = json!({"type": "object", "properties": {"items": {"type": "string"}}});
+        assert_eq!(
+            closed_objects(&named)["properties"]["items"],
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn openai_wire_carries_a_json_schema_response_format() {
+        let wire = serde_json::to_value(wire_tools(&structured_request())).unwrap();
+        assert_eq!(
+            wire,
+            json!({"response_format": {"type": "json_schema", "json_schema": {
+                "name": "colour", "description": "One colour",
+                "schema": structured_schema(), "strict": true}}})
+        );
+        let plain = serde_json::to_value(wire_tools(&tool_conversation())).unwrap();
+        assert!(plain.get("response_format").is_none());
+    }
     use crate::domain::inference::{ChatRole, ToolCall, ToolDefinition};
 
     #[test]

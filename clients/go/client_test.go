@@ -180,6 +180,39 @@ func TestToolsAndCallsGoOnTheWire(t *testing.T) {
 	}
 }
 
+func TestResponseFormatGoesOnTheWire(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"colour":{"type":"string"}}}`)
+	format := JSONSchemaFormat("colour", "One colour", schema, Bool(true))
+	request := ChatRequest{
+		Model:          "chat-default",
+		Messages:       []Message{{Role: RoleUser, Content: "Name a colour."}},
+		ResponseFormat: &format,
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"model":"chat-default","messages":[{"role":"user","content":"Name a colour."}],` +
+		`"response_format":{"type":"json_schema","json_schema":{"name":"colour","description":"One colour",` +
+		`"schema":{"type":"object","properties":{"colour":{"type":"string"}}},"strict":true}}}`
+	if string(body) != want {
+		t.Fatalf("body:\n%s\nwant:\n%s", body, want)
+	}
+	minimal, _ := json.Marshal(JSONSchemaFormat("colour", "", json.RawMessage(`{"type":"object"}`), nil))
+	if string(minimal) != `{"type":"json_schema","json_schema":{"name":"colour","schema":{"type":"object"}}}` {
+		t.Fatalf("minimal format: %s", minimal)
+	}
+	text, _ := json.Marshal(ResponseFormatText)
+	if string(text) != `{"type":"text"}` {
+		t.Fatalf("text format: %s", text)
+	}
+	request.ResponseFormat = nil
+	plain, _ := json.Marshal(request)
+	if strings.Contains(string(plain), "response_format") {
+		t.Fatalf("unset format sent: %s", plain)
+	}
+}
+
 func TestContentPartsGoOnTheWire(t *testing.T) {
 	request := ChatRequest{
 		Model: "chat-vision",

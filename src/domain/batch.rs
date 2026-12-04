@@ -539,7 +539,8 @@ fn parse_line(raw: &str, number: u32, endpoint: BatchEndpoint) -> Result<ParsedL
             let (alias, request) = public_request::chat_request(body).map_err(|error| {
                 let message = match error {
                     public_request::RequestBoundError::ChatToolsInvalid(detail)
-                    | public_request::RequestBoundError::ChatContentInvalid(detail) => detail,
+                    | public_request::RequestBoundError::ChatContentInvalid(detail)
+                    | public_request::RequestBoundError::ResponseFormatInvalid(detail) => detail,
                     _ => "body is out of bounds",
                 };
                 LineError::line(number, error.code(), message)

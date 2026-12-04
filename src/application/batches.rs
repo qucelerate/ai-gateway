@@ -316,6 +316,14 @@ impl BatchService {
                     );
                     continue;
                 }
+                Err(InferenceFacadeError::StructuredOutputUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "structured_output_unsupported",
+                        STRUCTURED_OUTPUT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
                 _ => {}
             }
             let family = route
@@ -449,6 +457,14 @@ impl BatchService {
                         line.line_number,
                         "audio_input_unsupported",
                         AUDIO_INPUT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                Err(InferenceFacadeError::StructuredOutputUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "structured_output_unsupported",
+                        STRUCTURED_OUTPUT_UNSUPPORTED.to_owned(),
                     );
                     continue;
                 }
@@ -853,6 +869,7 @@ fn sanitize_filename(name: &str) -> String {
 const AUDIO_INPUT_UNSUPPORTED: &str =
     "this model alias does not take audio: not every deployment it routes to is set to take it";
 
+const STRUCTURED_OUTPUT_UNSUPPORTED: &str = "this model alias does not take structured output: not every deployment it routes to is set to take it";
 const IMAGES_UNSUPPORTED: &str =
     "this model alias does not take images: not every deployment it routes to is set to take them";
 

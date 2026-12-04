@@ -15,6 +15,59 @@ API's own compatibility promise is in the documentation's
 [stability and compatibility](https://gateway.qucelerate.com/reference/compatibility)
 page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
+## [Unreleased]
+
+## [2026.12.2] - 2026-12-04
+
+### Added
+
+- **The Gemini API's shape** (Phase 18). `POST
+  /api/inference/gemini/v1beta/models/{alias}:generateContent`,
+  `:streamGenerateContent` (server-sent events), `:embedContent` and
+  `:batchEmbedContents` take and return Google's Gemini API shapes, so an
+  app built in Google AI Studio or on `@google/genai` runs through the
+  gateway with only its base URL and key changed (the gateway key in
+  `x-goog-api-key`). Requests are translated to the gateway's own and served
+  by any route, Gemini or not, with the same bounds, routing, budgets,
+  limits and traces; text, inline images and audio, system instructions,
+  function calling (thought signatures round-trip) and temperature and
+  output limits are supported, and structured output (`responseSchema`
+  or `responseJsonSchema`, below). What the gateway cannot pass on
+  (thinking settings, other sampling options, safety
+  settings, cached content, Google's built-in tools, image or speech
+  output, embedding options) is refused with the field named, before
+  anything is held. Errors are Google's shape with the gateway's problem
+  code in an `ErrorInfo` detail. `countTokens`, model listing and Live are
+  not served yet.
+- **Structured output** (D-040). Chat requests, single, streamed or in a
+  batch, take OpenAI's `response_format` with a JSON Schema
+  (`{"type": "json_schema", "json_schema": {"name", "schema", ...}}`), and
+  the answer's text follows the schema. Each provider gets its own form:
+  OpenAI, Azure and OpenAI-compatible `response_format`, Claude's
+  `output_config.format`, Bedrock Converse's `outputConfig.textFormat`,
+  Gemini's `responseJsonSchema`. A new chat capability flag,
+  `structured_output`, says which deployments take it. It is off until an
+  administrator sets it (catalog editor, **Structured output**), and an
+  alias without it refuses such a request with
+  `structured_output_unsupported`. `json_object` and malformed formats are
+  refused with `response_format_invalid`. Migration 0171 adds the column;
+  existing releases keep their digests.
+
+### Security
+
+- Code scanning alerts on the public repository (`rust/uncontrolled-allocation-size`
+  in the request-bound code, `rust/cleartext-logging` and
+  `rust/hard-coded-cryptographic-value` in tests) are fixed in code: vectors
+  grow as items are read, and tests print only a problem's code and use a
+  per-run signing secret.
+
+### Changed
+
+- Admin console build tooling: vite 8.4.0; docs end-to-end tests:
+  `@axe-core/playwright` 4.14.1.
+- Releases are cut automatically when `main` has published changes since the
+  last release; new public files are listed in `release/new-files.txt`.
+
 ## [2026.12.1] - 2026-12-03
 
 ### Added
@@ -344,7 +397,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.1...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.2...main
+[2026.12.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.0
 [2026.11.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.11.2

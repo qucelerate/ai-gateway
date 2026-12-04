@@ -145,6 +145,11 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
                       Images: reads images sent in chat messages
                     </CheckOption>
                   )}
+                  {takesToolsFlag(form.operation) && (
+                    <CheckOption id={`${id}-structured-output`} checked={form.structuredOutput} onChange={event => update(index, { ...form, structuredOutput: event.target.checked })}>
+                      Structured output: holds answers to a JSON Schema
+                    </CheckOption>
+                  )}
                   {takesToolsFlag(form.operation) && (form.audioInput || (manifest !== null && hearsAudio(deploymentFamily(manifest, name), model, form.operation))) && (
                     <CheckOption id={`${id}-audio-input`} checked={form.audioInput} onChange={event => update(index, { ...form, audioInput: event.target.checked })}>
                       Audio: hears audio clips sent in chat messages

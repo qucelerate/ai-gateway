@@ -9,6 +9,18 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.2
+
+### Added
+
+- Structured output (D-040): `ChatRequest::response_format` (field `response_format`, left out
+  when `None`) asks for a JSON reply matching a schema, on `chat` and `chat_stream`.
+  `ResponseFormat::json_schema(name, schema)` (builder methods `description` and `strict`)
+  sends `{"type": "json_schema", "json_schema": {...}}` with `JsonSchema` (`name`,
+  `description`, `schema` as a `serde_json::Value`, `strict`); `ResponseFormat::Text` asks for
+  no constraint. The reply's JSON comes back as the message's ordinary text. Refusals come as
+  `Error::Problem` with `response_format_invalid` or `structured_output_unsupported`.
+
 ## 2026.12.1
 
 - No changes to this client; it is released with the gateway under the same version.

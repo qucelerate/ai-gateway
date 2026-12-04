@@ -64,9 +64,9 @@ extern "C" {
 
 #define GW_VERSION_MAJOR 2026
 #define GW_VERSION_MINOR 12
-#define GW_VERSION_PATCH 1
+#define GW_VERSION_PATCH 2
 /* The same version as a string; CMakeLists.txt reads the version from here. */
-#define GW_VERSION_STRING "2026.12.1"
+#define GW_VERSION_STRING "2026.12.2"
 /* Defined when this header declares the files and batches calls. */
 #define GW_HAS_BATCHES 1
 /* Defined when this header declares image generation (gw_image_generations). */
@@ -78,6 +78,8 @@ extern "C" {
 #define GW_HAS_AUDIO 1
 /* Defined when this header declares realtime client secrets (gw_realtime_client_secret). */
 #define GW_HAS_REALTIME 1
+/* Defined when this header declares structured output (gw_chat_request_set_response_format_*). */
+#define GW_HAS_STRUCTURED_OUTPUT 1
 
 /* ---------------------------------------------------------------- status */
 
@@ -247,6 +249,25 @@ GW_API gw_status gw_chat_request_set_tool_choice(gw_chat_request *request, const
 GW_API gw_status gw_chat_request_set_tool_choice_function(gw_chat_request *request, const char *name);
 /** false asks for at most one call per response; needs tools. */
 GW_API gw_status gw_chat_request_set_parallel_tool_calls(gw_chat_request *request, bool parallel);
+/**
+ * Structured output (D-040): ask for a reply whose text is JSON matching
+ * `schema_json`, sent as response_format {"type": "json_schema", ...}.
+ * `name` is 1 to 64 of A-Z, a-z, 0-9, _ and -; `description` may be NULL;
+ * `schema_json` is a JSON Schema object whose type is object (GW_E_CONFIG when
+ * it is not a JSON object). Replaces any earlier response format. The answer
+ * comes back as the message's ordinary text. A bad format is refused
+ * (response_format_invalid), and a model alias whose route does not take
+ * structured output refuses the call (structured_output_unsupported).
+ */
+GW_API gw_status gw_chat_request_set_response_format_json_schema(gw_chat_request *request, const char *name,
+                                                                 const char *description, const char *schema_json);
+/**
+ * Set the json_schema response format's `strict`; unset sends none. Needs
+ * gw_chat_request_set_response_format_json_schema first (GW_E_CONFIG otherwise).
+ */
+GW_API gw_status gw_chat_request_set_response_format_strict(gw_chat_request *request, bool strict);
+/** response_format {"type": "text"}: no constraint. Replaces any earlier response format. */
+GW_API gw_status gw_chat_request_set_response_format_text(gw_chat_request *request);
 /**
  * Append a call the model made to the last message, which must be an
  * assistant message (GW_E_CONFIG otherwise): send a response's calls back

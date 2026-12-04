@@ -243,6 +243,55 @@ GW_API gw_status gw_chat_request_set_parallel_tool_calls(gw_chat_request *reques
     return set_number(request, "parallel_tool_calls", yyjson_mut_bool(request->doc, parallel));
 }
 
+GW_API gw_status gw_chat_request_set_response_format_json_schema(gw_chat_request *request, const char *name,
+                                                                 const char *description, const char *schema_json) {
+    if (!request || !name || !schema_json) {
+        return GW_E_CONFIG;
+    }
+    yyjson_doc *parsed = yyjson_read_opts((char *)schema_json, strlen(schema_json), YYJSON_READ_NOFLAG,
+                                          gw_json_allocator(), NULL);
+    if (!parsed || !yyjson_is_obj(yyjson_doc_get_root(parsed))) {
+        yyjson_doc_free(parsed);
+        return GW_E_CONFIG;
+    }
+    yyjson_mut_val *schema = yyjson_val_mut_copy(request->doc, yyjson_doc_get_root(parsed));
+    yyjson_doc_free(parsed);
+    yyjson_mut_val *format = yyjson_mut_obj(request->doc);
+    yyjson_mut_val *json_schema = yyjson_mut_obj(request->doc);
+    if (!schema || !format || !json_schema || !yyjson_mut_obj_add_str(request->doc, format, "type", "json_schema") ||
+        !yyjson_mut_obj_add_strcpy(request->doc, json_schema, "name", name) ||
+        (description && !yyjson_mut_obj_add_strcpy(request->doc, json_schema, "description", description)) ||
+        !yyjson_mut_obj_add_val(request->doc, json_schema, "schema", schema) ||
+        !yyjson_mut_obj_add_val(request->doc, format, "json_schema", json_schema)) {
+        return GW_E_NOMEM;
+    }
+    return set_number(request, "response_format", format);
+}
+
+GW_API gw_status gw_chat_request_set_response_format_strict(gw_chat_request *request, bool strict) {
+    if (!request) {
+        return GW_E_CONFIG;
+    }
+    yyjson_mut_val *format = yyjson_mut_obj_get(yyjson_mut_doc_get_root(request->doc), "response_format");
+    yyjson_mut_val *json_schema = yyjson_mut_obj_get(format, "json_schema");
+    if (!json_schema) {
+        return GW_E_CONFIG;
+    }
+    yyjson_mut_obj_remove_key(json_schema, "strict");
+    return yyjson_mut_obj_add_bool(request->doc, json_schema, "strict", strict) ? GW_OK : GW_E_NOMEM;
+}
+
+GW_API gw_status gw_chat_request_set_response_format_text(gw_chat_request *request) {
+    if (!request) {
+        return GW_E_CONFIG;
+    }
+    yyjson_mut_val *format = yyjson_mut_obj(request->doc);
+    if (!format || !yyjson_mut_obj_add_str(request->doc, format, "type", "text")) {
+        return GW_E_NOMEM;
+    }
+    return set_number(request, "response_format", format);
+}
+
 GW_API gw_status gw_chat_request_add_tool_call(gw_chat_request *request, const char *id, const char *name,
                                                const char *arguments) {
     if (!request || !id || !name || !arguments) {

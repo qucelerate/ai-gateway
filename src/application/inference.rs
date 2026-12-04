@@ -84,6 +84,9 @@ pub struct PublicModelAlias {
     pub tools: bool,
     /// Whether every deployment the route may reach takes images (D-036).
     pub images: bool,
+    /// Whether every deployment the route may reach takes structured
+    /// output (D-040).
+    pub structured_output: bool,
     /// The sizes and qualities every deployment the route may reach takes
     /// (D-037); empty for other operations.
     pub image_options: Vec<crate::domain::catalog::ImageOption>,
@@ -126,6 +129,7 @@ impl PublicModelCatalog {
                     provider_family: None,
                     tools: true,
                     images: true,
+                    structured_output: true,
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -144,6 +148,7 @@ impl PublicModelCatalog {
                     provider_family: None,
                     tools: true,
                     images: true,
+                    structured_output: true,
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -162,6 +167,7 @@ impl PublicModelCatalog {
                     provider_family: None,
                     tools: true,
                     images: true,
+                    structured_output: true,
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -180,6 +186,7 @@ impl PublicModelCatalog {
                     provider_family: Some("openai".into()),
                     tools: true,
                     images: true,
+                    structured_output: true,
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -200,6 +207,7 @@ impl PublicModelCatalog {
                     provider_family: Some("openai".into()),
                     tools: true,
                     images: true,
+                    structured_output: true,
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -282,6 +290,7 @@ impl PublicModelCatalog {
             provider_family: Some(route.family),
             tools: route.tools,
             images: route.images,
+            structured_output: route.structured_output,
             image_options: route.image_options,
             image_prices: route.image_prices,
             audio_input: route.audio_input,
@@ -317,6 +326,10 @@ pub enum InferenceFacadeError {
     /// images (D-036).
     #[error("this model alias does not take images")]
     ImagesUnsupported,
+    /// The request asks for structured output and the alias's route does
+    /// not take it (D-040).
+    #[error("this model alias does not take structured output")]
+    StructuredOutputUnsupported,
     /// No size and quality the alias's route takes matches the image
     /// generation request's, on every deployment it may reach (D-037).
     #[error("this model alias does not generate images of the size and quality asked for")]
@@ -344,6 +357,9 @@ pub(crate) fn check_capabilities(
     }
     if request.uses_audio() && !alias.audio_input {
         return Err(InferenceFacadeError::AudioInputUnsupported);
+    }
+    if request.uses_structured_output() && !alias.structured_output {
+        return Err(InferenceFacadeError::StructuredOutputUnsupported);
     }
     check_tools(alias, request)
 }
@@ -1319,6 +1335,7 @@ mod tests {
             reasoning_allowance_tokens: 0,
             tools: false,
             images: false,
+            structured_output: false,
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: false,
@@ -1454,6 +1471,7 @@ mod tests {
             provider_family: Some("openai".into()),
             tools: false,
             images: false,
+            structured_output: false,
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: false,
@@ -1499,6 +1517,7 @@ mod tests {
             provider_family: Some(family.into()),
             tools: true,
             images: true,
+            structured_output: true,
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: true,

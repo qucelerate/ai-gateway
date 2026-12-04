@@ -298,6 +298,12 @@ pub struct CapabilityManifest {
     /// without it keep their digest.
     #[serde(default, skip_serializing_if = "is_false")]
     pub images: bool,
+    /// Whether the deployment takes structured output: an answer held to a
+    /// JSON Schema (D-040). Only chat capabilities may; false, the default,
+    /// refuses requests that ask for it. Omitted from the manifest when
+    /// false, so releases without it keep their digest.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub structured_output: bool,
     /// The sizes and qualities an image generation deployment takes
     /// (D-037), the first its default. Required on an `image_generation`
     /// capability and refused on any other; omitted from the manifest when
@@ -1046,8 +1052,9 @@ impl CatalogManifest {
                         return Err(CatalogError::InvalidGraph);
                     }
                 }
-                // Images are a chat feature (D-036).
-                if capability.images
+                // Images and structured output are chat features (D-036,
+                // D-040).
+                if (capability.images || capability.structured_output)
                     && !matches!(
                         operation,
                         CatalogOperation::Chat
@@ -2228,32 +2235,35 @@ mod tests {
     }
 
     #[test]
-    fn images_are_a_chat_capability_left_out_of_the_digest_when_off() {
-        let (_, without) =
-            CatalogManifest::parse(&serde_json::to_vec(&manifest()).unwrap()).unwrap();
-        let mut value = serde_json::to_value(manifest()).unwrap();
-        assert!(
-            value["deployments"][0]["capabilities"][0]
-                .get("images")
-                .is_none()
-        );
-        value["deployments"][0]["capabilities"][0]["images"] = false.into();
-        let (_, explicit_off) =
-            CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(without, explicit_off);
-        value["deployments"][0]["capabilities"][0]["images"] = true.into();
-        let (_, with) = CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_ne!(without, with);
-        let mut embeddings = single_route(
-            ProviderFamily::OpenAi,
-            CatalogOperation::Embeddings,
-            ChatInputCountMode::Unsupported,
-        );
-        embeddings["deployments"][0]["capabilities"][0]["images"] = true.into();
-        assert!(matches!(
-            parse(&embeddings),
-            Err(CatalogError::InvalidGraph)
-        ));
+    fn images_and_structured_output_are_chat_capabilities_left_out_of_the_digest_when_off() {
+        // Images (D-036) and structured output (D-040) alike.
+        for flag in ["images", "structured_output"] {
+            let (_, without) =
+                CatalogManifest::parse(&serde_json::to_vec(&manifest()).unwrap()).unwrap();
+            let mut value = serde_json::to_value(manifest()).unwrap();
+            assert!(
+                value["deployments"][0]["capabilities"][0]
+                    .get(flag)
+                    .is_none()
+            );
+            value["deployments"][0]["capabilities"][0][flag] = false.into();
+            let (_, explicit_off) =
+                CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(without, explicit_off, "{flag}");
+            value["deployments"][0]["capabilities"][0][flag] = true.into();
+            let (_, with) = CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_ne!(without, with, "{flag}");
+            let mut embeddings = single_route(
+                ProviderFamily::OpenAi,
+                CatalogOperation::Embeddings,
+                ChatInputCountMode::Unsupported,
+            );
+            embeddings["deployments"][0]["capabilities"][0][flag] = true.into();
+            assert!(
+                matches!(parse(&embeddings), Err(CatalogError::InvalidGraph)),
+                "{flag}"
+            );
+        }
     }
 
     #[test]

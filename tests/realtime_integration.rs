@@ -928,12 +928,14 @@ async fn client_secrets_open_one_session_on_their_alias() {
         (404, Some("realtime_unsupported"))
     );
 
-    let (status, secret) = mint(json!({"model": "voice", "expires_in": 30})).await;
-    assert_eq!(status, 200, "{secret}");
-    assert_eq!(secret["model"], "voice");
-    let value = secret["value"].as_str().unwrap().to_owned();
+    let (status, minted) = mint(json!({"model": "voice", "expires_in": 30})).await;
+    // On failure the body is a problem; on success it holds the secret, so
+    // only the problem's code and detail are ever printed.
+    assert_eq!(status, 200, "{} {}", minted["code"], minted["detail"]);
+    assert_eq!(minted["model"], "voice");
+    let value = minted["value"].as_str().unwrap().to_owned();
     assert!(value.starts_with("gwrt_"));
-    let expires_at = secret["expires_at"].as_i64().unwrap();
+    let expires_at = minted["expires_at"].as_i64().unwrap();
     let now = chrono::Utc::now().timestamp();
     assert!((now + 25..=now + 35).contains(&expires_at));
     // Only its hash is stored.

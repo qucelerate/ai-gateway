@@ -215,6 +215,36 @@ func (c ToolChoice) MarshalJSON() ([]byte, error) { return json.Marshal(c.value)
 
 func (c *ToolChoice) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, &c.value) }
 
+// ResponseFormat asks for structured output (D-040): JSONSchemaFormat makes
+// the reply's text JSON matching a schema; ResponseFormatText asks for no
+// constraint. A bad format is refused (response_format_invalid), and a model
+// alias whose route does not take structured output refuses the request
+// (structured_output_unsupported). The answer comes back as the message's
+// ordinary text.
+type ResponseFormat struct {
+	Type       string      `json:"type"`
+	JSONSchema *JSONSchema `json:"json_schema,omitempty"`
+}
+
+// JSONSchema is a ResponseFormat's schema. Name is 1 to 64 of A-Z, a-z,
+// 0-9, _ and -; Schema is a JSON Schema whose type is object. Strict nil is
+// not sent.
+type JSONSchema struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema"`
+	Strict      *bool           `json:"strict,omitempty"`
+}
+
+// ResponseFormatText asks for plain text, no constraint.
+var ResponseFormatText = ResponseFormat{Type: "text"}
+
+// JSONSchemaFormat is a json_schema ResponseFormat named name; description
+// may be empty and strict nil.
+func JSONSchemaFormat(name, description string, schema json.RawMessage, strict *bool) ResponseFormat {
+	return ResponseFormat{Type: "json_schema", JSONSchema: &JSONSchema{name, description, schema, strict}}
+}
+
 // ChatRequest is the body of a chat call. Temperature (0 to 2) and
 // MaxTokens (1 to 4096) are optional; use Float and Int to set them.
 type ChatRequest struct {
@@ -228,6 +258,8 @@ type ChatRequest struct {
 	ToolChoice *ToolChoice `json:"tool_choice,omitempty"`
 	// ParallelToolCalls false asks for at most one call per response.
 	ParallelToolCalls *bool `json:"parallel_tool_calls,omitempty"`
+	// ResponseFormat asks for structured output; nil sends none.
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
 }
 
 // EmbeddingRequest is the body of an embeddings call: 1 to 128 non-empty

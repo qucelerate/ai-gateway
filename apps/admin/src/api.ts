@@ -563,6 +563,9 @@ export type ManifestCapability = {
   tools?: boolean;
   /** Whether the deployment takes images in chat messages (D-036); absent: false. Chat only. */
   images?: boolean;
+  /** Whether the deployment holds chat answers to a JSON Schema, structured
+   * output (D-040); absent: false. Chat only. */
+  structured_output?: boolean;
   /** The sizes and qualities an image generation deployment takes, the first
    * its default (D-037). Required on `image_generation`, absent elsewhere. */
   image_options?: ImageOption[];

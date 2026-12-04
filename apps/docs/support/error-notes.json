@@ -188,6 +188,14 @@
       "causes": "A message carries an image and the alias's route does not take images: not every deployment it routes to is set to take them.",
       "action": "Use an alias whose model reads images, or ask an administrator to set Images on its deployments' chat capability."
     },
+    "response_format_invalid": {
+      "causes": "The request's `response_format` is malformed: a `type` other than `text` or `json_schema` (`json_object` is refused), a `json_schema` without a valid `name` (1 to 64 letters, digits, underscores or hyphens), a `schema` that is not an object schema with `\"type\": \"object\"`, a schema over 64 KiB, or a field the format does not have.",
+      "action": "Send `{\"type\": \"json_schema\", \"json_schema\": {\"name\": ..., \"schema\": {\"type\": \"object\", ...}}}`; for a list or a single value, wrap it in an object. The detail names what to fix."
+    },
+    "structured_output_unsupported": {
+      "causes": "The request asks for structured output and the alias's route does not take it: not every deployment it routes to is set to take it.",
+      "action": "Use an alias whose model holds answers to a schema, or ask an administrator to set Structured output on its deployments' chat capability."
+    },
     "image_options_unsupported": {
       "causes": "An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL·E 3 and Gemini image models make one image per call, DALL·E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG.",
       "action": "Leave `size` and `quality` out to take the route's default, or ask for one the alias lists; send `n: 1` or `output_format: \"png\"` where the detail says the model needs it. An administrator adds sizes and qualities on the deployments' image generation capability."
