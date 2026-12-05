@@ -37,6 +37,11 @@ pub(crate) const EMBEDDINGS_PATH: &str = "/api/inference/v1/embeddings";
 pub(crate) const IMAGE_GENERATIONS_PATH: &str = "/api/inference/v1/images/generations";
 pub(crate) const TRANSCRIPTIONS_PATH: &str = "/api/inference/v1/audio/transcriptions";
 pub(crate) const SPEECH_PATH: &str = "/api/inference/v1/audio/speech";
+pub(crate) const MODELS_PATH: &str = "/api/inference/v1/models";
+pub(crate) const MODEL_PATH: &str = "/api/inference/v1/models/{model}";
+/// [`MODEL_PATH`] as routed: an alias may hold `/`, so the rest of the path
+/// is the name.
+pub(crate) const MODEL_ROUTE: &str = "/api/inference/v1/models/{*model}";
 /// The least body a transcription's form may take (D-038): a 25 MB clip and
 /// its fields, whatever `GATEWAY_INFERENCE_MAX_BODY_BYTES` says.
 pub(crate) const TRANSCRIPTION_MAX_BODY_BYTES: usize = 26 * 1024 * 1024;
@@ -245,6 +250,15 @@ mod tests {
                 ProblemCode::RealtimeRequestInvalid => 54,
                 ProblemCode::ResponseFormatInvalid => 55,
                 ProblemCode::StructuredOutputUnsupported => 56,
+                ProblemCode::ReasoningEffortInvalid => 57,
+                ProblemCode::ReasoningEffortUnsupported => 58,
+                ProblemCode::BrowserCredentialRefused => 59,
+                ProblemCode::McpServerNotFound => 60,
+                ProblemCode::McpSessionRequired => 61,
+                ProblemCode::McpSessionNotFound => 62,
+                ProblemCode::McpRequestInvalid => 63,
+                ProblemCode::McpServerUnavailable => 64,
+                ProblemCode::McpServerTimeout => 65,
             }
         }
         let all = [
@@ -305,6 +319,15 @@ mod tests {
             ProblemCode::RealtimeRequestInvalid,
             ProblemCode::ResponseFormatInvalid,
             ProblemCode::StructuredOutputUnsupported,
+            ProblemCode::ReasoningEffortInvalid,
+            ProblemCode::ReasoningEffortUnsupported,
+            ProblemCode::BrowserCredentialRefused,
+            ProblemCode::McpServerNotFound,
+            ProblemCode::McpSessionRequired,
+            ProblemCode::McpSessionNotFound,
+            ProblemCode::McpRequestInvalid,
+            ProblemCode::McpServerUnavailable,
+            ProblemCode::McpServerTimeout,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -371,8 +394,17 @@ mod tests {
         let realtime = [
             (crate::transport::realtime::REALTIME_PATH, "get"),
             (crate::transport::realtime::CLIENT_SECRETS_PATH, "post"),
+            (crate::transport::browser::CLIENT_SECRETS_PATH, "post"),
         ];
-        assert_eq!(paths.len(), expected.len() + batches.len() + realtime.len());
+        let models = [MODELS_PATH, MODEL_PATH];
+        assert_eq!(
+            paths.len(),
+            expected.len() + batches.len() + realtime.len() + models.len()
+        );
+        for path in models {
+            assert!(paths.contains_key(path), "missing OpenAPI path {path}");
+            assert!(paths[path].get("get").is_some(), "{path} is a GET");
+        }
         for (path, method) in realtime {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");
             assert_eq!(
@@ -740,6 +772,29 @@ pub(crate) enum ProblemCode {
     ResponseFormatInvalid,
     /// The alias's route does not take structured output (D-040).
     StructuredOutputUnsupported,
+    /// A `reasoning_effort` that is not one of D-041's levels.
+    ReasoningEffortInvalid,
+    /// The alias's route does not take the reasoning effort asked for
+    /// (D-041).
+    ReasoningEffortUnsupported,
+    /// A browser's credential is refused (D-042): a gateway key sent from a
+    /// page, or a browser client secret sent from another origin or for
+    /// another alias.
+    BrowserCredentialRefused,
+    /// The served catalog release has no MCP server of that name (D-043).
+    McpServerNotFound,
+    /// A request other than `initialize` came without `Mcp-Session-Id`.
+    McpSessionRequired,
+    /// The `Mcp-Session-Id` is unknown, ended, expired, or another key's.
+    McpSessionNotFound,
+    /// The MCP request is not one JSON-RPC message the gateway forwards.
+    McpRequestInvalid,
+    /// The MCP server could not be reached or used before a session
+    /// existed: refused by the egress guard, its credential missing, or it
+    /// failed.
+    McpServerUnavailable,
+    /// The MCP server did not answer within the gateway's timeout.
+    McpServerTimeout,
 }
 
 impl ProblemCode {
@@ -802,6 +857,15 @@ impl ProblemCode {
             Self::RealtimeRequestInvalid => "realtime_request_invalid",
             Self::ResponseFormatInvalid => "response_format_invalid",
             Self::StructuredOutputUnsupported => "structured_output_unsupported",
+            Self::ReasoningEffortInvalid => "reasoning_effort_invalid",
+            Self::ReasoningEffortUnsupported => "reasoning_effort_unsupported",
+            Self::BrowserCredentialRefused => "browser_credential_refused",
+            Self::McpServerNotFound => "mcp_server_not_found",
+            Self::McpSessionRequired => "mcp_session_required",
+            Self::McpSessionNotFound => "mcp_session_not_found",
+            Self::McpRequestInvalid => "mcp_request_invalid",
+            Self::McpServerUnavailable => "mcp_server_unavailable",
+            Self::McpServerTimeout => "mcp_server_timeout",
         }
     }
 
@@ -890,6 +954,25 @@ impl ProblemCode {
             Self::StructuredOutputUnsupported => {
                 "this model alias does not take structured output: not every deployment it routes to is set to take it"
             }
+            Self::ReasoningEffortInvalid => {
+                "reasoning_effort must be none, minimal, low, medium, high, xhigh or max"
+            }
+            Self::ReasoningEffortUnsupported => {
+                "this model alias does not take this reasoning_effort: not every deployment it routes to is set to take it"
+            }
+            Self::BrowserCredentialRefused => {
+                "a request from a web page must use a browser client secret minted for this model alias and this page's origin"
+            }
+            Self::McpServerNotFound => "the organization's catalog has no MCP server of this name",
+            Self::McpSessionRequired => {
+                "the Mcp-Session-Id header is required: send initialize first and use the session id it returns"
+            }
+            Self::McpSessionNotFound => {
+                "the MCP session is unknown, ended or expired, or was opened by another API key; send initialize again"
+            }
+            Self::McpRequestInvalid => "the MCP request must be one JSON-RPC 2.0 message",
+            Self::McpServerUnavailable => "the MCP server could not be reached",
+            Self::McpServerTimeout => "the MCP server did not answer in time",
         }
     }
 }
@@ -1352,6 +1435,7 @@ impl From<RequestBoundError> for ProblemCode {
             RequestBoundError::ChatToolsInvalid(_) => Self::ChatToolsInvalid,
             RequestBoundError::ChatContentInvalid(_) => Self::ChatContentInvalid,
             RequestBoundError::ResponseFormatInvalid(_) => Self::ResponseFormatInvalid,
+            RequestBoundError::ReasoningEffortInvalid => Self::ReasoningEffortInvalid,
         }
     }
 }
@@ -1433,6 +1517,12 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::StructuredOutputUnsupported => problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::StructuredOutputUnsupported,
+            path,
+            id,
+        ),
+        InferenceFacadeError::ReasoningEffortUnsupported => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::ReasoningEffortUnsupported,
             path,
             id,
         ),
@@ -1579,6 +1669,115 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
     }
 }
 
+/// One model in OpenAI's listing shape, with what the gateway adds.
+#[derive(Serialize)]
+struct ModelResponse {
+    id: String,
+    object: &'static str,
+    /// OpenAI's field; the gateway has no creation time for an alias.
+    created: i64,
+    owned_by: &'static str,
+    /// The operations the alias serves for this key (gateway extension).
+    operations: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+}
+
+impl From<crate::application::inference::ListedModel> for ModelResponse {
+    fn from(model: crate::application::inference::ListedModel) -> Self {
+        Self {
+            id: model.name,
+            object: "model",
+            created: 0,
+            owned_by: "gateway",
+            operations: model.operations,
+            max_output_tokens: model.max_output_tokens,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ModelListResponse {
+    object: &'static str,
+    data: Vec<ModelResponse>,
+}
+
+/// `GET /api/inference/v1/models`: the aliases the key may call, in
+/// OpenAI's list shape. Nothing is held or charged.
+pub async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let id = request_id(&headers);
+    let identity = match authenticate(
+        &state,
+        &headers,
+        &[ApiKeyScope::Inference, ApiKeyScope::Embeddings],
+        &id,
+        MODELS_PATH,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let data = state
+        .inference()
+        .models(&identity)
+        .await
+        .into_iter()
+        .map(ModelResponse::from)
+        .collect();
+    with_id(
+        Json(ModelListResponse {
+            object: "list",
+            data,
+        })
+        .into_response(),
+        &id,
+    )
+}
+
+/// `GET /api/inference/v1/models/{model}`: one alias the key may call.
+pub async fn model(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = request_id(&headers);
+    let identity = match authenticate(
+        &state,
+        &headers,
+        &[ApiKeyScope::Inference, ApiKeyScope::Embeddings],
+        &id,
+        MODEL_PATH,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    match state
+        .inference()
+        .models(&identity)
+        .await
+        .into_iter()
+        .find(|model| model.name == name)
+    {
+        Some(model) => with_id(Json(ModelResponse::from(model)).into_response(), &id),
+        None => problem(
+            StatusCode::NOT_FOUND,
+            ProblemCode::ModelUnavailable,
+            MODEL_PATH,
+            &id,
+        ),
+    }
+}
+
+fn with_id(mut response: Response, id: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
 pub async fn chat(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1718,15 +1917,7 @@ pub async fn image_generations(
     };
     let (alias, request) = match crate::domain::public_request::image_generation_request(body) {
         Ok(value) => value,
-        Err(detail) => {
-            return problem_with_detail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ProblemCode::ImageRequestInvalid,
-                detail,
-                path,
-                &id,
-            );
-        }
+        Err(detail) => return image_invalid(detail, path, &id),
     };
     match state
         .inference()
@@ -1742,8 +1933,27 @@ pub async fn image_generations(
                 .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
             result
         }
-        Err(InferenceFacadeError::Accounting(
-            crate::application::AccountingServiceError::Provider(error),
+        Err(error) => image_error(error, path, &id),
+    }
+}
+
+/// An image request's body that fails its bounds (D-037).
+pub(crate) fn image_invalid(detail: &'static str, path: &str, id: &str) -> Response {
+    problem_with_detail(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ProblemCode::ImageRequestInvalid,
+        detail,
+        path,
+        id,
+    )
+}
+
+/// An image generation's failure: a deployment's refusal before anything
+/// was sent is `image_options_unsupported`, the rest as for any request.
+pub(crate) fn image_error(error: InferenceFacadeError, path: &str, id: &str) -> Response {
+    match error {
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Provider(
+            error,
         )) if error.category()
             == crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
             && error.was_not_sent() =>
@@ -1753,10 +1963,10 @@ pub async fn image_generations(
                 ProblemCode::ImageOptionsUnsupported,
                 IMAGE_REQUEST_UNSUPPORTED_DETAIL,
                 path,
-                &id,
+                id,
             )
         }
-        Err(error) => accounting_error(error, path, &id),
+        error => accounting_error(error, path, id),
     }
 }
 

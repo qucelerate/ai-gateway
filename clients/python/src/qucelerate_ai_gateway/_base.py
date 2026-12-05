@@ -18,7 +18,7 @@ from . import __version__
 from ._errors import ConfigError, GatewayError, DecodeError, HTTPError, ProblemError, ProtocolError, StreamError
 from ._sse import MAX_EVENT_BYTES, OversizedEvent, SseParser
 from ._types import (
-    KNOWN_EVENTS, MessageLike, ResponseFormatLike, StreamEvent, ToolChoice, ToolLike, Usage, content_wire, decode_event,
+    KNOWN_EVENTS, MessageLike, ReasoningEffort, ResponseFormatLike, StreamEvent, ToolChoice, ToolLike, Usage, content_wire, decode_event,
 )
 
 CHAT_PATH = "/api/inference/v1/chat/completions"
@@ -108,6 +108,7 @@ def chat_body(
     tool_choice: Optional[ToolChoice] = None,
     parallel_tool_calls: Optional[bool] = None,
     response_format: Optional[ResponseFormatLike] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
 ) -> Dict[str, Any]:
     body: Dict[str, Any] = {"model": model, "messages": [_message(message) for message in messages]}
     if temperature is not None:
@@ -122,6 +123,8 @@ def chat_body(
         body["parallel_tool_calls"] = parallel_tool_calls
     if response_format is not None:
         body["response_format"] = _response_format(response_format)
+    if reasoning_effort is not None:
+        body["reasoning_effort"] = reasoning_effort
     return body
 
 
@@ -524,3 +527,23 @@ def realtime_subprotocols(secret: str) -> List[str]:
     """The WebSocket subprotocols that open a session with a client secret:
     ``realtime`` and ``gateway-client-secret.<secret>``."""
     return [REALTIME_SUBPROTOCOL, CLIENT_SECRET_SUBPROTOCOL_PREFIX + secret]
+
+
+# Browser apps (D-042): the app's server mints a secret a web page sends as
+# its key to call one model alias through the Gemini API's endpoints.
+BROWSER_CLIENT_SECRETS_PATH = "/api/inference/v1/client_secrets"
+
+
+def browser_secret_body(
+    model: str, origin: Optional[str], expires_in: Optional[int], user: Optional[str]
+) -> Dict[str, Any]:
+    """A browser client secret request; options left None (`origin` too) are
+    not sent. Bounds are checked by the gateway (``invalid_request_body``)."""
+    body: Dict[str, Any] = {"model": model}
+    if origin is not None:
+        body["origin"] = origin
+    if expires_in is not None:
+        body["expires_in"] = expires_in
+    if user is not None:
+        body["user"] = user
+    return body

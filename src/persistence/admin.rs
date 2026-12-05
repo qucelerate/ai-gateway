@@ -1017,6 +1017,7 @@ async fn validate_target_scope(
             | AuditTargetResource::ModelMaster
             | AuditTargetResource::ModelMasterLink
             | AuditTargetResource::ModelAgreement
+            | AuditTargetResource::McpServer
             | AuditTargetResource::BatchSettings
             | AuditTargetResource::BatchStaging
             | AuditTargetResource::Batch
@@ -1292,6 +1293,20 @@ async fn validate_target_scope(
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT resource_id FROM gateway.admin_resource_version
                  WHERE organization_id = $1 AND resource_type = 'model_agreement'
+                   AND resource_id = $2",
+            )
+            .bind(request.organization_id.0)
+            .bind(request.target_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+            false,
+        ),
+        // An MCP server's discoveries and approvals (D-043) have no row of
+        // their own either: the first write seeds their version.
+        (AuditTargetResource::McpServer, None) => (
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT resource_id FROM gateway.admin_resource_version
+                 WHERE organization_id = $1 AND resource_type = 'mcp_server'
                    AND resource_id = $2",
             )
             .bind(request.organization_id.0)
@@ -1684,6 +1699,10 @@ fn permission_can_create(
             matches!(permission, AdminPermission::CatalogWrite)
                 && operation == "model_agreement.accept"
         }
+        AuditTargetResource::McpServer => {
+            matches!(permission, AdminPermission::CatalogWrite)
+                && matches!(operation, "mcp_server.discover" | "mcp_server.approve")
+        }
         AuditTargetResource::ModelMasterLink => {
             matches!(permission, AdminPermission::CatalogWrite)
                 && operation == "model_master_link.set"
@@ -1813,6 +1832,7 @@ async fn validate_create_parent(
         | (AuditTargetResource::ModelMaster, None)
         | (AuditTargetResource::ModelMasterLink, None)
         | (AuditTargetResource::ModelAgreement, None)
+        | (AuditTargetResource::McpServer, None)
         | (AuditTargetResource::BatchSettings, None)
         | (AuditTargetResource::BatchStaging, None)
         | (AuditTargetResource::Batch, None)
@@ -1849,6 +1869,7 @@ async fn validate_create_parent(
             | AuditTargetResource::ModelMaster
             | AuditTargetResource::ModelMasterLink
             | AuditTargetResource::ModelAgreement
+            | AuditTargetResource::McpServer
             | AuditTargetResource::BatchSettings
             | AuditTargetResource::BatchStaging
             | AuditTargetResource::Batch
@@ -2068,6 +2089,7 @@ fn target_name(target: AuditTargetResource) -> &'static str {
         AuditTargetResource::ModelMaster => "model_master",
         AuditTargetResource::ModelMasterLink => "model_master_link",
         AuditTargetResource::ModelAgreement => "model_agreement",
+        AuditTargetResource::McpServer => "mcp_server",
         AuditTargetResource::BatchSettings => "batch_settings",
         AuditTargetResource::BatchStaging => "batch_staging",
         AuditTargetResource::Batch => "batch",

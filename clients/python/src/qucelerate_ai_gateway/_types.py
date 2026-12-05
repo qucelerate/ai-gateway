@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Union
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Union
 
 
 def _wire(value: Any) -> Any:
@@ -205,6 +205,11 @@ class JsonSchemaFormat(_Wire):
 #: A `JsonSchemaFormat`, or the wire dict itself (``{"type": "text"}`` asks
 #: for no constraint).
 ResponseFormatLike = Union[JsonSchemaFormat, Mapping[str, Any]]
+#: How hard a reasoning model thinks before it answers (D-041), sent as
+#: ``reasoning_effort``. A model alias whose route does not take the level
+#: refuses the request (``reasoning_effort_unsupported``); anything else is
+#: ``reasoning_effort_invalid``.
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 #: ``"auto"``, ``"none"``, ``"required"``, or ``{"type": "function",
 #: "function": {"name": ...}}`` to make the model call that tool.
 ToolChoice = Union[str, Mapping[str, Any]]
@@ -498,6 +503,35 @@ class RealtimeClientSecret(_Wire):
         if not isinstance(expires_at, int) or isinstance(expires_at, bool):
             raise TypeError("expires_at must be an integer")
         return cls(value=value, expires_at=expires_at, model=model, request_id=request_id)
+
+
+@dataclass
+class BrowserClientSecret(_Wire):
+    """A secret a web page sends as its key (D-042), from
+    `Client.browser_client_secret`. The page uses `value` as its API key with
+    Google's Gen AI SDK against the gateway's Gemini API endpoints, and may
+    send it only from `origin` and only for the alias `model`, until
+    `expires_at` (Unix seconds). `origin` is None for a server's secret,
+    which the gateway takes only from requests with no ``Origin`` header.
+    Its repr never shows the secret."""
+
+    value: str = field(repr=False)
+    expires_at: int
+    model: str
+    origin: Optional[str]
+    request_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], request_id: Optional[str] = None) -> "BrowserClientSecret":
+        value, expires_at, model = data["value"], data["expires_at"], data["model"]
+        origin = data["origin"]
+        if not isinstance(value, str) or not isinstance(model, str):
+            raise TypeError("value and model must be strings")
+        if origin is not None and not isinstance(origin, str):
+            raise TypeError("origin must be a string or null")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            raise TypeError("expires_at must be an integer")
+        return cls(value=value, expires_at=expires_at, model=model, origin=origin, request_id=request_id)
 
 
 class StreamEvent(_Wire):

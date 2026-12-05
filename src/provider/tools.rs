@@ -5,7 +5,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::domain::inference::{
-    ChatMessage, ChatRequest, ContentPart, ProviderError, ProviderErrorCategory, ToolChoice,
+    ChatMessage, ChatRequest, ContentPart, ProviderError, ProviderErrorCategory, ReasoningEffort,
+    ToolChoice,
 };
 
 /// A tool call's arguments as the JSON object providers other than OpenAI's
@@ -96,6 +97,9 @@ pub(crate) struct WireTools {
     pub(crate) parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) response_format: Option<Value>,
+    /// OpenAI's `reasoning_effort` (D-041), the level as it is named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<&'static str>,
 }
 
 /// The request's structured output as OpenAI's `response_format` (D-040).
@@ -159,14 +163,31 @@ pub(crate) fn closed_objects(schema: &Value) -> Value {
     }
 }
 
+/// The request's reasoning effort as Claude's `output_config.effort`
+/// (D-041), on Anthropic's API, Azure AI Foundry, Agent Platform and
+/// Bedrock alike. Claude has no `none` or `minimal` level: those are
+/// refused before anything is sent. Which of the others a model takes is
+/// the catalog's to say, so they pass as they are.
+pub(crate) fn claude_effort(request: &ChatRequest) -> Result<Option<&'static str>, ProviderError> {
+    match request.reasoning_effort {
+        None => Ok(None),
+        Some(ReasoningEffort::None | ReasoningEffort::Minimal) => Err(ProviderError::not_sent(
+            ProviderErrorCategory::UnsupportedFeature,
+        )),
+        Some(effort) => Ok(Some(effort.as_str())),
+    }
+}
+
 pub(crate) fn wire_tools(request: &ChatRequest) -> WireTools {
     let response_format = wire_response_format(request);
+    let reasoning_effort = request.reasoning_effort.map(ReasoningEffort::as_str);
     if request.tools.is_empty() {
         return WireTools {
             tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
             response_format,
+            reasoning_effort,
         };
     }
     WireTools {
@@ -196,6 +217,7 @@ pub(crate) fn wire_tools(request: &ChatRequest) -> WireTools {
         }),
         parallel_tool_calls: request.parallel_tool_calls,
         response_format,
+        reasoning_effort,
     }
 }
 
@@ -337,6 +359,25 @@ mod tests {
         );
         let plain = serde_json::to_value(wire_tools(&tool_conversation())).unwrap();
         assert!(plain.get("response_format").is_none());
+    }
+
+    #[test]
+    fn openai_wire_carries_reasoning_effort_only_when_asked() {
+        use crate::domain::inference::ReasoningEffort;
+        for effort in ReasoningEffort::ALL {
+            let request = ChatRequest {
+                reasoning_effort: Some(effort),
+                ..Default::default()
+            };
+            assert_eq!(
+                serde_json::to_value(wire_tools(&request)).unwrap(),
+                json!({"reasoning_effort": effort.as_str()})
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(wire_tools(&ChatRequest::default())).unwrap(),
+            json!({})
+        );
     }
     use crate::domain::inference::{ChatRole, ToolCall, ToolDefinition};
 

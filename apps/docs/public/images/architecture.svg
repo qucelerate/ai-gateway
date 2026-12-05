@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 380" width="880" height="380" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">QuCelerate AI Gateway architecture</title>
+  <desc id="d">Apps call the gateway with its OpenAI-style API or the Gemini API shape. The gateway checks keys, budgets and rate limits, routes to a deployment, and records usage and traces, in front of OpenAI, Anthropic, AWS Bedrock, Azure, Google Gemini and Vertex AI, and self-hosted OpenAI-compatible models.</desc>
+  <style>
+    .bg { fill: #ffffff; }
+    .card { fill: #f6f8fa; stroke: #d0d7de; }
+    .core { fill: #eef4ff; stroke: #4062d8; }
+    .text { fill: #1f2328; }
+    .muted { fill: #59636e; }
+    .accent { fill: #2f4fc4; }
+    .line { stroke: #8c959f; fill: none; }
+    .arrow { fill: #8c959f; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; }
+      .core { fill: #141d33; stroke: #6d8ef0; }
+      .text { fill: #e6edf3; }
+      .muted { fill: #9198a1; }
+      .accent { fill: #8fa9f5; }
+      .line { stroke: #6e7681; }
+      .arrow { fill: #6e7681; }
+    }
+  </style>
+  <rect class="bg" width="880" height="380" rx="12"/>
+
+  <!-- Apps -->
+  <text class="muted" x="40" y="44" font-size="13" font-weight="600" letter-spacing="0.06em">YOUR APPS</text>
+  <g font-size="14">
+    <rect class="card" x="40" y="62" width="200" height="52" rx="8"/>
+    <text class="text" x="56" y="84" font-weight="600">OpenAI-style API</text>
+    <text class="muted" x="56" y="103" font-size="12">chat, tools, embeddings, batches</text>
+    <rect class="card" x="40" y="126" width="200" height="52" rx="8"/>
+    <text class="text" x="56" y="148" font-weight="600">Google Gen AI SDKs</text>
+    <text class="muted" x="56" y="167" font-size="12">Gemini API shape</text>
+    <rect class="card" x="40" y="190" width="200" height="52" rx="8"/>
+    <text class="text" x="56" y="212" font-weight="600">Voice and images</text>
+    <text class="muted" x="56" y="231" font-size="12">realtime, speech, transcription</text>
+    <rect class="card" x="40" y="254" width="200" height="52" rx="8"/>
+    <text class="text" x="56" y="276" font-weight="600">Our clients, any HTTP</text>
+    <text class="muted" x="56" y="295" font-size="12">Rust, Python, Go, Java, C/C++</text>
+  </g>
+
+  <!-- Gateway -->
+  <rect class="core" x="320" y="62" width="240" height="244" rx="10" stroke-width="1.5"/>
+  <text class="accent" x="340" y="92" font-size="16" font-weight="700">QuCelerate AI Gateway</text>
+  <text class="muted" x="340" y="112" font-size="12">self-hosted, Rust, PostgreSQL</text>
+  <g class="text" font-size="13">
+    <text x="340" y="146">Keys, SSO and service accounts</text>
+    <text x="340" y="174">Budgets and rate limits</text>
+    <text x="340" y="202">Model catalog, prices, routing</text>
+    <text x="340" y="230">Usage, cost and tracing</text>
+    <text x="340" y="258">Admin console and audit</text>
+  </g>
+  <text class="muted" x="340" y="288" font-size="12">Helm chart or Docker Compose</text>
+
+  <!-- Providers -->
+  <text class="muted" x="640" y="44" font-size="13" font-weight="600" letter-spacing="0.06em">PROVIDERS</text>
+  <g font-size="14" font-weight="600">
+    <rect class="card" x="640" y="62" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="84">OpenAI</text>
+    <rect class="card" x="640" y="104" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="126">Anthropic</text>
+    <rect class="card" x="640" y="146" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="168">AWS Bedrock</text>
+    <rect class="card" x="640" y="188" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="210">Azure OpenAI, Foundry</text>
+    <rect class="card" x="640" y="230" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="252">Gemini, Vertex AI</text>
+    <rect class="card" x="640" y="272" width="200" height="34" rx="8"/>
+    <text class="text" x="656" y="294">Self-hosted models</text>
+  </g>
+
+  <!-- Arrows: apps to gateway -->
+  <g class="line" stroke-width="1.5">
+    <path d="M240 88 C 280 88, 280 170, 314 176"/>
+    <path d="M240 152 C 280 152, 280 178, 314 182"/>
+    <path d="M240 216 C 280 216, 280 188, 314 186"/>
+    <path d="M240 280 C 280 280, 280 196, 314 190"/>
+  </g>
+  <path class="arrow" d="M320 183 l-9 -5 v10 z"/>
+
+  <!-- Arrows: gateway to providers -->
+  <g class="line" stroke-width="1.5">
+    <path d="M560 184 C 600 184, 600 79, 634 79"/>
+    <path d="M560 184 C 600 184, 600 121, 634 121"/>
+    <path d="M560 184 C 600 184, 600 163, 634 163"/>
+    <path d="M560 184 C 600 184, 600 205, 634 205"/>
+    <path d="M560 184 C 600 184, 600 247, 634 247"/>
+    <path d="M560 184 C 600 184, 600 289, 634 289"/>
+  </g>
+  <g class="arrow">
+    <path d="M640 79 l-9 -5 v10 z"/>
+    <path d="M640 121 l-9 -5 v10 z"/>
+    <path d="M640 163 l-9 -5 v10 z"/>
+    <path d="M640 205 l-9 -5 v10 z"/>
+    <path d="M640 247 l-9 -5 v10 z"/>
+    <path d="M640 289 l-9 -5 v10 z"/>
+  </g>
+
+  <text class="muted" x="40" y="350" font-size="12">Budgets are reserved before each request and settled at actual cost after it. MIT licensed.</text>
+</svg>

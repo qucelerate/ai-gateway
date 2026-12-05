@@ -657,7 +657,7 @@ function CredentialStatus({ credential, family }: { credential: ProviderCredenti
   if (credential.family !== family) {
     return (
       <span className="field-error" title={`Version ${credential.version}, encryption key ${credential.key_id}`}>
-        Stored for {familyLabels[credential.family]}: requests to this account fail until you replace it.
+        Stored for {credential.family === 'mcp' ? 'an MCP server' : familyLabels[credential.family]}: requests to this account fail until you replace it.
       </span>
     );
   }

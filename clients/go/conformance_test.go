@@ -215,6 +215,14 @@ func runCase(t *testing.T, c *conformanceCase) {
 		if failure == nil {
 			result = asJSON(t, response)
 		}
+	case "browser_client_secret":
+		var request BrowserClientSecretRequest
+		mustDecode(t, c.Call.Body, &request)
+		var response *BrowserClientSecret
+		response, failure = client.BrowserClientSecret(ctx, request, calls...)
+		if failure == nil {
+			result = asJSON(t, response)
+		}
 	case "chat_stream":
 		var request ChatRequest
 		mustDecode(t, c.Call.Body, &request)

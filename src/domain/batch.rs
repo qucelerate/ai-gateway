@@ -541,6 +541,9 @@ fn parse_line(raw: &str, number: u32, endpoint: BatchEndpoint) -> Result<ParsedL
                     public_request::RequestBoundError::ChatToolsInvalid(detail)
                     | public_request::RequestBoundError::ChatContentInvalid(detail)
                     | public_request::RequestBoundError::ResponseFormatInvalid(detail) => detail,
+                    public_request::RequestBoundError::ReasoningEffortInvalid => {
+                        public_request::REASONING_EFFORT_INVALID
+                    }
                     _ => "body is out of bounds",
                 };
                 LineError::line(number, error.code(), message)

@@ -1,7 +1,7 @@
 // Package gateway is a client for the Gateway inference API, contract 1.0.0:
 // chat, streaming chat, embeddings, image generation, transcription, speech,
-// and realtime voice (client secrets and connection details; see
-// RealtimeClientSecret).
+// realtime voice (client secrets and connection details; see
+// RealtimeClientSecret), and browser client secrets (BrowserClientSecret).
 //
 //	client, err := gateway.NewClient("https://gateway.example.com", os.Getenv("GATEWAY_API_KEY"))
 //	response, err := client.Chat(ctx, gateway.ChatRequest{
@@ -11,11 +11,11 @@
 //	fmt.Println(response.Content())
 //
 // The client is a transport wrapper: authorization, budgets, routing and
-// settlement stay on the gateway. Every call but RealtimeClientSecret sends
-// an Idempotency-Key (generated unless you pass WithIdempotencyKey). Calls
-// retry automatically only when the gateway refused the request before
-// reserving anything; see WithMaxRetries. Cancel the context to cancel a
-// call or close a stream.
+// settlement stay on the gateway. Every call but RealtimeClientSecret and
+// BrowserClientSecret sends an Idempotency-Key (generated unless you pass
+// WithIdempotencyKey). Calls retry automatically only when the gateway
+// refused the request before reserving anything; see WithMaxRetries. Cancel
+// the context to cancel a call or close a stream.
 package gateway
 
 import (
@@ -37,7 +37,7 @@ import (
 )
 
 // Version is this client's version.
-const Version = "2026.12.2"
+const Version = "2026.12.3"
 
 const (
 	chatPath          = "/api/inference/v1/chat/completions"

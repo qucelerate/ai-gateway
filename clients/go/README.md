@@ -6,7 +6,7 @@ generation, transcription, speech, and realtime voice client secrets. It is a tr
 the gateway. It uses only the standard library and needs Go 1.22 or later.
 
 ```sh
-go get github.com/qucelerate/ai-gateway/clients/go@v0.202612.2
+go get github.com/qucelerate/ai-gateway/clients/go@v0.202612.3
 ```
 
 The client is released with the gateway, whose versions are calendar
@@ -190,6 +190,36 @@ The mint sends no `Idempotency-Key`: a retry only mints another secret, and
 an unused one expires at `ExpiresAt` (Unix seconds). A `RealtimeClientSecret`
 formats its `Value` redacted.
 
+### Browser apps
+
+A web page can call one model alias directly through the gateway's Gemini
+API endpoints (`/api/inference/gemini`) with Google's `@google/genai` SDK,
+using a browser client secret your server mints in place of a key (D-042).
+The page never sees your gateway key.
+
+```go
+secret, err := client.BrowserClientSecret(ctx, gateway.BrowserClientSecretRequest{
+	Model:     "chat",
+	Origin:    "https://app.example.com", // exactly as the browser sends it
+	ExpiresIn: 900,                       // seconds, 60 to 3600; 0 leaves the gateway's 600
+	User:      "user-42",
+})
+if err != nil {
+	return err
+}
+// Hand secret.Value and secret.ExpiresAt to the page; mint a new one before it expires.
+```
+
+`Origin` has no path or trailing slash (`http://localhost:5173` for a dev
+server); the secret works only from there and only for `Model`. Leave
+`Origin` empty for a server's secret, such as for Gemini Live from Node, where
+the key goes in the URL: the gateway takes it only from requests that carry no
+`Origin` header, and the returned `Origin` is empty. `User` names
+the end user, which the page cannot change. Mint from your server only: a
+request carrying an `Origin` header fails with `browser_credential_refused`.
+The mint sends no `Idempotency-Key`, and a `BrowserClientSecret` formats its
+`Value` redacted.
+
 `go run ./examples/chat` runs the chat example against `GATEWAY_URL` with
 `GATEWAY_API_KEY`.
 
@@ -198,7 +228,7 @@ formats its `Value` redacted.
 - **Idempotency.** Every call sends an `Idempotency-Key`: a generated UUID,
   or the key you pass with `WithIdempotencyKey`. A retry of the call reuses
   it, so the gateway never runs or charges the call twice. The realtime
-  client secret mint is the exception: it takes no key.
+  and browser client secret mints are the exception: they take no key.
 - **Retries.** The client retries automatically only when the gateway
   refused the request before reserving anything (`rate_limit_exceeded`,
   `concurrency_limit_exceeded`, `provider_circuit_open`), at most
@@ -223,7 +253,8 @@ formats its `Value` redacted.
   streams are cut off.
 - **Request IDs.** `ChatResponse.RequestID`, `EmbeddingResponse.RequestID`,
   `ImageGenerationResponse.RequestID`, `TranscriptionResponse.RequestID`,
-  `SpeechResponse.RequestID`, `RealtimeClientSecret.RequestID` and `Stream.RequestID` hold the `X-Request-Id` response header; quote it
+  `SpeechResponse.RequestID`, `RealtimeClientSecret.RequestID`,
+  `BrowserClientSecret.RequestID` and `Stream.RequestID` hold the `X-Request-Id` response header; quote it
   when reporting a problem. `WithRequestID` sends your own.
 - **Secrets.** The API key is never logged; `Client` formats with it
   redacted.

@@ -169,6 +169,14 @@ class ConformanceTest {
                             : client.realtimeClientSecret(request);
                     result = Json.MAPPER.valueToTree(response);
                 }
+                case "browser_client_secret" -> {
+                    BrowserClientSecretRequest request =
+                            Json.convert(call.get("body"), BrowserClientSecretRequest.class);
+                    BrowserClientSecret response = async
+                            ? unwrapJoin(client.browserClientSecretAsync(request))
+                            : client.browserClientSecret(request);
+                    result = Json.MAPPER.valueToTree(response);
+                }
                 case "chat_stream" -> {
                     ChatRequest request = Json.convert(call.get("body"), ChatRequest.class);
                     try (ChatStream stream = async ? unwrapJoin(client.chatStreamAsync(request, options))

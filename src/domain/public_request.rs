@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::inference::{ChatChoice, EmbeddingResponse, FinishReason};
 
 use super::inference::{
-    ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, JsonSchemaFormat, ToolCall,
-    ToolChoice, ToolDefinition,
+    ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, JsonSchemaFormat,
+    ReasoningEffort, ToolCall, ToolChoice, ToolDefinition,
 };
 use super::media::{AudioInput, ImageDetail, ImageInput, MAX_AUDIO_CLIPS, MAX_IMAGES};
 
@@ -56,6 +56,10 @@ pub struct ChatBody {
     /// `text`, or a JSON Schema the answer must follow (D-040).
     #[serde(default)]
     pub response_format: Option<Value>,
+    /// How hard the model thinks (D-041): `none`, `minimal`, `low`,
+    /// `medium`, `high`, `xhigh` or `max`; absent, the provider's default.
+    #[serde(default)]
+    pub reasoning_effort: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -525,6 +529,8 @@ pub enum RequestBoundError {
     /// A `response_format` that breaks the rules of D-040; the detail says
     /// which.
     ResponseFormatInvalid(&'static str),
+    /// A `reasoning_effort` that is not one of D-041's levels.
+    ReasoningEffortInvalid,
 }
 
 impl RequestBoundError {
@@ -541,6 +547,7 @@ impl RequestBoundError {
             Self::ChatToolsInvalid(_) => "chat_tools_invalid",
             Self::ChatContentInvalid(_) => "chat_content_invalid",
             Self::ResponseFormatInvalid(_) => "response_format_invalid",
+            Self::ReasoningEffortInvalid => "reasoning_effort_invalid",
         }
     }
 }
@@ -574,6 +581,13 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
     if let Some(format) = &response_format {
         add(format.bytes())?;
     }
+    let reasoning_effort = match body.reasoning_effort {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            Some(ReasoningEffort::parse(&name).ok_or(RequestBoundError::ReasoningEffortInvalid)?)
+        }
+        Some(_) => return Err(RequestBoundError::ReasoningEffortInvalid),
+    };
     let names: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let tool_choice = match body.tool_choice {
         None => None,
@@ -716,9 +730,14 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
             tool_choice,
             parallel_tool_calls: body.parallel_tool_calls,
             response_format,
+            reasoning_effort,
         },
     ))
 }
+
+/// Why a `reasoning_effort` is refused (D-041).
+pub const REASONING_EFFORT_INVALID: &str =
+    "reasoning_effort must be none, minimal, low, medium, high, xhigh or max";
 
 /// The most bytes a structured output's schema may take as compact JSON.
 pub const MAX_RESPONSE_SCHEMA_BYTES: usize = 64 * 1024;
@@ -1424,6 +1443,43 @@ mod tool_tests {
                 "name": "a", "schema": {"type": "object", "description": "x".repeat(32)}}})))
             .unwrap_err(),
             RequestBoundError::ChatInputBoundExceeded
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_parses_each_level_and_refuses_anything_else() {
+        let with = |effort: Value| {
+            parse(
+                json!({"model": "m", "messages": [{"role": "user", "content": "x"}],
+                         "reasoning_effort": effort}),
+            )
+        };
+        for effort in ReasoningEffort::ALL {
+            assert_eq!(
+                with(json!(effort.as_str())).unwrap().reasoning_effort,
+                Some(effort)
+            );
+        }
+        // Null and absent ask for nothing: the provider's default.
+        assert_eq!(with(Value::Null).unwrap().reasoning_effort, None);
+        let plain =
+            parse(json!({"model": "m", "messages": [{"role": "user", "content": "x"}]})).unwrap();
+        assert_eq!(plain.reasoning_effort, None);
+        for bad in [
+            json!("HIGH"),
+            json!("extreme"),
+            json!(""),
+            json!(3),
+            json!({}),
+        ] {
+            assert_eq!(
+                with(bad).unwrap_err(),
+                RequestBoundError::ReasoningEffortInvalid
+            );
+        }
+        assert_eq!(
+            RequestBoundError::ReasoningEffortInvalid.code(),
+            "reasoning_effort_invalid"
         );
     }
 }

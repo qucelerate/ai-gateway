@@ -148,7 +148,7 @@ def arguments(case: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     options = {key: case["call"][key] for key in ("idempotency_key", "request_id") if key in case["call"]}
     if case["operation"] == "embeddings":
         return {"model": body["model"], "input": body["input"]}, options
-    if case["operation"] in ("images", "audio_speech", "realtime_client_secret"):
+    if case["operation"] in ("images", "audio_speech", "realtime_client_secret", "browser_client_secret"):
         return body, options
     if case["operation"] == "audio_transcriptions":
         file = case["call"]["file"]
@@ -177,6 +177,8 @@ def run_sync(case: Dict[str, Any], url: str, sleeps: List[float]) -> Tuple[Any, 
                 result = client.audio_speech(**call, **options).to_dict()
             elif case["operation"] == "realtime_client_secret":
                 result = client.realtime_client_secret(**call, **options).to_dict()
+            elif case["operation"] == "browser_client_secret":
+                result = client.browser_client_secret(**call, **options).to_dict()
             else:
                 with client.chat_stream(**call, **options) as stream:
                     stream_id = stream.request_id
@@ -209,6 +211,8 @@ async def run_async(case: Dict[str, Any], url: str, sleeps: List[float]) -> Tupl
                 result = (await client.audio_speech(**call, **options)).to_dict()
             elif case["operation"] == "realtime_client_secret":
                 result = (await client.realtime_client_secret(**call, **options)).to_dict()
+            elif case["operation"] == "browser_client_secret":
+                result = (await client.browser_client_secret(**call, **options)).to_dict()
             else:
                 async with await client.chat_stream(**call, **options) as stream:
                     stream_id = stream.request_id

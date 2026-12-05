@@ -310,6 +310,17 @@ std::string realtime_secret_result(const gateway::RealtimeSecret &r) {
     return b.write(root);
 }
 
+std::string browser_secret_result(const gateway::BrowserSecret &r) {
+    Builder b;
+    yyjson_mut_val *root = b.obj();
+    b.put(root, "request_id", b.text(r.request_id));
+    b.put(root, "value", b.text(r.value));
+    b.put(root, "expires_at", b.num(r.expires_at));
+    b.put(root, "model", b.text(r.model));
+    b.put(root, "origin", b.text(r.origin));
+    return b.write(root);
+}
+
 std::string event_data(const gateway::Event &event) {
     Builder b;
     yyjson_mut_val *d = b.obj();
@@ -700,6 +711,9 @@ gateway::ChatRequest chat_request(yyjson_val *body) {
         }
         request.response_format = std::move(format);
     }
+    if (yyjson_val *effort = yyjson_obj_get(body, "reasoning_effort")) {
+        request.reasoning_effort = str(effort);
+    }
     if (yyjson_val *t = yyjson_obj_get(body, "temperature")) {
         request.temperature = yyjson_get_num(t);
     }
@@ -895,6 +909,22 @@ void run_case(yyjson_val *c, const std::string &fixtures) {
             }
             auto secret = client.realtime_client_secret(str(yyjson_obj_get(body, "model")), expires_in, user, call_options);
             check_subset(yyjson_obj_get(expect, "result"), realtime_secret_result(secret), "result");
+        } else if (operation == "browser_client_secret") {
+            std::optional<int> expires_in;
+            std::optional<std::string> origin;
+            std::optional<std::string> user;
+            if (yyjson_val *seconds = yyjson_obj_get(body, "expires_in")) {
+                expires_in = static_cast<int>(yyjson_get_sint(seconds));
+            }
+            if (yyjson_val *value = yyjson_obj_get(body, "origin"); yyjson_is_str(value)) {
+                origin = str(value);
+            }
+            if (yyjson_val *value = yyjson_obj_get(body, "user")) {
+                user = str(value);
+            }
+            auto secret = client.browser_client_secret(str(yyjson_obj_get(body, "model")), origin, expires_in, user,
+                                                       call_options);
+            check_subset(yyjson_obj_get(expect, "result"), browser_secret_result(secret), "result");
         } else if (operation == "chat_stream") {
             gateway::Stream stream = client.chat_stream(chat_request(body), call_options);
             require(stream.request_id() == served_ids.at(0), "stream request_id: got " + stream.request_id());
@@ -998,6 +1028,25 @@ void wrapper_sends_response_format() {
             "json_schema format: " + requests[1].body);
 }
 
+/** A reasoning effort goes out as reasoning_effort; unset, none goes. */
+void wrapper_sends_reasoning_effort() {
+    const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
+                             "\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+    const std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    Server server({reply, reply});
+    gateway::Client client({server.url(), "gw_conformance_key"});
+    gateway::ChatRequest request{"m", {gateway::Message::user("Think it through.")}};
+    client.chat(request);
+    request.reasoning_effort = "low";
+    client.chat(request);
+    auto requests = server.requests();
+    require(requests.size() == 2 && requests[0].body.find("reasoning_effort") == std::string::npos,
+            "unset effort: " + (requests.empty() ? std::string() : requests[0].body));
+    require(requests[1].body.find("\"reasoning_effort\":\"low\"") != std::string::npos,
+            "reasoning effort: " + requests[1].body);
+}
+
 void wrapper_sends_audio_parts() {
     const std::string body = "{\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"message\":{\"role\":"
                              "\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
@@ -1041,6 +1090,8 @@ void wrapper_builds_realtime_connections() {
     require(refused([] { gateway::Client::realtime_subprotocols("a b"); }), "a secret with a space must be refused");
     require(refused([] { gateway::Client::realtime_subprotocols(""); }), "an empty secret must be refused");
     require(refused([&] { secure.realtime_client_secret("voice", 0); }), "expires_in 0 must be refused");
+    require(refused([&] { secure.browser_client_secret("chat", "https://app.example.com", 0); }),
+            "a browser secret's expires_in 0 must be refused");
 }
 
 } // namespace
@@ -1087,6 +1138,13 @@ int main(int argc, char **argv) {
     } catch (const std::exception &error) {
         failed++;
         std::cout << "FAIL wrapper sends response format: " << error.what() << "\n";
+    }
+    try {
+        wrapper_sends_reasoning_effort();
+        std::cout << "ok   wrapper sends reasoning effort\n";
+    } catch (const std::exception &error) {
+        failed++;
+        std::cout << "FAIL wrapper sends reasoning effort: " << error.what() << "\n";
     }
     try {
         wrapper_sends_audio_parts();

@@ -9,6 +9,36 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.3
+
+Adds symbols only: no existing signature or behavior changes, and the SONAME stays
+`libqucelerate-ai-gateway.so.0`.
+
+### Added
+
+- Reasoning effort (D-041): `gw_chat_request_set_reasoning_effort` sends `reasoning_effort`, one
+  of `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"` or `"max"` (`GW_E_CONFIG`
+  otherwise; `NULL` clears it), and `GW_HAS_REASONING_EFFORT` marks a header that declares it.
+  The C++ wrapper's `gateway::ChatRequest` gains `reasoning_effort`, an optional string. A model
+  alias whose route does not take the level refuses the call with
+  `reasoning_effort_unsupported`.
+- Browser apps (D-042): `gw_browser_client_secret(client, model, origin, expires_in, user,
+  options, &secret, &error)` mints a browser client secret (`POST
+  /api/inference/v1/client_secrets`) that a web page at `origin` sends as its key, with Google's
+  `@google/genai` SDK against the gateway's Gemini API endpoints, to call `model`
+  (`expires_in` 0 and `user` NULL send neither). It gives a `gw_browser_secret` read with
+  `gw_browser_secret_value`, `_expires_at` (Unix seconds), `_model`, `_origin` and
+  `_request_id`, and freed with `gw_browser_secret_free`, which wipes the value.
+  `GW_HAS_BROWSER_SECRETS` marks a header that declares it. The C++ wrapper's
+  `Client::browser_client_secret(model, origin, expires_in, user, options)` returns a
+  `gateway::BrowserSecret`. Call it from your server: it sends no `Idempotency-Key`, is retried
+  on the same codes as every call, and is refused with `browser_credential_refused` when it
+  carries an `Origin` header. A bad `origin` or `expires_in` (60 to 3600) is
+  `invalid_request_body`. A NULL `origin` (C++ `std::nullopt`) sends none and mints a server's
+  secret (Gemini Live from Node, key in the URL), taken only from requests with no `Origin`
+  header; `gw_browser_secret_origin` then returns NULL (the C++ `BrowserSecret::origin`, a
+  `std::optional<std::string>`, is unset).
+
 ## 2026.12.2
 
 Adds symbols only: no existing signature or behavior changes, and the SONAME stays

@@ -260,7 +260,27 @@ type ChatRequest struct {
 	ParallelToolCalls *bool `json:"parallel_tool_calls,omitempty"`
 	// ResponseFormat asks for structured output; nil sends none.
 	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+	// ReasoningEffort says how hard a reasoning model thinks; empty sends
+	// none, the provider's default.
+	ReasoningEffort ReasoningEffort `json:"reasoning_effort,omitempty"`
 }
+
+// ReasoningEffort is how hard a reasoning model thinks before it answers
+// (D-041). A model alias whose route does not take the level refuses the
+// request (reasoning_effort_unsupported); a level not listed here is refused
+// as reasoning_effort_invalid.
+type ReasoningEffort string
+
+// The reasoning efforts a request may name.
+const (
+	ReasoningEffortNone    ReasoningEffort = "none"
+	ReasoningEffortMinimal ReasoningEffort = "minimal"
+	ReasoningEffortLow     ReasoningEffort = "low"
+	ReasoningEffortMedium  ReasoningEffort = "medium"
+	ReasoningEffortHigh    ReasoningEffort = "high"
+	ReasoningEffortXHigh   ReasoningEffort = "xhigh"
+	ReasoningEffortMax     ReasoningEffort = "max"
+)
 
 // EmbeddingRequest is the body of an embeddings call: 1 to 128 non-empty
 // strings.

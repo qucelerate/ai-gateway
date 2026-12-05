@@ -324,6 +324,14 @@ impl BatchService {
                     );
                     continue;
                 }
+                Err(InferenceFacadeError::ReasoningEffortUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "reasoning_effort_unsupported",
+                        REASONING_EFFORT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
                 _ => {}
             }
             let family = route
@@ -331,7 +339,7 @@ impl BatchService {
                 .as_deref()
                 .and_then(|family| family.parse::<ProviderFamily>().ok());
             let supported = family.is_some_and(|family| {
-                crate::provider::batch::line_supported(family, &line.request)
+                crate::provider::batch::line_supported(family, &route.model, &line.request)
             });
             if !supported {
                 planner.refuse(
@@ -465,6 +473,14 @@ impl BatchService {
                         line.line_number,
                         "structured_output_unsupported",
                         STRUCTURED_OUTPUT_UNSUPPORTED.to_owned(),
+                    );
+                    continue;
+                }
+                Err(InferenceFacadeError::ReasoningEffortUnsupported) => {
+                    planner.refuse(
+                        line.line_number,
+                        "reasoning_effort_unsupported",
+                        REASONING_EFFORT_UNSUPPORTED.to_owned(),
                     );
                     continue;
                 }
@@ -869,6 +885,7 @@ fn sanitize_filename(name: &str) -> String {
 const AUDIO_INPUT_UNSUPPORTED: &str =
     "this model alias does not take audio: not every deployment it routes to is set to take it";
 
+const REASONING_EFFORT_UNSUPPORTED: &str = "this model alias does not take this reasoning_effort: not every deployment it routes to is set to take it";
 const STRUCTURED_OUTPUT_UNSUPPORTED: &str = "this model alias does not take structured output: not every deployment it routes to is set to take it";
 const IMAGES_UNSUPPORTED: &str =
     "this model alias does not take images: not every deployment it routes to is set to take them";

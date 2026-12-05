@@ -148,6 +148,14 @@ pub fn router(state: AppState) -> Router {
             get(local::get_sign_in_policy).put(local::put_sign_in_policy),
         )
         .route(
+            crate::transport::inference::MODELS_PATH,
+            get(crate::transport::inference::models),
+        )
+        .route(
+            crate::transport::inference::MODEL_ROUTE,
+            get(crate::transport::inference::model),
+        )
+        .route(
             crate::transport::inference::CHAT_PATH,
             post(crate::transport::inference::chat).layer(DefaultBodyLimit::max(inference_body)),
         )
@@ -186,9 +194,17 @@ pub fn router(state: AppState) -> Router {
             post(crate::transport::realtime::client_secrets)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            crate::transport::browser::CLIENT_SECRETS_PATH,
+            post(crate::transport::browser::client_secrets).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .merge(crate::transport::batches::routes())
         // The Gemini API's shape (Phase 18).
         .merge(crate::transport::gemini_api::routes(inference_body))
+        // The MCP gateway (D-043).
+        .merge(crate::transport::mcp_gateway::routes(
+            state.mcp().settings().max_request_bytes,
+        ))
         .with_state(state.clone());
 
     let access = crate::transport::admin_access::admin_access_router(
@@ -216,13 +232,14 @@ pub fn router(state: AppState) -> Router {
         state.auth_crypto().cloned(),
         state.reporting().clone(),
     );
-    let catalog = crate::transport::catalog_admin::router(
+    let catalog = crate::transport::catalog_admin::router_with_mcp(
         state.auth().clone(),
         state.admin().clone(),
         state.auth_crypto().cloned(),
         state.catalog_admin().clone(),
         state.provider_credentials().clone(),
         state.credential_cipher().cloned(),
+        Some(state.mcp()),
     );
     let model_cards = crate::transport::model_cards::router(
         state.auth().clone(),
@@ -364,6 +381,11 @@ pub fn router(state: AppState) -> Router {
             state.provider_accounts().cloned(),
         ),
     );
+    let mcp_admin = crate::transport::mcp_admin::router(
+        state.auth().clone(),
+        state.auth_crypto().cloned(),
+        crate::application::mcp::McpAdminService::new(state.admin().clone(), state.mcp()),
+    );
     let auto_offer = crate::transport::auto_offer::router(
         state.auth().clone(),
         state.admin().clone(),
@@ -419,6 +441,7 @@ pub fn router(state: AppState) -> Router {
         .merge(usage_export)
         .merge(auto_offer)
         .merge(model_agreements)
+        .merge(mcp_admin)
         .merge(agents)
         .merge(invitations)
         .merge(identity_provider);
@@ -450,6 +473,14 @@ pub fn data_plane_router(state: AppState) -> Router {
     let routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route(
+            crate::transport::inference::MODELS_PATH,
+            get(crate::transport::inference::models),
+        )
+        .route(
+            crate::transport::inference::MODEL_ROUTE,
+            get(crate::transport::inference::model),
+        )
         .route(
             crate::transport::inference::CHAT_PATH,
             post(crate::transport::inference::chat).layer(DefaultBodyLimit::max(inference_body)),
@@ -489,9 +520,17 @@ pub fn data_plane_router(state: AppState) -> Router {
             post(crate::transport::realtime::client_secrets)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            crate::transport::browser::CLIENT_SECRETS_PATH,
+            post(crate::transport::browser::client_secrets).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .merge(crate::transport::batches::routes())
         // The Gemini API's shape (Phase 18).
         .merge(crate::transport::gemini_api::routes(inference_body))
+        // The MCP gateway (D-043).
+        .merge(crate::transport::mcp_gateway::routes(
+            state.mcp().settings().max_request_bytes,
+        ))
         .with_state(state);
     harden(routes, None)
         .layer(DefaultBodyLimit::max(256 * 1024))

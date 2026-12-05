@@ -193,7 +193,8 @@ impl ProviderCredentialStore {
         .await
     }
 
-    /// Family that `adapter_instance_key` must be sealed for. The active
+    /// Family that `adapter_instance_key` must be sealed for (`mcp` for an
+    /// MCP server's credential, D-043). The active
     /// release decides when it declares the key, so a staged release cannot
     /// change the family of a credential the active catalog depends on.
     /// Otherwise the newest declaring release decides, which lets a
@@ -203,13 +204,20 @@ impl ProviderCredentialStore {
         organization_id: OrganizationId,
         adapter_instance_key: &str,
     ) -> Result<Option<String>, sqlx::Error> {
+        // MCP servers that name the key as their credential declare it too,
+        // as `mcp` (D-043).
         sqlx::query_scalar::<_, String>(
-            "SELECT p.family FROM gateway.catalog_provider_account p
+            "SELECT d.family FROM (
+                 SELECT p.release_id, p.family FROM gateway.catalog_provider_account p
+                 WHERE p.organization_id = $1 AND p.adapter_instance_key = $2
+                 UNION ALL
+                 SELECT m.release_id, 'mcp' FROM gateway.catalog_mcp_server m
+                 WHERE m.organization_id = $1 AND m.credential = $2
+             ) d
              JOIN gateway.catalog_release r
-               ON r.organization_id = p.organization_id AND r.id = p.release_id
+               ON r.organization_id = $1 AND r.id = d.release_id
              LEFT JOIN gateway.catalog_active_release a
                ON a.organization_id = r.organization_id AND a.release_id = r.id
-             WHERE p.organization_id = $1 AND p.adapter_instance_key = $2
              ORDER BY (a.release_id IS NOT NULL) DESC, r.created_at DESC, r.id DESC
              LIMIT 1",
         )

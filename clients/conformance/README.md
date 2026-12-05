@@ -38,7 +38,7 @@ A harness constructs the client with:
 {
   "name": "chat_basic",
   "description": "What the case proves.",
-  "operation": "chat | chat_stream | embeddings | images | audio_transcriptions | audio_speech | realtime_client_secret",
+  "operation": "chat | chat_stream | embeddings | images | audio_transcriptions | audio_speech | realtime_client_secret | browser_client_secret",
   "client": {"max_retries": 2},
   "call": {
     "body": {"model": "chat-default", "messages": [{"role": "user", "content": "hi"}]},
@@ -102,6 +102,12 @@ A harness constructs the client with:
   gave, never `null`. It retries on the same codes as every call (a retried
   mint only makes another secret, and an unused one expires), so its cases
   set no `same_idempotency_key`.
+- **`browser_client_secret`** mints a browser client secret (D-042) at
+  `POST /api/inference/v1/client_secrets`, under the same rules as
+  `realtime_client_secret`: no `Idempotency-Key`, only the fields the caller
+  gave, retried on the same codes. `call.body` is
+  `{model, origin?, expires_in?, user?}`; with no `origin` the secret is a
+  server's secret and the response's `origin` is null.
 - **`responses`**: served in order, one per attempt. `json` is sent with
   `content-type: application/json` (or `application/problem+json` when the
   status is 400 or more), `sse` names a file under `fixtures/` sent as
@@ -111,7 +117,8 @@ A harness constructs the client with:
   `same_idempotency_key`: every attempt carries the same key. `sleeps`: the
   waits, in seconds, the client asked for between attempts (`[]` for none).
 - **`expect.result`**: for `chat`, `embeddings`, `images`,
-  `audio_transcriptions` and `realtime_client_secret` (`{value, expires_at, model}`), a
+  `audio_transcriptions`, `realtime_client_secret` (`{value, expires_at, model}`) and
+  `browser_client_secret` (`{value, expires_at, model, origin}`), a
   subset of the
   client's result, compared in wire form. Every listed key must be present
   with an equal value; objects not listed are not checked; arrays must have
@@ -152,6 +159,6 @@ code's `retry` in `errors.json` is `same_key`: the gateway refused the request
 before reserving anything, so the key is still unused. The default is two
 retries (three attempts). The wait is the `Retry-After` header when present,
 else one second; a client never waits longer than 60 seconds. A call that
-takes no key (`realtime_client_secret`) is retried on the same codes
+takes no key (`realtime_client_secret`, `browser_client_secret`) is retried on the same codes
 without one: nothing was minted, and a mint reaches no provider. Every other
 error surfaces at once, with `retry_after` when the response carried one.

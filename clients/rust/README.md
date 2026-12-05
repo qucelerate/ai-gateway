@@ -6,7 +6,7 @@ generation, transcription, and speech. It is a transport wrapper;
 authorization, budgets, routing, and settlement stay on the gateway.
 
 ```sh
-cargo add qucelerate-ai-gateway@=2026.12.2
+cargo add qucelerate-ai-gateway@=2026.12.3
 ```
 
 The client carries the gateway's calendar version (`YYYY.M.PATCH`). Cargo
@@ -140,6 +140,34 @@ list `realtime_subprotocols` returns. A secret opens one session on its
 alias before `expires_at`. The session's close codes, the `error` events the
 gateway sends and how each response is charged are in the gateway's realtime
 quickstart.
+
+## Browser apps
+
+A web page can call one model alias directly through the gateway's Gemini
+API endpoints (`/api/inference/gemini`) with Google's `@google/genai` SDK,
+using a browser client secret your server mints in place of a key (D-042).
+The page never sees your gateway key.
+
+```rust
+let secret = client
+    .browser_client_secret("chat", Some("https://app.example.com"), Some(900), None)
+    .await?;
+// Hand secret.value and secret.expires_at to the page; mint a new one before it expires.
+```
+
+`client.browser_client_secret(model, origin, expires_in, user)` (`origin` an
+`Option<&str>`) returns
+`BrowserClientSecret { value, expires_at, model, origin, request_id }`, whose
+`Debug` redacts the value. `origin` is the page's origin exactly as its
+browser sends it (`https://app.example.com`, `http://localhost:5173`: no path
+or trailing slash); the secret works only from there and only for `model`.
+Pass `None` for a server's secret, such as for Gemini Live from Node, where
+the key goes in the URL: the gateway takes it only from requests that carry no
+`Origin` header, and the returned `origin` is `None`.
+`expires_in` is 60 to 3600 seconds (600 when `None`), and `user` names the end
+user, which the page cannot change. Mint from your server only: a request
+carrying an `Origin` header is refused with `browser_credential_refused`. The
+call sends no `Idempotency-Key`.
 
 ## Behavior
 

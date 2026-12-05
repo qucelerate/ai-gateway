@@ -1,4 +1,4 @@
-import type { CatalogManifest, CatalogOperation, ProviderFamily } from './api';
+import { REASONING_EFFORTS, type CatalogManifest, type CatalogOperation, type ProviderFamily, type ReasoningEffort } from './api';
 import { perTokenPrice } from './add-provider-form';
 import { releaseVersion, type CatalogEdit } from './catalog-change';
 import { audioPriceFields, audioPriceForm, audioPriceProblem, audioPriceUnits, hearsAudio, writeAudioPrices, type AudioPriceForm } from './audio-prices';
@@ -32,12 +32,19 @@ export type OperationForm = {
   tools: boolean;
   images: boolean;
   structuredOutput: boolean;
+  /** The reasoning efforts a chat operation takes (D-041), in order; empty: none. */
+  reasoningEfforts: ReasoningEffort[];
   imageOptions?: ImageOptionForm[];
   imagePricing?: ImagePricing;
   audioInput: boolean;
   audio?: AudioPriceForm;
   realtime?: RealtimeLimitsForm;
 };
+
+/** `efforts` each once, in the order requests name them (D-041). */
+export function orderedEfforts(efforts: readonly ReasoningEffort[]): ReasoningEffort[] {
+  return REASONING_EFFORTS.filter(effort => efforts.includes(effort));
+}
 
 /** Transcription, speech and realtime voice: priced by tokens or by their
  * audio prices, so a blank token price is zero. */
@@ -87,6 +94,7 @@ export function operationForms(manifest: Manifest, deployment: string): Operatio
       tools: capability.tools === true,
       images: capability.images === true,
       structuredOutput: capability.structured_output === true,
+      reasoningEfforts: orderedEfforts(capability.reasoning_efforts ?? []),
       audioInput: capability.audio_input === true,
       ...(audioPriceFields(capability.operation).length ? { audio: audioPriceForm(price, currency) } : {}),
       ...(capability.operation === 'realtime' ? { realtime: realtimeLimitsForm(capability.realtime) } : {}),
@@ -226,6 +234,14 @@ export function editDeployment(name: string, original: OperationForm[], forms: O
         // And structured output (D-040).
         if (form.structuredOutput) capability.structured_output = true;
         else delete capability.structured_output;
+        changed = true;
+      }
+      const efforts = orderedEfforts(form.reasoningEfforts);
+      if (takesToolsFlag(form.operation) && efforts.join() !== orderedEfforts(before.reasoningEfforts).join()) {
+        // And reasoning efforts (D-041), each once and in order; absent
+        // when none, so the release keeps its digest.
+        if (efforts.length) capability.reasoning_efforts = efforts;
+        else delete capability.reasoning_efforts;
         changed = true;
       }
       if (takesToolsFlag(form.operation) && form.audioInput !== before.audioInput) {

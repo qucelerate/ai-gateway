@@ -34,7 +34,7 @@ macro_rules! catalog_enum {
             fn from_str(value: &str) -> Result<Self, Self::Err> {
                 match value {
                     $($text => Ok(Self::$variant),)+
-                    _ => Err($unknown),
+                    _ => Err($unknown(value.to_owned(), [$($text),+].join(", "))),
                 }
             }
         }
@@ -229,7 +229,9 @@ impl FromStr for ChatInputCountMode {
         match value {
             "provider_api_exact" => Ok(Self::ProviderApiExact),
             "unsupported" => Ok(Self::Unsupported),
-            _ => Err(CatalogError::InvalidGraph),
+            _ => Err(CatalogError::InvalidGraph(format!(
+                "`chat_input_count_mode` is `{value}`; use `provider_api_exact` or `unsupported`"
+            ))),
         }
     }
 }
@@ -242,6 +244,11 @@ pub struct CatalogManifest {
     pub deployments: Vec<DeploymentManifest>,
     pub prices: Vec<PriceManifest>,
     pub routes: Vec<RouteManifest>,
+    /// The MCP servers the organization fronts (D-043). Absent from the
+    /// canonical form when empty, so releases written before keep their
+    /// digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<crate::domain::mcp::McpServerManifest>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -304,6 +311,13 @@ pub struct CapabilityManifest {
     /// false, so releases without it keep their digest.
     #[serde(default, skip_serializing_if = "is_false")]
     pub structured_output: bool,
+    /// The reasoning efforts the deployment takes (D-041): each a level a
+    /// request's `reasoning_effort` may name, passed to the provider in its
+    /// own form. Only chat capabilities may list them, each at most once;
+    /// empty, the default, refuses requests that ask for one. Omitted from
+    /// the manifest when empty, so releases without it keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// The sizes and qualities an image generation deployment takes
     /// (D-037), the first its default. Required on an `image_generation`
     /// capability and refused on any other; omitted from the manifest when
@@ -419,10 +433,36 @@ pub fn select_image_option<'a>(
     size: Option<&str>,
     quality: Option<&str>,
 ) -> Option<&'a ImageOption> {
-    options.iter().find(|option| {
-        size.is_none_or(|size| option.size == size)
-            && quality.is_none_or(|quality| option.quality == quality)
+    let matches = |size_matches: &dyn Fn(&ImageOption, &str) -> bool| {
+        options.iter().find(|option| {
+            size.is_none_or(|size| size_matches(option, size))
+                && quality.is_none_or(|quality| option.quality == quality)
+        })
+    };
+    // A size named exactly first; else a size written as an aspect ratio
+    // (`16:9`, as Google's `aspectRatio` names one) takes the first option of
+    // that ratio, so an app asking in Google's terms is served by a route
+    // sized in pixels. A size in pixels is only ever itself.
+    matches(&|option, size| option.size == size).or_else(|| {
+        let size = size.filter(|size| size.contains(':'))?;
+        let ratio = aspect_ratio(size)?;
+        matches(&|option, _| aspect_ratio(&option.size) == Some(ratio))
     })
+}
+
+/// A size's aspect ratio in lowest terms: `16:9` as written (reduced),
+/// `1536x1024` as `3:2`; `None` for anything else.
+fn aspect_ratio(size: &str) -> Option<(u32, u32)> {
+    let (width, height) = size.split_once(':').or_else(|| size.split_once('x'))?;
+    let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let divisor = gcd(width, height);
+    Some((width / divisor, height / divisor))
 }
 
 /// The per-image price of `size` and `quality` in `prices`, if listed.
@@ -789,16 +829,21 @@ pub struct CatalogDigest(pub [u8; 32]);
 pub enum CatalogError {
     #[error("catalog manifest is too large or has too many entries")]
     Bounds,
-    #[error("catalog manifest contains an invalid string")]
-    InvalidString,
-    #[error("unknown provider family")]
-    UnknownProviderFamily,
-    #[error("unknown catalog operation")]
-    UnknownOperation,
-    #[error("provider family does not support this operation")]
-    UnsupportedOperation,
-    #[error("catalog graph is invalid")]
-    InvalidGraph,
+    /// A name or text that is blank or too long; the text says which.
+    #[error("{0}")]
+    InvalidString(String),
+    #[error("unknown provider family `{0}`; use one of: {1}")]
+    UnknownProviderFamily(String, String),
+    #[error("unknown catalog operation `{0}`; use one of: {1}")]
+    UnknownOperation(String, String),
+    /// An operation its deployment's provider family cannot serve; the
+    /// text says which.
+    #[error("{0}")]
+    UnsupportedOperation(String),
+    /// An entry that breaks a catalog rule; the text says which entry,
+    /// which rule and what to change.
+    #[error("{0}")]
+    InvalidGraph(String),
     /// A `chat_stream` entry that says something its `chat` entry does not.
     /// Streaming takes the chat route (D-020), so the two must agree.
     #[error(
@@ -950,52 +995,87 @@ impl CatalogManifest {
             || self.deployments.len() > MAX_MANIFEST_ITEMS
             || self.prices.len() > MAX_MANIFEST_ITEMS
             || self.routes.len() > MAX_MANIFEST_ITEMS
+            || self.mcp_servers.len() > MAX_MANIFEST_ITEMS
         {
             return Err(CatalogError::Bounds);
         }
-        valid_string(&self.release.version, 128)?;
+        valid_string(&self.release.version, 128, "`release.version`")?;
         let mut providers = std::collections::HashMap::new();
         for provider in &self.providers {
-            valid_string(&provider.adapter_instance_key, 128)?;
+            valid_string(
+                &provider.adapter_instance_key,
+                128,
+                "a provider's `adapter_instance_key`",
+            )?;
             let family = ProviderFamily::from_str(&provider.family)?;
             if providers
                 .insert(provider.adapter_instance_key.clone(), family)
                 .is_some()
             {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "provider `{}` is declared more than once; list each `adapter_instance_key` once in `providers`",
+                    provider.adapter_instance_key
+                )));
             }
         }
         let mut deployments = std::collections::HashMap::new();
         for deployment in &self.deployments {
-            valid_string(&deployment.name, 255)?;
-            valid_string(&deployment.model, 255)?;
+            valid_string(&deployment.name, 255, "a deployment's `name`")?;
+            valid_string(
+                &deployment.model,
+                255,
+                &format!("deployment `{}`'s `model`", deployment.name),
+            )?;
             if let Some(location) = &deployment.location {
-                valid_string(location, 255)?;
+                valid_string(
+                    location,
+                    255,
+                    &format!("deployment `{}`'s `location`", deployment.name),
+                )?;
             }
-            let family = providers
-                .get(&deployment.adapter_instance_key)
-                .ok_or(CatalogError::InvalidGraph)?;
+            let family = providers.get(&deployment.adapter_instance_key).ok_or_else(|| {
+                CatalogError::InvalidGraph(format!(
+                    "deployment `{}` uses adapter instance key `{}`, which no entry in `providers` declares; add that provider or use a declared key",
+                    deployment.name, deployment.adapter_instance_key
+                ))
+            })?;
             let mut capabilities = std::collections::HashSet::new();
             for capability in &deployment.capabilities {
                 let operation = CatalogOperation::from_str(capability.operation())?;
                 if !family.supports(operation) {
-                    return Err(CatalogError::UnsupportedOperation);
+                    return Err(unsupported(
+                        &format!("deployment `{}` declares", deployment.name),
+                        *family,
+                        operation,
+                    ));
                 }
+                let at = capability_ref(deployment, capability);
                 let (input, output, tokens_per_byte, tokenizer, reservation_ttl, count_mode) =
                     capability.limits();
-                if input == 0
-                    || output == 0
-                    || tokens_per_byte == 0
-                    || reservation_ttl == 0
-                    || reservation_ttl > 86_400
-                {
-                    return Err(CatalogError::InvalidGraph);
+                for (field, value) in [
+                    ("max_input_bytes", input),
+                    ("max_output_tokens", u64::from(output)),
+                    ("max_tokens_per_byte", u64::from(tokens_per_byte)),
+                ] {
+                    if value == 0 {
+                        return Err(CatalogError::InvalidGraph(format!(
+                            "{at} sets `{field}` to 0; it must be greater than 0"
+                        )));
+                    }
                 }
-                valid_string(tokenizer, 128)?;
+                if reservation_ttl == 0 || reservation_ttl > 86_400 {
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `reservation_ttl_seconds` to {reservation_ttl}; it must be from 1 to 86400 (one day)"
+                    )));
+                }
+                valid_string(tokenizer, 128, &format!("{at}'s `tokenizer`"))?;
                 if tokenizer != "configured" {
-                    return Err(CatalogError::InvalidGraph);
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `tokenizer` to `{tokenizer}`; the only tokenizer is `configured`"
+                    )));
                 }
-                let count_mode = ChatInputCountMode::from_str(count_mode)?;
+                let count_mode = ChatInputCountMode::from_str(count_mode)
+                    .map_err(|error| CatalogError::InvalidGraph(format!("{at}: {error}")))?;
                 // `ProviderApiExact` on a family without a provider-side
                 // counting endpoint would fail every request at runtime.
                 // `Unsupported` works for every family: accounting reserves
@@ -1006,17 +1086,16 @@ impl CatalogManifest {
                 if count_mode == ChatInputCountMode::ProviderApiExact
                     && !family.counts_chat_input_exactly()
                 {
-                    return Err(CatalogError::InvalidGraph);
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `chat_input_count_mode` to `provider_api_exact`, but the {} adapter cannot count input tokens exactly (only anthropic and gemini can); use `unsupported`",
+                        family.as_str()
+                    )));
                 }
-                // Only chat generates reasoning; embeddings reserve no output.
-                if capability.reasoning_allowance_tokens > MAX_REASONING_ALLOWANCE_TOKENS
-                    || (capability.reasoning_allowance_tokens > 0
-                        && matches!(
-                            operation,
-                            CatalogOperation::Embeddings | CatalogOperation::EmbeddingsBatch
-                        ))
-                {
-                    return Err(CatalogError::InvalidGraph);
+                if capability.reasoning_allowance_tokens > MAX_REASONING_ALLOWANCE_TOKENS {
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `reasoning_allowance_tokens` to {}; at most {MAX_REASONING_ALLOWANCE_TOKENS}",
+                        capability.reasoning_allowance_tokens
+                    )));
                 }
                 // Tools are a chat feature (D-032), and a realtime session's
                 // (D-039).
@@ -1029,32 +1108,14 @@ impl CatalogManifest {
                             | CatalogOperation::Realtime
                     )
                 {
-                    return Err(CatalogError::InvalidGraph);
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `tools`, but only `chat`, `chat_batch` and `realtime` capabilities take function tools; remove `tools`"
+                    )));
                 }
-                validate_image_options(operation, capability)?;
-                validate_audio_input(*family, deployment, operation, capability)?;
-                validate_aws_speech(*family, deployment, operation)?;
-                // Transcription, speech (D-038) and realtime responses
-                // (D-039) reserve no reasoning.
+                // Only chat generates reasoning: embeddings reserve no
+                // output, and image generation (D-037), transcription,
+                // speech (D-038) and realtime responses (D-039) none.
                 if capability.reasoning_allowance_tokens > 0
-                    && matches!(
-                        operation,
-                        CatalogOperation::Transcription
-                            | CatalogOperation::Speech
-                            | CatalogOperation::Realtime
-                    )
-                {
-                    return Err(CatalogError::InvalidGraph);
-                }
-                // Realtime limits belong to realtime capabilities (D-039).
-                if let Some(limits) = &capability.realtime {
-                    if operation != CatalogOperation::Realtime || !limits.is_valid() {
-                        return Err(CatalogError::InvalidGraph);
-                    }
-                }
-                // Images and structured output are chat features (D-036,
-                // D-040).
-                if (capability.images || capability.structured_output)
                     && !matches!(
                         operation,
                         CatalogOperation::Chat
@@ -1062,10 +1123,70 @@ impl CatalogManifest {
                             | CatalogOperation::ChatBatch
                     )
                 {
-                    return Err(CatalogError::InvalidGraph);
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `reasoning_allowance_tokens`, but only `chat` and `chat_batch` capabilities reserve reasoning; remove it or set it to 0"
+                    )));
+                }
+                validate_image_options(&at, operation, capability)?;
+                validate_audio_input(&at, *family, deployment, operation, capability)?;
+                validate_aws_speech(*family, deployment, operation)?;
+                // Realtime limits belong to realtime capabilities (D-039).
+                if let Some(limits) = &capability.realtime {
+                    if operation != CatalogOperation::Realtime {
+                        return Err(CatalogError::InvalidGraph(format!(
+                            "{at} sets `realtime` limits, but only a `realtime` capability has them; remove `realtime`"
+                        )));
+                    }
+                    if !limits.is_valid() {
+                        return Err(CatalogError::InvalidGraph(format!(
+                            "{at} sets `realtime.max_session_seconds` to {} and `realtime.max_input_tokens` to {}; session seconds are from 1 to {} and input tokens from 1 to {}",
+                            limits.max_session_seconds,
+                            limits.max_input_tokens,
+                            RealtimeLimits::MAX_SESSION_SECONDS,
+                            RealtimeLimits::MAX_INPUT_TOKENS
+                        )));
+                    }
+                }
+                // Images, structured output and reasoning efforts are chat
+                // features (D-036, D-040, D-041).
+                let chat_only = [
+                    ("images", capability.images),
+                    ("structured_output", capability.structured_output),
+                    (
+                        "reasoning_efforts",
+                        !capability.reasoning_efforts.is_empty(),
+                    ),
+                ];
+                if !matches!(
+                    operation,
+                    CatalogOperation::Chat
+                        | CatalogOperation::ChatStream
+                        | CatalogOperation::ChatBatch
+                ) {
+                    if let Some((field, _)) = chat_only.iter().find(|(_, set)| *set) {
+                        return Err(CatalogError::InvalidGraph(format!(
+                            "{at} sets `{field}`, but only `chat` and `chat_batch` capabilities take it; remove `{field}`"
+                        )));
+                    }
+                }
+                // Each effort at most once (D-041).
+                let mut efforts = std::collections::HashSet::new();
+                if let Some(effort) = capability
+                    .reasoning_efforts
+                    .iter()
+                    .find(|effort| !efforts.insert(**effort))
+                {
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} lists reasoning effort `{}` more than once in `reasoning_efforts`; list each level once",
+                        effort.as_str()
+                    )));
                 }
                 if !capabilities.insert(capability.operation()) {
-                    return Err(CatalogError::InvalidGraph);
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "deployment `{}` declares the `{}` capability more than once; declare each operation once",
+                        deployment.name,
+                        capability.operation()
+                    )));
                 }
             }
             if *family == ProviderFamily::Gemini {
@@ -1075,56 +1196,90 @@ impl CatalogManifest {
                 .insert(deployment.name.clone(), *family)
                 .is_some()
             {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "deployment `{}` is declared more than once; give each deployment its own name",
+                    deployment.name
+                )));
             }
         }
         let mut price_keys = std::collections::HashSet::new();
         for price in &self.prices {
+            let at = price_ref(price);
+            let unknown_deployment = || {
+                CatalogError::InvalidGraph(format!(
+                    "the {at} names a deployment that `deployments` does not declare; add the deployment or fix the name"
+                ))
+            };
             let family = deployments
                 .get(&price.deployment)
-                .ok_or(CatalogError::InvalidGraph)?;
+                .ok_or_else(unknown_deployment)?;
             let operation = CatalogOperation::from_str(&price.operation)?;
             if !price_keys.insert((price.deployment.clone(), price.operation.clone())) {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "the {at} is declared more than once; give each deployment one price per operation"
+                )));
             }
             let deployment_manifest = self
                 .deployments
                 .iter()
                 .find(|d| d.name == price.deployment)
-                .ok_or(CatalogError::InvalidGraph)?;
+                .ok_or_else(unknown_deployment)?;
             if !family.supports(operation) {
-                return Err(CatalogError::UnsupportedOperation);
+                return Err(unsupported(&format!("the {at} prices"), *family, operation));
             }
             if family.prices_unreported_usage(price) {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "the {at} sets `reasoning_minor_per_token`, but the {} adapter reports reasoning as output tokens, never apart; set it to 0 (output tokens are charged at `output_minor_per_token`)",
+                    family.as_str()
+                )));
             }
             let Some(capability) = deployment_manifest
                 .capabilities
                 .iter()
                 .find(|capability| capability.operation() == price.operation)
             else {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "the {at} has no capability to price: deployment `{}` declares no `{}` capability; add the capability or remove the price",
+                    price.deployment, price.operation
+                )));
             };
-            validate_image_prices(operation, capability, price)?;
-            validate_audio_prices(operation, price)?;
-            if [
-                price.input_minor_per_token,
-                price.output_minor_per_token,
-                price.cached_input_minor_per_token,
-                price.reasoning_minor_per_token,
-                price.other_minor_per_token,
+            if let Some((field, value)) = [
+                ("input_minor_per_token", price.input_minor_per_token),
+                ("output_minor_per_token", price.output_minor_per_token),
+                (
+                    "cached_input_minor_per_token",
+                    price.cached_input_minor_per_token,
+                ),
+                ("reasoning_minor_per_token", price.reasoning_minor_per_token),
+                ("other_minor_per_token", price.other_minor_per_token),
             ]
-            .iter()
-            .any(|value| *value < 0)
+            .into_iter()
+            .find(|(_, value)| *value < 0)
             {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "the {at} sets `{field}` to {value}; a price cannot be negative"
+                )));
             }
-            Currency::new(price.currency.clone()).map_err(|_| CatalogError::InvalidGraph)?;
+            validate_image_prices(&at, operation, capability, price)?;
+            validate_audio_prices(&at, operation, price)?;
+            Currency::new(price.currency.clone()).map_err(|_| {
+                CatalogError::InvalidGraph(format!(
+                    "the {at} has currency `{}`; a currency is a three-letter uppercase ISO 4217 code such as `USD`",
+                    price.currency
+                ))
+            })?;
             if !matches!(price.confidence.as_str(), "known" | "conservative") {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "the {at} has confidence `{}`; use `known` or `conservative`",
+                    price.confidence
+                )));
             }
-            for value in [&price.source, &price.source_version, &price.confidence] {
-                valid_string(value, 128)?;
+            for (value, field) in [
+                (&price.source, "source"),
+                (&price.source_version, "source_version"),
+                (&price.confidence, "confidence"),
+            ] {
+                valid_string(value, 128, &format!("the {at}'s `{field}`"))?;
             }
         }
         let mut route_keys = std::collections::HashSet::new();
@@ -1132,37 +1287,64 @@ impl CatalogManifest {
         let mut groups: std::collections::BTreeMap<(&str, &str), Vec<&RouteManifest>> =
             std::collections::BTreeMap::new();
         for route in &self.routes {
-            valid_string(&route.alias, 128)?;
+            valid_string(&route.alias, 128, "a route's `alias`")?;
+            let unknown_deployment = || {
+                CatalogError::InvalidGraph(format!(
+                    "alias `{}` routes `{}` to deployment `{}`, which `deployments` does not declare; add the deployment or fix the name",
+                    route.alias, route.operation, route.deployment
+                ))
+            };
             let family = deployments
                 .get(&route.deployment)
-                .ok_or(CatalogError::InvalidGraph)?;
+                .ok_or_else(unknown_deployment)?;
             let operation = CatalogOperation::from_str(&route.operation)?;
             let deployment_manifest = self
                 .deployments
                 .iter()
                 .find(|d| d.name == route.deployment)
-                .ok_or(CatalogError::InvalidGraph)?;
+                .ok_or_else(unknown_deployment)?;
             if !deployment_manifest
                 .capabilities
                 .iter()
                 .any(|capability| capability.operation() == route.operation)
             {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "alias `{}` routes `{}` to deployment `{}`, which declares no `{}` capability; add the capability or route to another deployment",
+                    route.alias, route.operation, route.deployment, route.operation
+                )));
             }
             if !route_keys.insert((
                 route.alias.clone(),
                 route.operation.clone(),
                 route.deployment.clone(),
             )) {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "alias `{}` routes `{}` to deployment `{}` more than once; list each deployment of a route once",
+                    route.alias, route.operation, route.deployment
+                )));
             }
             if !family.supports(operation) {
-                return Err(CatalogError::UnsupportedOperation);
+                return Err(unsupported(
+                    &format!(
+                        "alias `{}` routes to deployment `{}`",
+                        route.alias, route.deployment
+                    ),
+                    *family,
+                    operation,
+                ));
             }
             if !self.prices.iter().any(|price| {
                 price.deployment == route.deployment && price.operation == route.operation
             }) {
-                return Err(CatalogError::InvalidGraph);
+                return Err(CatalogError::InvalidGraph(format!(
+                    "alias `{}` routes `{}` to deployment `{}`, which has no `{}` price; add a price for deployment `{}` and operation `{}`",
+                    route.alias,
+                    route.operation,
+                    route.deployment,
+                    route.operation,
+                    route.deployment,
+                    route.operation
+                )));
             }
             if !(1..=MAX_ROUTE_WEIGHT).contains(&route.weight) {
                 return Err(CatalogError::Route(format!(
@@ -1205,15 +1387,44 @@ impl CatalogManifest {
                 )));
             }
         }
+        let provider_keys: std::collections::HashSet<&str> = self
+            .providers
+            .iter()
+            .map(|provider| provider.adapter_instance_key.as_str())
+            .collect();
+        crate::domain::mcp::validate_servers(&self.mcp_servers, &provider_keys)?;
         Ok(())
     }
 }
 
+/// How a message names a deployment's capability.
+fn capability_ref(deployment: &DeploymentManifest, capability: &CapabilityManifest) -> String {
+    format!(
+        "deployment `{}` capability `{}`",
+        deployment.name, capability.operation
+    )
+}
+
+/// How a message names a price.
+fn price_ref(price: &PriceManifest) -> String {
+    format!(
+        "price for deployment `{}` operation `{}`",
+        price.deployment, price.operation
+    )
+}
+
+/// How a message names an image size and quality.
+fn image_option_ref(size: &str, quality: &str) -> String {
+    format!("size `{size}` quality `{quality}`")
+}
+
 /// An `image_generation` capability's sizes and qualities (D-037): at least
 /// one, each listed once, with any output token bound in range; no other
-/// operation has them. Image generation reserves no reasoning and takes no
-/// tools or images in its request.
+/// operation has them. Image generation reserves no reasoning (checked with
+/// the other operations that reserve none) and takes no tools or images in
+/// its request. `at` names the capability.
 fn validate_image_options(
+    at: &str,
     operation: CatalogOperation,
     capability: &CapabilityManifest,
 ) -> Result<(), CatalogError> {
@@ -1221,26 +1432,44 @@ fn validate_image_options(
         return if capability.image_options.is_empty() {
             Ok(())
         } else {
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(format!(
+                "{at} lists `image_options`, but only an `image_generation` capability has them; remove `image_options`"
+            )))
         };
     }
     let options = &capability.image_options;
-    if options.is_empty()
-        || options.len() > MAX_IMAGE_OPTIONS
-        || capability.reasoning_allowance_tokens != 0
-    {
-        return Err(CatalogError::InvalidGraph);
+    if options.is_empty() {
+        return Err(CatalogError::InvalidGraph(format!(
+            "{at} lists no `image_options`; list at least one size and quality the deployment generates"
+        )));
+    }
+    if options.len() > MAX_IMAGE_OPTIONS {
+        return Err(CatalogError::InvalidGraph(format!(
+            "{at} lists {} `image_options`; at most {MAX_IMAGE_OPTIONS}",
+            options.len()
+        )));
     }
     let mut seen = std::collections::HashSet::new();
     for option in options {
-        valid_string(&option.size, 32)?;
-        valid_string(&option.quality, 32)?;
-        if option
+        valid_string(&option.size, 32, &format!("{at}'s image option `size`"))?;
+        valid_string(
+            &option.quality,
+            32,
+            &format!("{at}'s image option `quality`"),
+        )?;
+        let which = image_option_ref(&option.size, &option.quality);
+        if let Some(tokens) = option
             .output_tokens
-            .is_some_and(|tokens| tokens == 0 || tokens > MAX_IMAGE_OUTPUT_TOKENS)
-            || !seen.insert((option.size.as_str(), option.quality.as_str()))
+            .filter(|tokens| *tokens == 0 || *tokens > MAX_IMAGE_OUTPUT_TOKENS)
         {
-            return Err(CatalogError::InvalidGraph);
+            return Err(CatalogError::InvalidGraph(format!(
+                "{at} image option {which} sets `output_tokens` to {tokens}; it must be from 1 to {MAX_IMAGE_OUTPUT_TOKENS}, or left out where images are not priced by tokens"
+            )));
+        }
+        if !seen.insert((option.size.as_str(), option.quality.as_str())) {
+            return Err(CatalogError::InvalidGraph(format!(
+                "{at} lists image option {which} more than once; list each size and quality once"
+            )));
         }
     }
     Ok(())
@@ -1251,8 +1480,10 @@ fn validate_image_options(
 /// no other; output tokens, if the price charges them, need each option's
 /// bound. By tokens (no per-image prices): every option bounds its output
 /// tokens and the price charges output. Other operations have no per-image
-/// prices.
+/// prices. Input token prices are allowed in both modes. `at` names the
+/// price.
 fn validate_image_prices(
+    at: &str,
     operation: CatalogOperation,
     capability: &CapabilityManifest,
     price: &PriceManifest,
@@ -1261,31 +1492,70 @@ fn validate_image_prices(
         return if price.image_prices.is_empty() {
             Ok(())
         } else {
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(format!(
+                "the {at} lists `image_prices`, but only an `image_generation` price has them; remove `image_prices`"
+            )))
         };
     }
     let options = &capability.image_options;
-    let bounded = options.iter().all(|option| option.output_tokens.is_some());
+    // The first option without an output token bound, if any.
+    let unbounded = options
+        .iter()
+        .find(|option| option.output_tokens.is_none())
+        .map(|option| image_option_ref(&option.size, &option.quality));
     if price.image_prices.is_empty() {
-        return if bounded && price.output_minor_per_token > 0 {
-            Ok(())
-        } else {
-            Err(CatalogError::InvalidGraph)
-        };
+        if price.output_minor_per_token <= 0 {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} lists no `image_prices` and sets `output_minor_per_token` to 0; price images either per image (`image_prices`, one for each image option) or by output tokens (`output_minor_per_token` above 0)"
+            )));
+        }
+        if let Some(which) = unbounded {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} prices images by output tokens (no `image_prices`), so every image option of deployment `{}` needs `output_tokens`, but {which} has none; add `output_tokens` to every option, or list `image_prices` instead",
+                price.deployment
+            )));
+        }
+        return Ok(());
     }
     let mut priced = std::collections::HashSet::new();
     for image in &price.image_prices {
-        if image.minor_per_image <= 0
-            || !options
-                .iter()
-                .any(|option| option.is(&image.size, &image.quality))
-            || !priced.insert((image.size.as_str(), image.quality.as_str()))
+        let which = image_option_ref(&image.size, &image.quality);
+        if image.minor_per_image <= 0 {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} prices {which} at {}; a per-image price must be greater than 0",
+                image.minor_per_image
+            )));
+        }
+        if !options
+            .iter()
+            .any(|option| option.is(&image.size, &image.quality))
         {
-            return Err(CatalogError::InvalidGraph);
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} prices {which}, which the capability's `image_options` do not list; price only the listed options, or add this one to `image_options`"
+            )));
+        }
+        if !priced.insert((image.size.as_str(), image.quality.as_str())) {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} prices {which} more than once; list each size and quality once in `image_prices`"
+            )));
         }
     }
-    if priced.len() != options.len() || (price.output_minor_per_token > 0 && !bounded) {
-        return Err(CatalogError::InvalidGraph);
+    if let Some(option) = options
+        .iter()
+        .find(|option| !priced.contains(&(option.size.as_str(), option.quality.as_str())))
+    {
+        return Err(CatalogError::InvalidGraph(format!(
+            "the {at} has no per-image price for {}, which the capability's `image_options` list; give every image option a price in `image_prices`",
+            image_option_ref(&option.size, &option.quality)
+        )));
+    }
+    if price.output_minor_per_token > 0 {
+        if let Some(which) = unbounded {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} lists `image_prices` and also charges `output_minor_per_token`; output tokens on top of per-image prices need `output_tokens` on every image option of deployment `{}`, but {which} has none; set `output_minor_per_token` to 0, or add `output_tokens` to every option",
+                price.deployment
+            )));
+        }
     }
     Ok(())
 }
@@ -1309,7 +1579,22 @@ fn validate_aws_speech(
     match speech {
         Some(model) if model.operation() == operation => Ok(()),
         None if !audio => Ok(()),
-        _ => Err(CatalogError::InvalidGraph),
+        Some(model) => Err(CatalogError::InvalidGraph(format!(
+            "deployment `{}` is {} (`{}`), which serves only `{}`; it cannot declare `{}`",
+            deployment.name,
+            model.display_name(),
+            deployment.model,
+            model.operation().as_str(),
+            operation.as_str()
+        ))),
+        None => Err(CatalogError::InvalidGraph(format!(
+            "deployment `{}` declares `{}`, but on bedrock only Amazon Transcribe (`{}`) transcribes and Amazon Polly (`{}<engine>`) speaks, and `{}` is neither; remove the capability or name one of those models",
+            deployment.name,
+            operation.as_str(),
+            super::aws_audio::TRANSCRIBE_MODEL,
+            super::aws_audio::POLLY_PREFIX,
+            deployment.model
+        ))),
     }
 }
 
@@ -1322,8 +1607,9 @@ fn validate_aws_speech(
 /// ([`crate::provider::bedrock::validate_batch_line`] refuses every audio
 /// line), so a Bedrock batch capability takes no audio. OpenAI-style batch
 /// lines are sent as they are, and Gemini's batch lines go through its
-/// `generateContent` body, which carries audio.
+/// `generateContent` body, which carries audio. `at` names the capability.
 fn validate_audio_input(
+    at: &str,
     family: ProviderFamily,
     deployment: &DeploymentManifest,
     operation: CatalogOperation,
@@ -1336,21 +1622,33 @@ fn validate_audio_input(
         operation,
         CatalogOperation::Chat | CatalogOperation::ChatStream | CatalogOperation::ChatBatch
     );
-    let hears = match family {
-        ProviderFamily::Anthropic => false,
-        ProviderFamily::Bedrock => {
-            operation != CatalogOperation::ChatBatch && takes_audio_input(family, &deployment.model)
+    if !chat {
+        return Err(CatalogError::InvalidGraph(format!(
+            "{at} sets `audio_input`, but only `chat` and `chat_batch` capabilities take audio in messages; remove `audio_input`"
+        )));
+    }
+    let refusal = match family {
+        ProviderFamily::Anthropic => Some("the anthropic API takes no audio".to_owned()),
+        ProviderFamily::Bedrock if operation == CatalogOperation::ChatBatch => {
+            Some("Bedrock batch jobs carry no audio".to_owned())
         }
-        ProviderFamily::Gemini => ToolWire::of(family, &deployment.model) == ToolWire::Gemini,
-        ProviderFamily::OpenAi
-        | ProviderFamily::AzureOpenAi
-        | ProviderFamily::AzureAiFoundry
-        | ProviderFamily::OpenAiCompatible => true,
+        ProviderFamily::Bedrock if !takes_audio_input(family, &deployment.model) => Some(format!(
+            "on bedrock only Amazon Nova 2 Omni hears audio, and `{}` is not it",
+            deployment.model
+        )),
+        ProviderFamily::Gemini if ToolWire::of(family, &deployment.model) != ToolWire::Gemini => {
+            Some(format!(
+                "`{}` is a Model Garden partner model or endpoint, whose API the gateway sends no audio",
+                deployment.model
+            ))
+        }
+        _ => None,
     };
-    if chat && hears {
-        Ok(())
-    } else {
-        Err(CatalogError::InvalidGraph)
+    match refusal {
+        Some(reason) => Err(CatalogError::InvalidGraph(format!(
+            "{at} sets `audio_input`, but {reason}; remove `audio_input`"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1358,37 +1656,59 @@ fn validate_audio_input(
 /// audio input tokens on chat and transcription, audio output tokens and
 /// characters on speech, seconds on transcription. A transcription is
 /// priced by the second or by tokens in; speech by the character or by
-/// tokens out.
+/// tokens out. `at` names the price.
 fn validate_audio_prices(
+    at: &str,
     operation: CatalogOperation,
     price: &PriceManifest,
 ) -> Result<(), CatalogError> {
-    let dimensions = [
-        price.audio_input_minor_per_token,
-        price.audio_output_minor_per_token,
-        price.minor_per_second,
-        price.minor_per_character,
-    ];
-    if dimensions.iter().any(|value| *value < 0) {
-        return Err(CatalogError::InvalidGraph);
-    }
     let chat = matches!(
         operation,
         CatalogOperation::Chat | CatalogOperation::ChatStream | CatalogOperation::ChatBatch
     );
-    let allowed = |value: i64, ok: bool| value == 0 || ok;
     let transcription = operation == CatalogOperation::Transcription;
     let speech = operation == CatalogOperation::Speech;
     // A realtime response hears and speaks audio, at its own rates (D-039).
     let realtime = operation == CatalogOperation::Realtime;
-    if !allowed(
-        price.audio_input_minor_per_token,
-        chat || transcription || realtime,
-    ) || !allowed(price.audio_output_minor_per_token, speech || realtime)
-        || !allowed(price.minor_per_second, transcription)
-        || !allowed(price.minor_per_character, speech)
-    {
-        return Err(CatalogError::InvalidGraph);
+    // Each dimension, whether this operation bills it, and the operations
+    // that do.
+    let dimensions = [
+        (
+            "audio_input_minor_per_token",
+            price.audio_input_minor_per_token,
+            chat || transcription || realtime,
+            "`chat`, `chat_batch`, `transcription` and `realtime`",
+        ),
+        (
+            "audio_output_minor_per_token",
+            price.audio_output_minor_per_token,
+            speech || realtime,
+            "`speech` and `realtime`",
+        ),
+        (
+            "minor_per_second",
+            price.minor_per_second,
+            transcription,
+            "`transcription`",
+        ),
+        (
+            "minor_per_character",
+            price.minor_per_character,
+            speech,
+            "`speech`",
+        ),
+    ];
+    for (field, value, billed, operations) in dimensions {
+        if value < 0 {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} sets `{field}` to {value}; a price cannot be negative"
+            )));
+        }
+        if value != 0 && !billed {
+            return Err(CatalogError::InvalidGraph(format!(
+                "the {at} sets `{field}`, which only {operations} prices charge; set it to 0"
+            )));
+        }
     }
     let priced = match operation {
         CatalogOperation::Transcription => {
@@ -1409,10 +1729,22 @@ fn validate_audio_prices(
         _ => true,
     };
     if priced {
-        Ok(())
-    } else {
-        Err(CatalogError::InvalidGraph)
+        return Ok(());
     }
+    let how = match operation {
+        CatalogOperation::Transcription => {
+            "a transcription price charges by the second (`minor_per_second`) or by input tokens (`input_minor_per_token` or `audio_input_minor_per_token`); set one above 0"
+        }
+        CatalogOperation::Speech => {
+            "a speech price charges by the character (`minor_per_character`) or by output tokens (`output_minor_per_token` or `audio_output_minor_per_token`); set one above 0"
+        }
+        _ => {
+            "a realtime price charges both input tokens (`input_minor_per_token` or `audio_input_minor_per_token`) and output tokens (`output_minor_per_token` or `audio_output_minor_per_token`); set one of each above 0"
+        }
+    };
+    Err(CatalogError::InvalidGraph(format!(
+        "the {at} charges nothing for what it bills: {how}"
+    )))
 }
 
 /// Whether `model` names a speech to text or text to speech model (D-038):
@@ -1558,9 +1890,30 @@ fn canonical_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, serde_json:
     serde_json::to_vec(&sort(serde_json::to_value(value)?))
 }
 
-fn valid_string(value: &str, max: usize) -> Result<(), CatalogError> {
-    if value.trim().is_empty() || value.len() > max || !value.is_char_boundary(value.len()) {
-        Err(CatalogError::InvalidString)
+/// The refusal of `operation` where `what` names it, on a deployment of
+/// `family`, which cannot serve it.
+fn unsupported(what: &str, family: ProviderFamily, operation: CatalogOperation) -> CatalogError {
+    let served: Vec<&str> = CatalogOperation::ALL
+        .into_iter()
+        .filter(|operation| {
+            *operation != CatalogOperation::ChatStream && family.supports(*operation)
+        })
+        .map(CatalogOperation::as_str)
+        .collect();
+    CatalogError::UnsupportedOperation(format!(
+        "{what} `{}`, but the {} adapter cannot serve it; it serves {}",
+        operation.as_str(),
+        family.as_str(),
+        served.join(", ")
+    ))
+}
+
+/// `value`, the manifest's `what`, is not blank and at most `max` bytes.
+fn valid_string(value: &str, max: usize, what: &str) -> Result<(), CatalogError> {
+    if value.trim().is_empty() || value.len() > max {
+        Err(CatalogError::InvalidString(format!(
+            "{what} must not be blank and must be at most {max} bytes"
+        )))
     } else {
         Ok(())
     }
@@ -1759,7 +2112,7 @@ mod tests {
         assert_ne!(digest(&plain), digest(&chat));
         chat["deployments"][0]["capabilities"][0]["reasoning_allowance_tokens"] =
             (MAX_REASONING_ALLOWANCE_TOKENS + 1).into();
-        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph(_))));
 
         let mut embeddings = single_route(
             ProviderFamily::OpenAi,
@@ -1770,7 +2123,7 @@ mod tests {
         embeddings["deployments"][0]["capabilities"][0]["reasoning_allowance_tokens"] = 16.into();
         assert!(matches!(
             parse(&embeddings),
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(_))
         ));
     }
 
@@ -1822,7 +2175,10 @@ mod tests {
         // A batch route needs its own batch price: the chat price is not it.
         let mut unpriced = value.clone();
         unpriced["prices"].as_array_mut().unwrap().pop();
-        assert!(matches!(parse(&unpriced), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(
+            parse(&unpriced),
+            Err(CatalogError::InvalidGraph(_))
+        ));
 
         // Embedding batches reserve no reasoning.
         let mut embeddings = single_route(
@@ -1834,7 +2190,7 @@ mod tests {
         embeddings["deployments"][0]["capabilities"][0]["reasoning_allowance_tokens"] = 16.into();
         assert!(matches!(
             parse(&embeddings),
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(_))
         ));
     }
 
@@ -1904,7 +2260,7 @@ mod tests {
                     assert!(result.is_ok(), "{label}: {result:?}");
                 } else {
                     assert!(
-                        matches!(result, Err(CatalogError::UnsupportedOperation)),
+                        matches!(result, Err(CatalogError::UnsupportedOperation(_))),
                         "{label}: {result:?}"
                     );
                 }
@@ -1927,7 +2283,7 @@ mod tests {
             .push(embeddings);
         assert!(matches!(
             parse(&value),
-            Err(CatalogError::UnsupportedOperation)
+            Err(CatalogError::UnsupportedOperation(_))
         ));
     }
 
@@ -1945,7 +2301,7 @@ mod tests {
                     assert!(result.is_ok(), "{label}: {result:?}");
                 } else {
                     assert!(
-                        matches!(result, Err(CatalogError::InvalidGraph)),
+                        matches!(result, Err(CatalogError::InvalidGraph(_))),
                         "{label}: {result:?}"
                     );
                 }
@@ -1978,7 +2334,7 @@ mod tests {
                 let label = format!("{} {dimension}", family.as_str());
                 if unreported {
                     assert!(
-                        matches!(result, Err(CatalogError::InvalidGraph)),
+                        matches!(result, Err(CatalogError::InvalidGraph(_))),
                         "{label}: {result:?}"
                     );
                 } else {
@@ -2014,7 +2370,7 @@ mod tests {
         // The same deployment twice is one route listed twice.
         let mut twice = value.clone();
         twice["routes"][1]["deployment"] = "chat".into();
-        assert!(matches!(parse(&twice), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&twice), Err(CatalogError::InvalidGraph(_))));
 
         for (field, bad) in [
             ("weight", 0),
@@ -2230,14 +2586,20 @@ mod tests {
         embeddings["deployments"][0]["capabilities"][0]["tools"] = true.into();
         assert!(matches!(
             parse(&embeddings),
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(_))
         ));
     }
 
     #[test]
     fn images_and_structured_output_are_chat_capabilities_left_out_of_the_digest_when_off() {
-        // Images (D-036) and structured output (D-040) alike.
-        for flag in ["images", "structured_output"] {
+        // Images (D-036), structured output (D-040) and reasoning efforts
+        // (D-041) alike: off, false or empty, is left out of the digest.
+        use serde_json::json;
+        for (flag, off, on) in [
+            ("images", json!(false), json!(true)),
+            ("structured_output", json!(false), json!(true)),
+            ("reasoning_efforts", json!([]), json!(["low", "high"])),
+        ] {
             let (_, without) =
                 CatalogManifest::parse(&serde_json::to_vec(&manifest()).unwrap()).unwrap();
             let mut value = serde_json::to_value(manifest()).unwrap();
@@ -2246,11 +2608,11 @@ mod tests {
                     .get(flag)
                     .is_none()
             );
-            value["deployments"][0]["capabilities"][0][flag] = false.into();
+            value["deployments"][0]["capabilities"][0][flag] = off;
             let (_, explicit_off) =
                 CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
             assert_eq!(without, explicit_off, "{flag}");
-            value["deployments"][0]["capabilities"][0][flag] = true.into();
+            value["deployments"][0]["capabilities"][0][flag] = on.clone();
             let (_, with) = CatalogManifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
             assert_ne!(without, with, "{flag}");
             let mut embeddings = single_route(
@@ -2258,12 +2620,33 @@ mod tests {
                 CatalogOperation::Embeddings,
                 ChatInputCountMode::Unsupported,
             );
-            embeddings["deployments"][0]["capabilities"][0][flag] = true.into();
+            embeddings["deployments"][0]["capabilities"][0][flag] = on;
             assert!(
-                matches!(parse(&embeddings), Err(CatalogError::InvalidGraph)),
+                matches!(parse(&embeddings), Err(CatalogError::InvalidGraph(_))),
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn reasoning_efforts_are_known_levels_each_listed_once() {
+        use serde_json::{Value, json};
+        let with = |efforts: Value| {
+            let mut value = serde_json::to_value(manifest()).unwrap();
+            value["deployments"][0]["capabilities"][0]["reasoning_efforts"] = efforts;
+            CatalogManifest::parse(&serde_json::to_vec(&value).unwrap())
+        };
+        let (manifest, _) = with(json!([
+            "none", "minimal", "low", "medium", "high", "xhigh", "max"
+        ]))
+        .unwrap();
+        assert_eq!(
+            manifest.deployments[0].capabilities[0].reasoning_efforts,
+            crate::domain::inference::ReasoningEffort::ALL
+        );
+        assert!(with(json!(["low", "low"])).is_err());
+        assert!(with(json!(["extreme"])).is_err());
+        assert!(with(json!(["LOW"])).is_err());
     }
 
     #[test]
@@ -2281,12 +2664,15 @@ mod tests {
         let mut unbounded = image();
         unbounded["deployments"][0]["capabilities"][0]["image_options"] =
             json!([{"size": "1024x1024", "quality": "high"}]);
-        assert!(matches!(parse(&unbounded), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(
+            parse(&unbounded),
+            Err(CatalogError::InvalidGraph(_))
+        ));
         let mut free_output = image();
         free_output["prices"][0]["output_minor_per_token"] = 0.into();
         assert!(matches!(
             parse(&free_output),
-            Err(CatalogError::InvalidGraph)
+            Err(CatalogError::InvalidGraph(_))
         ));
         // Per image: exactly one positive price per option.
         let mut per_image = unbounded.clone();
@@ -2299,34 +2685,40 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"size": "512x512", "quality": "high", "minor_per_image": 1}));
-        assert!(matches!(parse(&extra), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&extra), Err(CatalogError::InvalidGraph(_))));
         let mut missing = per_image.clone();
         missing["deployments"][0]["capabilities"][0]["image_options"]
             .as_array_mut()
             .unwrap()
             .push(json!({"size": "512x512", "quality": "high"}));
-        assert!(matches!(parse(&missing), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(
+            parse(&missing),
+            Err(CatalogError::InvalidGraph(_))
+        ));
         let mut zero = per_image.clone();
         zero["prices"][0]["image_prices"][0]["minor_per_image"] = 0.into();
-        assert!(matches!(parse(&zero), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&zero), Err(CatalogError::InvalidGraph(_))));
         // Per image with output tokens priced too needs their bounds.
         let mut both = per_image.clone();
         both["prices"][0]["output_minor_per_token"] = 1.into();
-        assert!(matches!(parse(&both), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&both), Err(CatalogError::InvalidGraph(_))));
         // Options are required, unique and reserve no reasoning.
         let mut none = image();
         none["deployments"][0]["capabilities"][0]["image_options"] = json!([]);
-        assert!(matches!(parse(&none), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&none), Err(CatalogError::InvalidGraph(_))));
         let mut twice = image();
         let option = twice["deployments"][0]["capabilities"][0]["image_options"][0].clone();
         twice["deployments"][0]["capabilities"][0]["image_options"]
             .as_array_mut()
             .unwrap()
             .push(option);
-        assert!(matches!(parse(&twice), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&twice), Err(CatalogError::InvalidGraph(_))));
         let mut reasoning = image();
         reasoning["deployments"][0]["capabilities"][0]["reasoning_allowance_tokens"] = 8.into();
-        assert!(matches!(parse(&reasoning), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(
+            parse(&reasoning),
+            Err(CatalogError::InvalidGraph(_))
+        ));
         // Neither field on another operation, and chat keeps its digest.
         let mut chat = serde_json::to_value(manifest()).unwrap();
         assert!(
@@ -2337,11 +2729,11 @@ mod tests {
         assert!(chat["prices"][0].get("image_prices").is_none());
         chat["deployments"][0]["capabilities"][0]["image_options"] =
             json!([{"size": "1024x1024", "quality": "high", "output_tokens": 1}]);
-        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph(_))));
         let mut chat = serde_json::to_value(manifest()).unwrap();
         chat["prices"][0]["image_prices"] =
             json!([{"size": "1024x1024", "quality": "high", "minor_per_image": 1}]);
-        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph)));
+        assert!(matches!(parse(&chat), Err(CatalogError::InvalidGraph(_))));
         // Only the families whose adapters generate images.
         for family in ProviderFamily::ALL {
             assert_eq!(
@@ -2359,6 +2751,197 @@ mod tests {
         }
         assert_eq!(CatalogOperation::ImageGeneration.batched(), None);
         assert!(CatalogOperation::DECLARED.contains(&CatalogOperation::ImageGeneration));
+    }
+
+    /// The text of the `InvalidGraph` refusal `value` draws.
+    fn refusal(value: &serde_json::Value) -> String {
+        match parse(value) {
+            Err(CatalogError::InvalidGraph(message)) => message,
+            other => panic!("expected an InvalidGraph refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_names_and_unsupported_operations_are_named() {
+        let message = |manifest: &serde_json::Value| parse(manifest).unwrap_err().to_string();
+        let base = || {
+            single_route(
+                ProviderFamily::OpenAi,
+                CatalogOperation::Chat,
+                ChatInputCountMode::Unsupported,
+            )
+        };
+        let mut family = base();
+        family["providers"][0]["family"] = "openia".into();
+        assert!(
+            message(&family)
+                .starts_with("unknown provider family `openia`; use one of: openai, anthropic, ")
+        );
+        let mut operation = base();
+        operation["deployments"][0]["capabilities"][0]["operation"] = "chatt".into();
+        assert!(message(&operation).starts_with("unknown catalog operation `chatt`; use one of: "));
+        let mut blank = base();
+        blank["release"]["version"] = " ".into();
+        assert_eq!(
+            message(&blank),
+            "`release.version` must not be blank and must be at most 128 bytes"
+        );
+        let unsupported = single_route(
+            ProviderFamily::Anthropic,
+            CatalogOperation::ImageGeneration,
+            ChatInputCountMode::Unsupported,
+        );
+        let text = message(&unsupported);
+        assert!(
+            text.starts_with(
+                "deployment `chat` declares `image_generation`, but the anthropic adapter cannot serve it; it serves "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("chat_stream"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_entry_is_named_with_the_rule_it_breaks() {
+        use serde_json::json;
+        let image = || {
+            single_route(
+                ProviderFamily::OpenAi,
+                CatalogOperation::ImageGeneration,
+                ChatInputCountMode::Unsupported,
+            )
+        };
+        // Per-image prices beside token prices, on options without output
+        // token bounds: the output price is what breaks the rule.
+        let mut both = image();
+        both["deployments"][0]["capabilities"][0]["image_options"] =
+            json!([{"size": "1024x1024", "quality": "high"}]);
+        both["prices"][0]["image_prices"] =
+            json!([{"size": "1024x1024", "quality": "high", "minor_per_image": 4_000_000}]);
+        assert_eq!(
+            refusal(&both),
+            "the price for deployment `chat` operation `image_generation` lists `image_prices` and also charges `output_minor_per_token`; output tokens on top of per-image prices need `output_tokens` on every image option of deployment `chat`, but size `1024x1024` quality `high` has none; set `output_minor_per_token` to 0, or add `output_tokens` to every option"
+        );
+        // An input token price beside per-image prices is allowed.
+        let mut input_only = both.clone();
+        input_only["prices"][0]["output_minor_per_token"] = 0.into();
+        assert!(parse(&input_only).is_ok());
+        // And output tokens too, once every option bounds them.
+        let mut bounded = both.clone();
+        bounded["deployments"][0]["capabilities"][0]["image_options"][0]["output_tokens"] =
+            4160.into();
+        assert!(parse(&bounded).is_ok());
+
+        let mut unpriced_option = input_only.clone();
+        unpriced_option["deployments"][0]["capabilities"][0]["image_options"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"size": "512x512", "quality": "low"}));
+        assert!(
+            refusal(&unpriced_option)
+                .contains("has no per-image price for size `512x512` quality `low`")
+        );
+
+        let mut by_tokens = image();
+        by_tokens["deployments"][0]["capabilities"][0]["image_options"] =
+            json!([{"size": "1024x1024", "quality": "high"}]);
+        assert!(refusal(&by_tokens).contains(
+            "prices images by output tokens (no `image_prices`), so every image option of deployment `chat` needs `output_tokens`, but size `1024x1024` quality `high` has none"
+        ));
+
+        let mut unrouted = serde_json::to_value(manifest()).unwrap();
+        unrouted["routes"][0]["deployment"] = "missing".into();
+        assert_eq!(
+            refusal(&unrouted),
+            "alias `chat-public` routes `chat` to deployment `missing`, which `deployments` does not declare; add the deployment or fix the name"
+        );
+
+        let mut unpriced = serde_json::to_value(manifest()).unwrap();
+        unpriced["prices"] = json!([]);
+        assert_eq!(
+            refusal(&unpriced),
+            "alias `chat-public` routes `chat` to deployment `chat`, which has no `chat` price; add a price for deployment `chat` and operation `chat`"
+        );
+
+        let mut twice = serde_json::to_value(manifest()).unwrap();
+        let deployment = twice["deployments"][0].clone();
+        twice["deployments"]
+            .as_array_mut()
+            .unwrap()
+            .push(deployment);
+        assert_eq!(
+            refusal(&twice),
+            "deployment `chat` is declared more than once; give each deployment its own name"
+        );
+
+        let mut unknown_provider = serde_json::to_value(manifest()).unwrap();
+        unknown_provider["deployments"][0]["adapter_instance_key"] = "openai-other".into();
+        assert!(refusal(&unknown_provider).starts_with(
+            "deployment `chat` uses adapter instance key `openai-other`, which no entry in `providers` declares"
+        ));
+
+        let exact = single_route(
+            ProviderFamily::OpenAi,
+            CatalogOperation::Chat,
+            ChatInputCountMode::ProviderApiExact,
+        );
+        assert_eq!(
+            refusal(&exact),
+            "deployment `chat` capability `chat` sets `chat_input_count_mode` to `provider_api_exact`, but the openai adapter cannot count input tokens exactly (only anthropic and gemini can); use `unsupported`"
+        );
+
+        let mut count_mode = serde_json::to_value(manifest()).unwrap();
+        count_mode["deployments"][0]["capabilities"][0]["chat_input_count_mode"] = "exact".into();
+        assert_eq!(
+            refusal(&count_mode),
+            "deployment `chat` capability `chat`: `chat_input_count_mode` is `exact`; use `provider_api_exact` or `unsupported`"
+        );
+
+        let mut tools = single_route(
+            ProviderFamily::OpenAi,
+            CatalogOperation::Embeddings,
+            ChatInputCountMode::Unsupported,
+        );
+        tools["deployments"][0]["capabilities"][0]["tools"] = true.into();
+        assert!(
+            refusal(&tools).starts_with("deployment `chat` capability `embeddings` sets `tools`")
+        );
+
+        let mut ttl = serde_json::to_value(manifest()).unwrap();
+        ttl["deployments"][0]["capabilities"][0]["reservation_ttl_seconds"] = 0.into();
+        assert_eq!(
+            refusal(&ttl),
+            "deployment `chat` capability `chat` sets `reservation_ttl_seconds` to 0; it must be from 1 to 86400 (one day)"
+        );
+
+        let mut currency = serde_json::to_value(manifest()).unwrap();
+        currency["prices"][0]["currency"] = "usd".into();
+        assert!(
+            refusal(&currency)
+                .starts_with("the price for deployment `chat` operation `chat` has currency `usd`")
+        );
+
+        let mut hears = single_route(
+            ProviderFamily::Bedrock,
+            CatalogOperation::Chat,
+            ChatInputCountMode::Unsupported,
+        );
+        hears["deployments"][0]["model"] = "amazon.nova-pro-v1:0".into();
+        hears["deployments"][0]["capabilities"][0]["audio_input"] = true.into();
+        assert_eq!(
+            refusal(&hears),
+            "deployment `chat` capability `chat` sets `audio_input`, but on bedrock only Amazon Nova 2 Omni hears audio, and `amazon.nova-pro-v1:0` is not it; remove `audio_input`"
+        );
+
+        let mut speech = single_route(
+            ProviderFamily::OpenAi,
+            CatalogOperation::Speech,
+            ChatInputCountMode::Unsupported,
+        );
+        speech["prices"][0]["output_minor_per_token"] = 0.into();
+        assert!(refusal(&speech).contains(
+            "a speech price charges by the character (`minor_per_character`) or by output tokens"
+        ));
     }
 
     #[test]
@@ -2409,6 +2992,18 @@ mod tests {
         );
         assert_eq!(pick(Some("1536x1024"), Some("medium")), None);
         assert_eq!(pick(Some("256x256"), None), None);
+        // An aspect ratio takes the first option of that ratio, a size
+        // written as one exactly.
+        assert_eq!(pick(Some("1:1"), None), Some(options[0].clone()));
+        assert_eq!(pick(Some("3:2"), None), Some(options[2].clone()));
+        assert_eq!(pick(Some("1:1"), Some("high")), Some(options[1].clone()));
+        assert_eq!(pick(Some("16:9"), None), None);
+        let ratios = [option("16:9", "1K"), option("1:1", "1K")];
+        assert_eq!(
+            select_image_option(&ratios, Some("1:1"), None),
+            Some(&ratios[1])
+        );
+        assert_eq!(select_image_option(&ratios, Some("1024x1024"), None), None);
         let prices = [ImagePrice {
             size: "1024x1024".into(),
             quality: "high".into(),

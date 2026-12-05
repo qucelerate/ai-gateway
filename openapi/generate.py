@@ -28,7 +28,11 @@ PATHS = {
 # WebSocket (a GET answered 101), and client secrets take no idempotency key.
 REALTIME_PATH = "/api/inference/v1/realtime"
 REALTIME_SECRETS_PATH = "/api/inference/v1/realtime/client_secrets"
+# Browser client secrets (D-042): added to 1.0.0 compatibly, checked as
+# realtime's client secrets are.
+BROWSER_SECRETS_PATH = "/api/inference/v1/client_secrets"
 REALTIME_PATHS = {REALTIME_PATH, REALTIME_SECRETS_PATH}
+BROWSER_PATHS = {BROWSER_SECRETS_PATH}
 # The audio speech returns: its body is the audio, not JSON (D-038).
 SPEECH_PATH = "/api/inference/v1/audio/speech"
 SPEECH_CONTENT = {"audio/mpeg", "audio/ogg", "audio/aac", "audio/flac", "audio/wav", "audio/pcm"}
@@ -40,6 +44,12 @@ BATCH_PATHS = {
     "/api/inference/v1/batches",
     "/api/inference/v1/batches/{id}",
     "/api/inference/v1/batches/{id}/cancel",
+}
+# The model listing (Phase 18): added to 1.0.0 compatibly. Reads only:
+# no idempotency key, nothing held.
+MODEL_PATHS = {
+    "/api/inference/v1/models",
+    "/api/inference/v1/models/{model}",
 }
 STATUS_RESPONSES = {
     "200", "400", "401", "403", "404", "409", "413", "415", "422", "429",
@@ -338,7 +348,10 @@ def _check_examples(value: Any) -> None:
 
 def validate(document: dict, *, root: Path | None = None) -> None:
     assert document.get("openapi") == "3.1.0"
-    assert set(document.get("paths", {})) == PATHS | BATCH_PATHS | REALTIME_PATHS
+    assert (
+        set(document.get("paths", {}))
+        == PATHS | BATCH_PATHS | REALTIME_PATHS | MODEL_PATHS | BROWSER_PATHS
+    )
     schemas = document["components"]["schemas"]
     responses = document["components"]["responses"]
     for request_name in (
@@ -348,6 +361,7 @@ def validate(document: dict, *, root: Path | None = None) -> None:
         "TranscriptionRequest",
         "SpeechRequest",
         "RealtimeClientSecretRequest",
+        "BrowserClientSecretRequest",
     ):
         model = schemas[request_name]["properties"]["model"]
         assert model == {"type": "string", "minLength": 1, "maxLength": 128}
@@ -355,7 +369,7 @@ def validate(document: dict, *, root: Path | None = None) -> None:
     root = ROOT if root is None else Path(root)
 
     for path, item in document["paths"].items():
-        if path in REALTIME_PATHS:
+        if path in REALTIME_PATHS | BROWSER_PATHS:
             method, = item
             operation = item[method]
             assert {"gatewayApiKey": []} in operation["security"]
@@ -367,6 +381,14 @@ def validate(document: dict, *, root: Path | None = None) -> None:
             else:
                 assert method == "post"
                 assert "application/json" in operation["responses"]["200"]["content"]
+            continue
+        if path in MODEL_PATHS:
+            assert set(item) == {"get"}
+            operation = item["get"]
+            assert operation["security"] == [{"gatewayApiKey": []}]
+            assert operation["responses"]["401"]["$ref"] == "#/components/responses/Problem401"
+            assert "200" in operation["responses"]
+            assert "IdempotencyKey" not in json.dumps(operation)
             continue
         if path in BATCH_PATHS:
             for method, operation in item.items():

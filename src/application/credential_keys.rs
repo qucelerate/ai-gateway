@@ -298,6 +298,19 @@ impl CredentialKeys {
     ) -> Result<(String, Vec<u8>), CredentialError> {
         let organization_id = OrganizationId(row.organization_id);
         let sealed = match kind {
+            // An MCP server's secret (D-043), under its own associated data.
+            SecretKind::ProviderCredential
+                if row.family == crate::domain::credentials::MCP_CREDENTIAL_FAMILY =>
+            {
+                let secret = self.cipher.open_mcp_secret(
+                    organization_id,
+                    &row.adapter_instance_key,
+                    &row.key_id,
+                    &row.ciphertext,
+                )?;
+                self.cipher
+                    .seal_mcp_secret(organization_id, &row.adapter_instance_key, &secret)?
+            }
             SecretKind::ProviderCredential => {
                 let family: ProviderFamily = row
                     .family

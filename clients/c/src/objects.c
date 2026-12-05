@@ -292,6 +292,23 @@ GW_API gw_status gw_chat_request_set_response_format_text(gw_chat_request *reque
     return set_number(request, "response_format", format);
 }
 
+GW_API gw_status gw_chat_request_set_reasoning_effort(gw_chat_request *request, const char *effort) {
+    static const char *const levels[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    if (!request) {
+        return GW_E_CONFIG;
+    }
+    if (!effort) {
+        yyjson_mut_obj_remove_key(yyjson_mut_doc_get_root(request->doc), "reasoning_effort");
+        return GW_OK;
+    }
+    for (size_t i = 0; i < sizeof levels / sizeof levels[0]; i++) {
+        if (strcmp(effort, levels[i]) == 0) {
+            return set_number(request, "reasoning_effort", yyjson_mut_str(request->doc, levels[i]));
+        }
+    }
+    return GW_E_CONFIG;
+}
+
 GW_API gw_status gw_chat_request_add_tool_call(gw_chat_request *request, const char *id, const char *name,
                                                const char *arguments) {
     if (!request || !id || !name || !arguments) {

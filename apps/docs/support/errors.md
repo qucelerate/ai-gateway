@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 57 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 66 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -45,15 +45,20 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 400 | [`idempotency_key_invalid`](#idempotency_key_invalid) | no |
 | 400 | [`idempotency_key_required`](#idempotency_key_required) | no |
 | 400 | [`invalid_request_body`](#invalid_request_body) | no |
+| 400 | [`mcp_request_invalid`](#mcp_request_invalid) | no |
+| 400 | [`mcp_session_required`](#mcp_session_required) | no |
 | 400 | [`realtime_request_invalid`](#realtime_request_invalid) | no |
 | 401 | [`authentication_required`](#authentication_required) | no |
 | 401 | [`invalid_api_key`](#invalid_api_key) | no |
 | 401 | [`realtime_secret_invalid`](#realtime_secret_invalid) | no |
+| 403 | [`browser_credential_refused`](#browser_credential_refused) | no |
 | 403 | [`end_user_not_registered`](#end_user_not_registered) | no |
 | 403 | [`insufficient_scope`](#insufficient_scope) | no |
 | 403 | [`routing_policy_denied`](#routing_policy_denied) | no |
 | 404 | [`batch_not_found`](#batch_not_found) | no |
 | 404 | [`file_not_found`](#file_not_found) | no |
+| 404 | [`mcp_server_not_found`](#mcp_server_not_found) | no |
+| 404 | [`mcp_session_not_found`](#mcp_session_not_found) | no |
 | 404 | [`model_unavailable`](#model_unavailable) | no |
 | 404 | [`realtime_unsupported`](#realtime_unsupported) | no |
 | 409 | [`idempotency_conflict`](#idempotency_conflict) | no |
@@ -78,6 +83,8 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 422 | [`images_unsupported`](#images_unsupported) | no |
 | 422 | [`max_tokens_invalid`](#max_tokens_invalid) | no |
 | 422 | [`provider_invalid_request`](#provider_invalid_request) | no |
+| 422 | [`reasoning_effort_invalid`](#reasoning_effort_invalid) | no |
+| 422 | [`reasoning_effort_unsupported`](#reasoning_effort_unsupported) | no |
 | 422 | [`request_body_unprocessable`](#request_body_unprocessable) | no |
 | 422 | [`response_format_invalid`](#response_format_invalid) | no |
 | 422 | [`structured_output_unsupported`](#structured_output_unsupported) | no |
@@ -87,12 +94,14 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 429 | [`provider_rate_limited`](#provider_rate_limited) | new key |
 | 429 | [`quota_exceeded`](#quota_exceeded) | no |
 | 429 | [`rate_limit_exceeded`](#rate_limit_exceeded) | after Retry-After |
+| 502 | [`mcp_server_unavailable`](#mcp_server_unavailable) | new key |
 | 502 | [`provider_failure`](#provider_failure) | no |
 | 503 | [`authentication_unavailable`](#authentication_unavailable) | no |
 | 503 | [`batch_store_unavailable`](#batch_store_unavailable) | no |
 | 503 | [`inference_unavailable`](#inference_unavailable) | no |
 | 503 | [`provider_circuit_open`](#provider_circuit_open) | after Retry-After |
 | 503 | [`provider_unavailable`](#provider_unavailable) | new key |
+| 504 | [`mcp_server_timeout`](#mcp_server_timeout) | no |
 | 504 | [`provider_timeout`](#provider_timeout) | no |
 
 ### batch_request_invalid {#batch_request_invalid}
@@ -185,9 +194,33 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | --- | --- |
 | HTTP status | 400 |
 | Code | `invalid_request_body` |
-| Meaning | The body is not valid JSON. |
-| Likely causes | The body is not valid JSON: a trailing comma, unescaped quotes from shell interpolation, or an empty body. |
-| What to do | Validate the JSON before sending; in shell examples, quote the body with single quotes. |
+| Meaning | The body is not valid JSON, or does not fit the endpoint's schema: an unknown or missing field, a wrong type, or a value outside its bounds. |
+| Likely causes | The body is not valid JSON (a trailing comma, unescaped quotes from shell interpolation, an empty body), or does not fit the endpoint's schema: an unknown or missing field, a wrong type, or a value outside its bounds, such as a browser client secret's `origin` with a path or an `expires_in` over 3,600. The detail names the field where the gateway can. |
+| What to do | Validate the JSON before sending; in shell examples, quote the body with single quotes. Check the field the detail names against the endpoint's schema in the OpenAPI document. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### mcp_request_invalid {#mcp_request_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 400 |
+| Code | `mcp_request_invalid` |
+| Meaning | An MCP request body that is not one JSON-RPC 2.0 message, such as a batch or a response to nothing; the detail says which. Nothing was sent to the server. |
+| Likely causes | The body is not JSON, is a JSON-RPC batch (an array), or is not a JSON-RPC 2.0 request, notification or response. |
+| What to do | Send one JSON-RPC message per POST, as the 2025-06-18 streamable HTTP transport does. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### mcp_session_required {#mcp_session_required}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 400 |
+| Code | `mcp_session_required` |
+| Meaning | An MCP request other than initialize came without the Mcp-Session-Id header. Send initialize first and use the session id the gateway returns. |
+| Likely causes | The client sent `tools/list`, `tools/call` or another request before `initialize`, or dropped the `Mcp-Session-Id` header the gateway returned. |
+| What to do | Send `initialize` first and send its `Mcp-Session-Id` on every later request. MCP SDKs do this for you. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -236,6 +269,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | The realtime client secret offered as a WebSocket subprotocol is unknown, already used, expired, bound to another model alias, or its API key is no longer active. Mint a new one. Nothing was held. |
 | Likely causes | The client secret offered as the `gateway-client-secret.` subprotocol is unknown, already opened a session, expired, was minted for another alias, or its API key was revoked, disabled or expired. |
 | What to do | Mint a new secret with `POST /api/inference/v1/realtime/client_secrets` and open the session with it at once; each secret opens one session. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### browser_credential_refused {#browser_credential_refused}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 403 |
+| Code | `browser_credential_refused` |
+| Meaning | A request from a web page (it carries an Origin header) used a gateway API key, or a browser client secret minted for another model alias or another origin. |
+| Likely causes | The request carries an `Origin` header, as a browser sends from a web page, and its credential is a gateway API key (which a page must never hold), or a browser client secret minted for another model alias or another origin than the page's. |
+| What to do | Have your app's server mint a browser client secret for this alias and the page's exact origin (`POST /api/inference/v1/client_secrets`) and send that from the page. A server calling the gateway sends no `Origin` header and uses its key as before. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -296,6 +341,30 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | No file with this id belongs to the API key's service account, or its content was purged. |
 | Likely causes | The file id is wrong, belongs to another service account, or its content was purged by retention. |
 | What to do | Upload the file again, and use the id the upload returned with a key of the same service account. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### mcp_server_not_found {#mcp_server_not_found}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 404 |
+| Code | `mcp_server_not_found` |
+| Meaning | The organization's catalog (the release this gateway serves) has no MCP server of the name in /api/mcp/v1/{server}. Nothing was sent to any server. |
+| Likely causes | The server name in `/api/mcp/v1/{server}` is misspelled, or the active catalog release does not declare it in `mcp_servers` (a release that adds it has not been activated yet). |
+| What to do | Check the name against the catalog's `mcp_servers`, or ask an administrator to activate a release that declares the server. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### mcp_session_not_found {#mcp_session_not_found}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 404 |
+| Code | `mcp_session_not_found` |
+| Meaning | The Mcp-Session-Id is unknown, ended (by DELETE or because the server ended its own), expired after sitting idle, or belongs to another API key. Start a new session with initialize. |
+| Likely causes | The session was ended with DELETE, sat idle longer than `GATEWAY_MCP_SESSION_IDLE_SECONDS`, was ended by the server, or was opened with another API key. |
+| What to do | Start a new session with `initialize`. A session belongs to the key that opened it; it cannot be shared between keys. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -587,6 +656,30 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | Depends on where it failed; the `detail` says. |
 
+### reasoning_effort_invalid {#reasoning_effort_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `reasoning_effort_invalid` |
+| Meaning | The request's reasoning_effort is not one of none, minimal, low, medium, high, xhigh or max. |
+| Likely causes | The request's `reasoning_effort` is not one of the gateway's levels: a misspelling, another case (`HIGH`), or a value that is not a string. |
+| What to do | Send one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, in lower case, or leave `reasoning_effort` out for the provider's default. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### reasoning_effort_unsupported {#reasoning_effort_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `reasoning_effort_unsupported` |
+| Meaning | The request asks for a reasoning_effort that not every deployment the model alias routes to is set to take. |
+| Likely causes | The request asks for a `reasoning_effort` and the alias's route does not take that level: not every deployment it routes to lists it. |
+| What to do | Ask for a level the alias's model takes, leave `reasoning_effort` out, or ask an administrator to check the level under Reasoning effort on its deployments' chat capability. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
 ### request_body_unprocessable {#request_body_unprocessable}
 
 | Field | Value |
@@ -695,6 +788,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | After `Retry-After`: retry with the same `Idempotency-Key`. |
 | Reserved | No: nothing was reserved. |
 
+### mcp_server_unavailable {#mcp_server_unavailable}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 502 |
+| Code | `mcp_server_unavailable` |
+| Meaning | The MCP server could not be used before a session existed: the egress guard refuses its address, its credential is not set, it could not be reached, or it answered with an error status. The detail says which. |
+| Likely causes | The egress guard refuses the server's address (plain HTTP or a private address not listed in `GATEWAY_MCP_PRIVATE_ENDPOINTS`), its credential is not set, it could not be reached, or it answered `initialize` with an error status. |
+| What to do | Read the detail. An administrator sets the credential with `PUT .../catalog/credentials/{key}`, or the operator lists a private origin; otherwise retry later. |
+| Retryable | Yes, as a new request with a new `Idempotency-Key`, if running it twice is safe. |
+| Reserved | No: nothing was reserved. |
+
 ### provider_failure {#provider_failure}
 
 | Field | Value |
@@ -767,6 +872,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | Yes, as a new request with a new `Idempotency-Key`, if running it twice is safe. |
 | Reserved | Yes: the `Idempotency-Key` is spent. |
 
+### mcp_server_timeout {#mcp_server_timeout}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 504 |
+| Code | `mcp_server_timeout` |
+| Meaning | The MCP server did not answer within the gateway's timeout. It may have done the work. |
+| Likely causes | The server took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS` (or went silent for `GATEWAY_MCP_READ_TIMEOUT_SECONDS`) to answer `initialize`. |
+| What to do | Retry later. If the server is slow by design, ask the operator to raise the timeouts. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
 ### provider_timeout {#provider_timeout}
 
 | Field | Value |
@@ -781,7 +898,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 
 ## Admin API
 
-Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 175 codes.
+Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 177 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -940,6 +1057,8 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | 500 | [`invalid_stored_role`](#invalid_stored_role) | no |
 | 500 | [`safe_serialization`](#safe_serialization) | no |
 | 502 | [`hub_unavailable`](#hub_unavailable) | yes |
+| 502 | [`mcp_discovery_failed`](#mcp_discovery_failed) | no |
+| 502 | [`mcp_server_unreachable`](#mcp_server_unreachable) | no |
 | 502 | [`provider_unavailable`](#admin-provider_unavailable) | yes |
 | 503 | [`agreements_unavailable`](#agreements_unavailable) | no |
 | 503 | [`audit_unavailable`](#audit_unavailable) | yes |
@@ -2365,7 +2484,7 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | HTTP status | 422 |
 | Code | `invalid_manifest` |
 | Meaning | The catalog manifest is not valid. |
-| Likely causes | A schema error, an unknown provider family, or a route to an undeclared deployment; `detail` says which. |
+| Likely causes | A schema error, an unknown provider family, or an entry that breaks a catalog rule, such as a route to an undeclared or unpriced deployment, or per-image prices beside an output token price on image options without `output_tokens`. `detail` names the entry (deployment, capability, price or alias) and the rule, and says what to change. |
 | What to do | Fix the manifest and apply it again (`gateway catalog apply --organization ORG --file FILE` or the admin API). |
 | Retryable | No: change the request, credential or configuration first. |
 
@@ -2665,6 +2784,28 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | Likely causes | The Hub is down, or the gateway has no egress to it. |
 | What to do | Retry later. |
 | Retryable | Yes, after a short wait. |
+
+### mcp_discovery_failed {#mcp_discovery_failed}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 502 |
+| Code | `mcp_discovery_failed` |
+| Meaning | The MCP server was reached, but its answers to `initialize` or `tools/list` were errors or out of bounds; no snapshot was stored. |
+| Likely causes | The server refused the credential, answered with a JSON-RPC error or an HTTP error status, listed more than 1024 tools or 100 pages, sent a response larger than `GATEWAY_MCP_MAX_MESSAGE_BYTES`, or took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS`. |
+| What to do | Read the detail, fix the server or its credential, and discover again. |
+| Retryable | No: change the request, credential or configuration first. |
+
+### mcp_server_unreachable {#mcp_server_unreachable}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 502 |
+| Code | `mcp_server_unreachable` |
+| Meaning | Discovery could not use the MCP server: nothing was sent to it, or it could not be reached. |
+| Likely causes | The egress guard refuses its address (plain HTTP or a private address not listed in `GATEWAY_MCP_PRIVATE_ENDPOINTS`), its host name does not resolve, or its credential is not set. |
+| What to do | Read the detail. Set the server's credential with `PUT .../catalog/credentials/{key}` and an `api_key`, or ask the operator to list a private origin, then discover again. |
+| Retryable | No: change the request, credential or configuration first. |
 
 ### provider_unavailable {#admin-provider_unavailable}
 

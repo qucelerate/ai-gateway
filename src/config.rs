@@ -1072,6 +1072,9 @@ pub struct AppConfig {
     /// body (chat, streams, embeddings) accepted; 20 MiB by default, enough
     /// for a few images (D-036). Other routes keep 256 KiB.
     pub(crate) inference_max_body_bytes: usize,
+    /// `GATEWAY_MCP_*`: the MCP gateway's private origins, bounds and
+    /// timeouts (D-043).
+    pub(crate) mcp: crate::application::mcp::McpSettings,
     /// `GATEWAY_BUDGET_LEASES`: reserve against budget leases this process
     /// takes instead of locking each budget's row per request (D-030);
     /// off by default.
@@ -1293,6 +1296,7 @@ impl fmt::Debug for AppConfig {
             .field("trace_content_max_bytes", &self.trace_content_max_bytes)
             .field("database_max_connections", &self.database_max_connections)
             .field("inference_max_body_bytes", &self.inference_max_body_bytes)
+            .field("mcp", &self.mcp)
             .field("budget_leases", &self.budget_leases)
             .field("rate_limit_leases", &self.rate_limit_leases)
             .field("model_cards_dir", &self.model_cards_dir)
@@ -1418,6 +1422,8 @@ pub enum ConfigError {
     InvalidDatabaseMaxConnections,
     #[error("GATEWAY_INFERENCE_MAX_BODY_BYTES must be a number of bytes from 65536 to 67108864")]
     InvalidInferenceMaxBodyBytes,
+    #[error("{0}")]
+    InvalidMcp(&'static str),
     #[error("GATEWAY_BUDGET_LEASES must be true or false")]
     InvalidBudgetLeases,
     #[error("GATEWAY_RATE_LIMIT_LEASES must be true or false")]
@@ -1784,6 +1790,7 @@ impl AppConfig {
             trace_content_max_bytes: crate::domain::trace_content::DEFAULT_MAX_BYTES,
             database_max_connections: DEFAULT_DATABASE_MAX_CONNECTIONS,
             inference_max_body_bytes: DEFAULT_INFERENCE_MAX_BODY_BYTES,
+            mcp: crate::application::mcp::McpSettings::default(),
             budget_leases: false,
             rate_limit_leases: false,
             model_cards_dir: None,
@@ -2032,6 +2039,7 @@ fn load_provider_configs(
         config.trace_content_max_bytes = trace_content_max_bytes_from_env(provider_env)?;
         config.database_max_connections = database_max_connections_from_env(provider_env)?;
         config.inference_max_body_bytes = inference_max_body_bytes_from_env(provider_env)?;
+        config.mcp = mcp_settings_from_env(provider_env)?;
         config.budget_leases = optional_bool(provider_env, "GATEWAY_BUDGET_LEASES")
             .map_err(|_| ConfigError::InvalidBudgetLeases)?
             .unwrap_or(false);
@@ -2381,6 +2389,104 @@ fn database_max_connections_from_env(
 /// a few images, each up to 3.75 MB decoded and a third larger as base64
 /// (D-036).
 pub(crate) const DEFAULT_INFERENCE_MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+
+/// `GATEWAY_MCP_*` (D-043): each unset or empty variable keeps its default.
+fn mcp_settings_from_env(
+    config_env: &impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<crate::application::mcp::McpSettings, ConfigError> {
+    let mut settings = crate::application::mcp::McpSettings::default();
+    let value = |name: &str| {
+        config_env(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(list) = value("GATEWAY_MCP_PRIVATE_ENDPOINTS") {
+        settings.private_origins = private_origins(&list).map_err(|_| {
+            ConfigError::InvalidMcp(
+                "GATEWAY_MCP_PRIVATE_ENDPOINTS must be a comma-separated list of http(s) origins without credentials",
+            )
+        })?;
+    }
+    let bytes = |name: &str,
+                 default: usize,
+                 max: usize,
+                 error: &'static str|
+     -> Result<usize, ConfigError> {
+        match value(name) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|bytes| (1024..=max).contains(bytes))
+                .ok_or(ConfigError::InvalidMcp(error)),
+        }
+    };
+    let seconds = |name: &str,
+                   default: std::time::Duration,
+                   max: u64,
+                   error: &'static str|
+     -> Result<std::time::Duration, ConfigError> {
+        match value(name) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| (1..=max).contains(seconds))
+                .map(std::time::Duration::from_secs)
+                .ok_or(ConfigError::InvalidMcp(error)),
+        }
+    };
+    settings.max_request_bytes = bytes(
+        "GATEWAY_MCP_MAX_REQUEST_BYTES",
+        settings.max_request_bytes,
+        // The bundled proxies take bodies up to 65 MiB.
+        64 * 1024 * 1024,
+        "GATEWAY_MCP_MAX_REQUEST_BYTES must be a number of bytes from 1024 to 67108864",
+    )?;
+    settings.max_message_bytes = bytes(
+        "GATEWAY_MCP_MAX_MESSAGE_BYTES",
+        settings.max_message_bytes,
+        256 * 1024 * 1024,
+        "GATEWAY_MCP_MAX_MESSAGE_BYTES must be a number of bytes from 1024 to 268435456",
+    )?;
+    settings.max_response_bytes = bytes(
+        "GATEWAY_MCP_MAX_RESPONSE_BYTES",
+        settings.max_response_bytes,
+        256 * 1024 * 1024,
+        "GATEWAY_MCP_MAX_RESPONSE_BYTES must be a number of bytes from 1024 to 268435456",
+    )?;
+    if settings.max_response_bytes < settings.max_message_bytes {
+        return Err(ConfigError::InvalidMcp(
+            "GATEWAY_MCP_MAX_RESPONSE_BYTES must be at least GATEWAY_MCP_MAX_MESSAGE_BYTES",
+        ));
+    }
+    settings.call_timeout = seconds(
+        "GATEWAY_MCP_CALL_TIMEOUT_SECONDS",
+        settings.call_timeout,
+        3600,
+        "GATEWAY_MCP_CALL_TIMEOUT_SECONDS must be a number of seconds from 1 to 3600",
+    )?;
+    settings.connect_timeout = seconds(
+        "GATEWAY_MCP_CONNECT_TIMEOUT_SECONDS",
+        settings.connect_timeout,
+        300,
+        "GATEWAY_MCP_CONNECT_TIMEOUT_SECONDS must be a number of seconds from 1 to 300",
+    )?;
+    settings.read_timeout = seconds(
+        "GATEWAY_MCP_READ_TIMEOUT_SECONDS",
+        settings.read_timeout,
+        3600,
+        "GATEWAY_MCP_READ_TIMEOUT_SECONDS must be a number of seconds from 1 to 3600",
+    )?;
+    settings.session_idle = seconds(
+        "GATEWAY_MCP_SESSION_IDLE_SECONDS",
+        settings.session_idle,
+        7 * 24 * 3600,
+        "GATEWAY_MCP_SESSION_IDLE_SECONDS must be a number of seconds from 1 to 604800",
+    )?;
+    Ok(settings)
+}
 
 fn inference_max_body_bytes_from_env(
     config_env: &impl Fn(&str) -> Result<String, env::VarError>,
@@ -3296,6 +3402,49 @@ mod tests {
                 database_max_connections_from_env(&with(Some(bad))),
                 Err(ConfigError::InvalidDatabaseMaxConnections)
             ));
+        }
+    }
+
+    #[test]
+    fn mcp_settings_default_and_parse() {
+        let with = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+                    .ok_or(env::VarError::NotPresent)
+            }
+        };
+        let defaults = mcp_settings_from_env(&with(&[])).unwrap();
+        assert_eq!(defaults.max_request_bytes, 1024 * 1024);
+        assert_eq!(defaults.call_timeout, std::time::Duration::from_secs(120));
+        assert!(defaults.private_origins.is_empty());
+        let set = mcp_settings_from_env(&with(&[
+            (
+                "GATEWAY_MCP_PRIVATE_ENDPOINTS",
+                "http://mcp.internal:8080/x, https://a.b",
+            ),
+            ("GATEWAY_MCP_MAX_REQUEST_BYTES", "4096"),
+            ("GATEWAY_MCP_SESSION_IDLE_SECONDS", "60"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            set.private_origins,
+            vec![
+                "http://mcp.internal:8080".to_owned(),
+                "https://a.b".to_owned()
+            ]
+        );
+        assert_eq!(set.max_request_bytes, 4096);
+        assert_eq!(set.session_idle, std::time::Duration::from_secs(60));
+        for bad in [
+            &[("GATEWAY_MCP_PRIVATE_ENDPOINTS", "ftp://x")][..],
+            &[("GATEWAY_MCP_MAX_REQUEST_BYTES", "12")][..],
+            &[("GATEWAY_MCP_CALL_TIMEOUT_SECONDS", "0")][..],
+            &[("GATEWAY_MCP_MAX_RESPONSE_BYTES", "2048")][..],
+        ] {
+            assert!(mcp_settings_from_env(&with(bad)).is_err(), "{bad:?}");
         }
     }
 

@@ -29,8 +29,8 @@
       "action": "Send `Content-Type: application/json` with a JSON body."
     },
     "invalid_request_body": {
-      "causes": "The body is not valid JSON: a trailing comma, unescaped quotes from shell interpolation, or an empty body.",
-      "action": "Validate the JSON before sending; in shell examples, quote the body with single quotes."
+      "causes": "The body is not valid JSON (a trailing comma, unescaped quotes from shell interpolation, an empty body), or does not fit the endpoint's schema: an unknown or missing field, a wrong type, or a value outside its bounds, such as a browser client secret's `origin` with a path or an `expires_in` over 3,600. The detail names the field where the gateway can.",
+      "action": "Validate the JSON before sending; in shell examples, quote the body with single quotes. Check the field the detail names against the endpoint's schema in the OpenAPI document."
     },
     "request_body_unprocessable": {
       "causes": "The JSON is well formed but does not match the request schema: an unknown or misspelled field, a wrong type, or a missing required field such as `model`.",
@@ -196,6 +196,18 @@
       "causes": "The request asks for structured output and the alias's route does not take it: not every deployment it routes to is set to take it.",
       "action": "Use an alias whose model holds answers to a schema, or ask an administrator to set Structured output on its deployments' chat capability."
     },
+    "reasoning_effort_invalid": {
+      "causes": "The request's `reasoning_effort` is not one of the gateway's levels: a misspelling, another case (`HIGH`), or a value that is not a string.",
+      "action": "Send one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, in lower case, or leave `reasoning_effort` out for the provider's default."
+    },
+    "reasoning_effort_unsupported": {
+      "causes": "The request asks for a `reasoning_effort` and the alias's route does not take that level: not every deployment it routes to lists it.",
+      "action": "Ask for a level the alias's model takes, leave `reasoning_effort` out, or ask an administrator to check the level under Reasoning effort on its deployments' chat capability."
+    },
+    "browser_credential_refused": {
+      "causes": "The request carries an `Origin` header, as a browser sends from a web page, and its credential is a gateway API key (which a page must never hold), or a browser client secret minted for another model alias or another origin than the page's.",
+      "action": "Have your app's server mint a browser client secret for this alias and the page's exact origin (`POST /api/inference/v1/client_secrets`) and send that from the page. A server calling the gateway sends no `Origin` header and uses its key as before."
+    },
     "image_options_unsupported": {
       "causes": "An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL·E 3 and Gemini image models make one image per call, DALL·E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG.",
       "action": "Leave `size` and `quality` out to take the route's default, or ask for one the alias lists; send `n: 1` or `output_format: \"png\"` where the detail says the model needs it. An administrator adds sizes and qualities on the deployments' image generation capability."
@@ -227,6 +239,30 @@
     "realtime_request_invalid": {
       "causes": "A realtime request breaks the gateway's rules: the session request is not a WebSocket upgrade, names no `model` with a key, or offers a client secret without the `realtime` subprotocol; or a client secret request has a `model` or `expires_in` (10 to 600 seconds) out of bounds.",
       "action": "Fix what `detail` names and send the request again."
+    },
+    "mcp_server_not_found": {
+      "causes": "The server name in `/api/mcp/v1/{server}` is misspelled, or the active catalog release does not declare it in `mcp_servers` (a release that adds it has not been activated yet).",
+      "action": "Check the name against the catalog's `mcp_servers`, or ask an administrator to activate a release that declares the server."
+    },
+    "mcp_session_required": {
+      "causes": "The client sent `tools/list`, `tools/call` or another request before `initialize`, or dropped the `Mcp-Session-Id` header the gateway returned.",
+      "action": "Send `initialize` first and send its `Mcp-Session-Id` on every later request. MCP SDKs do this for you."
+    },
+    "mcp_session_not_found": {
+      "causes": "The session was ended with DELETE, sat idle longer than `GATEWAY_MCP_SESSION_IDLE_SECONDS`, was ended by the server, or was opened with another API key.",
+      "action": "Start a new session with `initialize`. A session belongs to the key that opened it; it cannot be shared between keys."
+    },
+    "mcp_request_invalid": {
+      "causes": "The body is not JSON, is a JSON-RPC batch (an array), or is not a JSON-RPC 2.0 request, notification or response.",
+      "action": "Send one JSON-RPC message per POST, as the 2025-06-18 streamable HTTP transport does."
+    },
+    "mcp_server_unavailable": {
+      "causes": "The egress guard refuses the server's address (plain HTTP or a private address not listed in `GATEWAY_MCP_PRIVATE_ENDPOINTS`), its credential is not set, it could not be reached, or it answered `initialize` with an error status.",
+      "action": "Read the detail. An administrator sets the credential with `PUT .../catalog/credentials/{key}`, or the operator lists a private origin; otherwise retry later."
+    },
+    "mcp_server_timeout": {
+      "causes": "The server took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS` (or went silent for `GATEWAY_MCP_READ_TIMEOUT_SECONDS`) to answer `initialize`.",
+      "action": "Retry later. If the server is slow by design, ask the operator to raise the timeouts."
     }
   },
   "admin": {
@@ -1123,7 +1159,7 @@
       ],
       "retry": "fix",
       "meaning": "The catalog manifest is not valid.",
-      "causes": "A schema error, an unknown provider family, or a route to an undeclared deployment; `detail` says which.",
+      "causes": "A schema error, an unknown provider family, or an entry that breaks a catalog rule, such as a route to an undeclared or unpriced deployment, or per-image prices beside an output token price on image options without `output_tokens`. `detail` names the entry (deployment, capability, price or alias) and the rule, and says what to change.",
       "action": "Fix the manifest and apply it again (`gateway catalog apply --organization ORG --file FILE` or the admin API)."
     },
     "release_exists": {
@@ -1809,6 +1845,24 @@
       "meaning": "Another owner saved this change; only they can test it.",
       "causes": "Two owners editing the identity provider.",
       "action": "Ask them to test it, or save it again yourself."
+    },
+    "mcp_server_unreachable": {
+      "status": [
+        502
+      ],
+      "retry": "fix",
+      "meaning": "Discovery could not use the MCP server: nothing was sent to it, or it could not be reached.",
+      "causes": "The egress guard refuses its address (plain HTTP or a private address not listed in `GATEWAY_MCP_PRIVATE_ENDPOINTS`), its host name does not resolve, or its credential is not set.",
+      "action": "Read the detail. Set the server's credential with `PUT .../catalog/credentials/{key}` and an `api_key`, or ask the operator to list a private origin, then discover again."
+    },
+    "mcp_discovery_failed": {
+      "status": [
+        502
+      ],
+      "retry": "fix",
+      "meaning": "The MCP server was reached, but its answers to `initialize` or `tools/list` were errors or out of bounds; no snapshot was stored.",
+      "causes": "The server refused the credential, answered with a JSON-RPC error or an HTTP error status, listed more than 1024 tools or 100 pages, sent a response larger than `GATEWAY_MCP_MAX_MESSAGE_BYTES`, or took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS`.",
+      "action": "Read the detail, fix the server or its credential, and discover again."
     }
   }
 }

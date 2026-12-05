@@ -85,6 +85,21 @@ class OpenApiContractTests(unittest.TestCase):
             "#/components/schemas/AudioContentPart",
         )
 
+    def test_browser_client_secrets_are_minted_for_one_alias_and_origin(self):
+        document = json.loads(generate.SOURCE.read_text())
+        self.assertEqual(generate.BROWSER_PATHS, {"/api/inference/v1/client_secrets"})
+        mint = document["paths"]["/api/inference/v1/client_secrets"]["post"]
+        self.assertIn("browser_credential_refused", mint["description"])
+        request = document["components"]["schemas"]["BrowserClientSecretRequest"]
+        # The origin is optional: a secret minted without one is a server's
+        # (Gemini Live's key goes in the URL), taken only without `Origin`.
+        self.assertEqual(request["required"], ["model"])
+        self.assertEqual(request["properties"]["origin"]["type"], ["string", "null"])
+        self.assertEqual(
+            (request["properties"]["expires_in"]["minimum"], request["properties"]["expires_in"]["maximum"]),
+            (60, 3600),
+        )
+
     def test_realtime_is_a_websocket_and_secrets_are_minted(self):
         document = json.loads(generate.SOURCE.read_text())
         self.assertEqual(
@@ -322,6 +337,7 @@ class StableContractTests(unittest.TestCase):
         "TranscriptionRequest",
         "SpeechRequest",
         "RealtimeClientSecretRequest",
+        "BrowserClientSecretRequest",
     }
 
     @classmethod

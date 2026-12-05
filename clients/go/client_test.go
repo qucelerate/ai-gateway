@@ -213,6 +213,28 @@ func TestResponseFormatGoesOnTheWire(t *testing.T) {
 	}
 }
 
+func TestReasoningEffortGoesOnTheWire(t *testing.T) {
+	request := ChatRequest{
+		Model:           "chat-default",
+		Messages:        []Message{{Role: RoleUser, Content: "Think it through."}},
+		ReasoningEffort: ReasoningEffortLow,
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"model":"chat-default","messages":[{"role":"user","content":"Think it through."}],` +
+		`"reasoning_effort":"low"}`
+	if string(body) != want {
+		t.Fatalf("body:\n%s\nwant:\n%s", body, want)
+	}
+	request.ReasoningEffort = ""
+	plain, _ := json.Marshal(request)
+	if strings.Contains(string(plain), "reasoning_effort") {
+		t.Fatalf("unset effort sent: %s", plain)
+	}
+}
+
 func TestContentPartsGoOnTheWire(t *testing.T) {
 	request := ChatRequest{
 		Model: "chat-vision",

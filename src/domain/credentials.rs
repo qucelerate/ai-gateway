@@ -38,6 +38,12 @@ const WEBHOOK_AAD_CONTEXT: &str = "gateway.webhook_secret.v1";
 const IDENTITY_PROVIDER_AAD_CONTEXT: &str = "gateway.identity_provider_secret.v1";
 const TRACE_CONTENT_KEY_AAD_CONTEXT: &str = "gateway.trace_content_key.v1";
 const IDENTITY_PROVIDER_FINGERPRINT_CONTEXT: &str = "gateway.identity_provider_request.v1";
+const MCP_AAD_CONTEXT: &str = "gateway.mcp_server_credential.v1";
+
+/// The family stored with a credential that MCP servers name (D-043). It is
+/// no provider family: its secret is sealed under associated data of its
+/// own, so it never opens as a provider's, nor a provider's as it.
+pub const MCP_CREDENTIAL_FAMILY: &str = "mcp";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -920,6 +926,51 @@ pub fn validate_adapter_instance_key(value: &str) -> Result<(), CredentialError>
     Ok(())
 }
 
+/// An MCP server's secret from the credential API's fields: `api_key` only,
+/// visible ASCII, since it is sent in a header.
+pub fn mcp_secret(input: ProviderSecretInput) -> Result<Zeroizing<String>, CredentialError> {
+    let only_api_key = input.access_key_id.is_none()
+        && input.secret_access_key.is_none()
+        && input.session_token.is_none()
+        && input.role_arn.is_none()
+        && input.external_id.is_none()
+        && input.tenant_id.is_none()
+        && input.client_id.is_none()
+        && input.endpoint.is_none()
+        && input.resource_id.is_none()
+        && input.service_account.is_none()
+        && input.project_id.is_none()
+        && input.location.is_none()
+        && input.region.is_none();
+    if !only_api_key {
+        return Err(CredentialError::Invalid(
+            "an MCP server's credential takes only api_key",
+        ));
+    }
+    let secret = input.api_key.ok_or(CredentialError::Invalid(
+        "api_key is required for an MCP server's credential",
+    ))?;
+    if secret.is_empty()
+        || secret.len() > MAX_SECRET_BYTES
+        || !secret.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(CredentialError::Invalid(
+            "api_key must be 1-8192 visible ASCII characters for an MCP server",
+        ));
+    }
+    Ok(secret)
+}
+
+fn mcp_aad(organization_id: OrganizationId, credential_key: &str) -> Vec<u8> {
+    [
+        MCP_AAD_CONTEXT,
+        &organization_id.0.to_string(),
+        credential_key,
+    ]
+    .join("\0")
+    .into_bytes()
+}
+
 fn webhook_aad(organization_id: OrganizationId, endpoint_id: uuid::Uuid) -> Vec<u8> {
     [
         WEBHOOK_AAD_CONTEXT,
@@ -1121,6 +1172,35 @@ impl CredentialCipher {
     ) -> Result<ProviderSecret, CredentialError> {
         let plaintext = self.decrypt(&binding.aad(), key_id, ciphertext)?;
         ProviderSecret::from_plaintext(&plaintext)
+    }
+
+    /// Seals an MCP server's secret (D-043). The associated data binds it to
+    /// its organization and credential key, and differs from any provider
+    /// credential's.
+    pub fn seal_mcp_secret(
+        &self,
+        organization_id: OrganizationId,
+        credential_key: &str,
+        secret: &str,
+    ) -> Result<SealedCredential, CredentialError> {
+        self.encrypt(&mcp_aad(organization_id, credential_key), secret.as_bytes())
+    }
+
+    pub fn open_mcp_secret(
+        &self,
+        organization_id: OrganizationId,
+        credential_key: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<String>, CredentialError> {
+        let plaintext = self.decrypt(
+            &mcp_aad(organization_id, credential_key),
+            key_id,
+            ciphertext,
+        )?;
+        std::str::from_utf8(&plaintext)
+            .map(|secret| Zeroizing::new(secret.to_owned()))
+            .map_err(|_| CredentialError::Decryption)
     }
 
     /// Seals a webhook signing secret. The associated data binds it to its
@@ -1399,6 +1479,57 @@ pub struct ProviderCredentialMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_secrets_open_only_as_their_organization_and_key() {
+        let cipher = CredentialCipher::new(&[11_u8; 32]).unwrap();
+        let org = OrganizationId::new();
+        let sealed = cipher
+            .seal_mcp_secret(org, "mcp-github", "ghp-s3cret")
+            .unwrap();
+        assert!(!sealed.ciphertext.windows(10).any(|w| w == b"ghp-s3cret"));
+        assert_eq!(
+            cipher
+                .open_mcp_secret(org, "mcp-github", &sealed.key_id, &sealed.ciphertext)
+                .unwrap()
+                .as_str(),
+            "ghp-s3cret"
+        );
+        assert!(
+            cipher
+                .open_mcp_secret(org, "mcp-other", &sealed.key_id, &sealed.ciphertext)
+                .is_err()
+        );
+        assert!(
+            cipher
+                .open_mcp_secret(
+                    OrganizationId::new(),
+                    "mcp-github",
+                    &sealed.key_id,
+                    &sealed.ciphertext
+                )
+                .is_err()
+        );
+        // Never as a provider's credential under the same key.
+        let binding = CredentialBinding {
+            organization_id: org,
+            adapter_instance_key: "mcp-github",
+            family: ProviderFamily::OpenAi,
+        };
+        assert!(
+            cipher
+                .open(binding, &sealed.key_id, &sealed.ciphertext)
+                .is_err()
+        );
+        let input = |json: &str| serde_json::from_str::<ProviderSecretInput>(json).unwrap();
+        assert_eq!(
+            mcp_secret(input(r#"{"api_key":"k-1"}"#)).unwrap().as_str(),
+            "k-1"
+        );
+        assert!(mcp_secret(input(r#"{}"#)).is_err());
+        assert!(mcp_secret(input(r#"{"api_key":"k","endpoint":"https://x"}"#)).is_err());
+        assert!(mcp_secret(input(r#"{"api_key":"caf\u00e9"}"#)).is_err());
+    }
 
     #[test]
     fn identity_provider_secrets_open_only_for_their_configuration() {

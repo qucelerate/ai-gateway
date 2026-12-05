@@ -19,6 +19,7 @@ pub mod identity;
 pub mod identity_provider;
 pub mod inference;
 pub mod keys;
+pub mod mcp;
 pub mod media;
 pub mod model_agreement;
 pub mod model_card;

@@ -55,6 +55,10 @@ pub struct CapabilityView {
     pub images: bool,
     /// Whether the deployment takes structured output (D-040).
     pub structured_output: bool,
+    /// The reasoning efforts the deployment takes (D-041); left out when
+    /// none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// The sizes and qualities an image generation deployment takes
     /// (D-037); absent elsewhere.
     #[serde(skip_serializing_if = "Vec::is_empty")]

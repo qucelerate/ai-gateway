@@ -18,7 +18,7 @@ export type Me = {
 export type Context = { user_id: string; organization_id: string; team_id: string | null; role: string };
 type OidcStartResponse = { authorization_url: string };
 
-export type ApiKeyScope = 'Inference' | 'Embeddings' | 'CatalogRead' | 'AdminRead';
+export type ApiKeyScope = 'Inference' | 'Embeddings' | 'CatalogRead' | 'AdminRead' | 'Mcp';
 export type MembershipRole = 'Owner' | 'Admin' | 'Member' | 'Auditor' | 'ReadOnly';
 export type AdminRole =
   | 'organization_owner'
@@ -518,7 +518,8 @@ export type CatalogRoute = {
 export type ReleasePage<T> = Page<T> & { release_id: string | null };
 export type ProviderCredential = {
   adapter_instance_key: string;
-  family: ProviderFamily;
+  /** `mcp` for an MCP server's credential (D-043). */
+  family: ProviderFamily | 'mcp';
   key_id: string;
   version: number;
   created_at: string;
@@ -548,6 +549,11 @@ export type CatalogManifest = {
 /** One deployment an alias routes an operation to. `weight` and `priority`
  * are 1 when absent, and left out when 1 so a release keeps its digest. */
 export type ManifestRoute = { alias: string; operation: CatalogOperation; deployment: string; weight?: number; priority?: number };
+/** How hard a reasoning model thinks (D-041), as a request's
+ * `reasoning_effort` names it. */
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+/** Every reasoning effort, in order. */
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export type ManifestCapability = {
   operation: CatalogOperation;
   max_input_bytes: number;
@@ -566,6 +572,9 @@ export type ManifestCapability = {
   /** Whether the deployment holds chat answers to a JSON Schema, structured
    * output (D-040); absent: false. Chat only. */
   structured_output?: boolean;
+  /** The reasoning efforts a request may ask the deployment for, each once
+   * (D-041); absent: none. Chat only. */
+  reasoning_efforts?: ReasoningEffort[];
   /** The sizes and qualities an image generation deployment takes, the first
    * its default (D-037). Required on `image_generation`, absent elsewhere. */
   image_options?: ImageOption[];

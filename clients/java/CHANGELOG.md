@@ -9,6 +9,28 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.3
+
+### Added
+
+- Reasoning effort (D-041): `ChatRequest.withReasoningEffort` and a `reasoningEffort` component
+  (left out when `null`) say how hard a reasoning model thinks, on `chat`, `chatStream` and their
+  async variants. `ReasoningEffort` is `NONE`, `MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH` or
+  `MAX`, sent in lower case. `ChatRequest`'s eight-, seven-, four- and two-argument constructors
+  stay. Refusals come as `ProblemException` with `reasoning_effort_unsupported`.
+- Browser apps (D-042): `GatewayClient.browserClientSecret` and `browserClientSecretAsync`,
+  each taking `(model, origin, expiresIn, user)` or a `BrowserClientSecretRequest` (`model`,
+  `origin`; `withExpiresIn`, `withUser`; null fields are not sent), post to
+  `/api/inference/v1/client_secrets` and return a `BrowserClientSecret` (`value`, `expiresAt`
+  in Unix seconds, `model`, `origin`, `requestId`; `toString()` leaves the secret out). A web
+  page at `origin` sends the secret as its key, with Google's `@google/genai` SDK against the
+  gateway's Gemini API endpoints, to call `model`. Call it from your server: it sends no
+  `Idempotency-Key`, is retried on the same codes as every call, and is refused with
+  `browser_credential_refused` when it carries an `Origin` header. A bad `origin` or
+  `expiresIn` (60 to 3600) is `invalid_request_body`. A null `origin` (not sent; or
+  `new BrowserClientSecretRequest(model)`) mints a server's secret (Gemini Live from Node, key in
+  the URL), taken only from requests with no `Origin` header; its `origin()` is then null.
+
 ## 2026.12.2
 
 ### Added

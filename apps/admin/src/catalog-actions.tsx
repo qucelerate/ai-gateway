@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { api, newIdempotencyKey, type ApiProblem, type CatalogManifest, type CatalogOperation, type PriceDrift, type PriceHold, type PriceHoldReason, type PricePolicy } from './api';
+import { api, newIdempotencyKey, REASONING_EFFORTS, type ApiProblem, type CatalogManifest, type CatalogOperation, type PriceDrift, type PriceHold, type PriceHoldReason, type PricePolicy } from './api';
 import { conflictMessage, foldStreaming, useCatalogChange, type CatalogEdit } from './catalog-change';
 import {
   applyPublishedPrices,
@@ -7,6 +7,7 @@ import {
   editDeployment,
   operationForms,
   operationProblem,
+  orderedEfforts,
   brokenRoutes,
   removeDeployment,
   removeProvider,
@@ -149,6 +150,29 @@ export function EditDeploymentDialog({ organizationId, releaseId, name, model, o
                     <CheckOption id={`${id}-structured-output`} checked={form.structuredOutput} onChange={event => update(index, { ...form, structuredOutput: event.target.checked })}>
                       Structured output: holds answers to a JSON Schema
                     </CheckOption>
+                  )}
+                  {takesToolsFlag(form.operation) && (
+                    <fieldset className="plain-fieldset" aria-describedby={`${id}-reasoning-effort-hint`}>
+                      <legend className="cds--label">Reasoning effort</legend>
+                      <p id={`${id}-reasoning-effort-hint`} className="cds--form__helper-text">
+                        The levels a request’s reasoning_effort may name. Check only those the model takes; none checked refuses any.
+                      </p>
+                      {REASONING_EFFORTS.map(effort => (
+                        <CheckOption
+                          key={effort}
+                          id={`${id}-reasoning-effort-${effort}`}
+                          checked={form.reasoningEfforts.includes(effort)}
+                          onChange={event => update(index, {
+                            ...form,
+                            reasoningEfforts: event.target.checked
+                              ? orderedEfforts([...form.reasoningEfforts, effort])
+                              : form.reasoningEfforts.filter(other => other !== effort),
+                          })}
+                        >
+                          {effort}
+                        </CheckOption>
+                      ))}
+                    </fieldset>
                   )}
                   {takesToolsFlag(form.operation) && (form.audioInput || (manifest !== null && hearsAudio(deploymentFamily(manifest, name), model, form.operation))) && (
                     <CheckOption id={`${id}-audio-input`} checked={form.audioInput} onChange={event => update(index, { ...form, audioInput: event.target.checked })}>

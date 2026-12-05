@@ -2,8 +2,8 @@
  * gateway.h: a C client for the Gateway inference API, contract 1.0.0.
  *
  * Chat, streaming chat, embeddings, image generation, audio (transcription
- * and speech), batch files and batches, and realtime client secrets over HTTPS
- * (libcurl). The client is a transport wrapper: authorization, budgets,
+ * and speech), batch files and batches, realtime client secrets and browser
+ * client secrets over HTTPS (libcurl). The client is a transport wrapper: authorization, budgets,
  * routing and settlement stay on the gateway.
  *
  * ABI. Every type is opaque and used through pointers; structs are never
@@ -29,7 +29,8 @@
  *
  * Retries. Chat, streams, embeddings, image generation, audio and
  * gw_batch_create send an
- * Idempotency-Key; gw_realtime_client_secret sends none. Every call is retried automatically only when the gateway
+ * Idempotency-Key; gw_realtime_client_secret and gw_browser_client_secret
+ * send none. Every call is retried automatically only when the gateway
  * refused it before reserving or doing anything
  * (rate_limit_exceeded, concurrency_limit_exceeded, provider_circuit_open),
  * waiting Retry-After (at most 60 seconds, 1 second when absent).
@@ -64,9 +65,9 @@ extern "C" {
 
 #define GW_VERSION_MAJOR 2026
 #define GW_VERSION_MINOR 12
-#define GW_VERSION_PATCH 2
+#define GW_VERSION_PATCH 3
 /* The same version as a string; CMakeLists.txt reads the version from here. */
-#define GW_VERSION_STRING "2026.12.2"
+#define GW_VERSION_STRING "2026.12.3"
 /* Defined when this header declares the files and batches calls. */
 #define GW_HAS_BATCHES 1
 /* Defined when this header declares image generation (gw_image_generations). */
@@ -78,8 +79,12 @@ extern "C" {
 #define GW_HAS_AUDIO 1
 /* Defined when this header declares realtime client secrets (gw_realtime_client_secret). */
 #define GW_HAS_REALTIME 1
+/* Defined when this header declares browser client secrets (gw_browser_client_secret). */
+#define GW_HAS_BROWSER_SECRETS 1
 /* Defined when this header declares structured output (gw_chat_request_set_response_format_*). */
 #define GW_HAS_STRUCTURED_OUTPUT 1
+/* Defined when this header declares reasoning effort (gw_chat_request_set_reasoning_effort). */
+#define GW_HAS_REASONING_EFFORT 1
 
 /* ---------------------------------------------------------------- status */
 
@@ -268,6 +273,14 @@ GW_API gw_status gw_chat_request_set_response_format_json_schema(gw_chat_request
 GW_API gw_status gw_chat_request_set_response_format_strict(gw_chat_request *request, bool strict);
 /** response_format {"type": "text"}: no constraint. Replaces any earlier response format. */
 GW_API gw_status gw_chat_request_set_response_format_text(gw_chat_request *request);
+/**
+ * Reasoning effort (D-041): how hard a reasoning model thinks, sent as
+ * reasoning_effort. One of "none", "minimal", "low", "medium", "high", "xhigh"
+ * or "max" (GW_E_CONFIG otherwise); NULL clears it, so the provider's default
+ * applies. A model alias whose route does not take the level refuses the call
+ * (reasoning_effort_unsupported).
+ */
+GW_API gw_status gw_chat_request_set_reasoning_effort(gw_chat_request *request, const char *effort);
 /**
  * Append a call the model made to the last message, which must be an
  * assistant message (GW_E_CONFIG otherwise): send a response's calls back
@@ -798,6 +811,51 @@ GW_API char *gw_realtime_url(const gw_client *client, const char *model);
  * token, or memory ran out.
  */
 GW_API char *gw_realtime_subprotocols(const char *secret);
+
+/* --------------------------------------------------------------- browser */
+
+/*
+ * Browser apps (D-042): a web page calls one model alias directly through the
+ * gateway's Gemini API endpoints (/api/inference/gemini, with Google's
+ * @google/genai SDK), sending a browser client secret your server mints in
+ * place of a key, so the page never holds the key.
+ */
+
+/** A minted browser client secret. */
+typedef struct gw_browser_secret gw_browser_secret;
+
+/**
+ * Mint a browser client secret (POST /api/inference/v1/client_secrets) that a
+ * web page at `origin` sends as its key to call the alias `model`. `origin` is
+ * the page's origin exactly as its browser sends it ("https://app.example.com",
+ * "http://localhost:5173": no path or trailing slash). A NULL `origin` sends
+ * none: the secret is then a server's secret, for Gemini Live from Node where
+ * the key goes in the URL, taken only from requests with no Origin header.
+ * `expires_in` is 60 to
+ * 3600 seconds, or 0 to send none (the gateway's 600); `user` is the end user
+ * the page's calls are for, which the page cannot change, or NULL. `options`
+ * may be NULL; it carries an X-Request-Id and a cancel flag, and its
+ * Idempotency-Key is ignored: a mint sends none, and is retried like every
+ * call only when the gateway refused it before doing anything. Call it from
+ * your server: a request carrying an Origin header is refused with
+ * browser_credential_refused (403). A bad origin or expires_in is refused
+ * with invalid_request_body (400), an alias the key may not call with
+ * model_unavailable (404).
+ */
+GW_API gw_status gw_browser_client_secret(gw_client *client, const char *model, const char *origin, int expires_in,
+                                          const char *user, const gw_call_options *options, gw_browser_secret **out,
+                                          gw_error **error);
+/** The secret (gwbs_...), shown once: hand it to the page. */
+GW_API const char *gw_browser_secret_value(const gw_browser_secret *secret);
+/** When the secret expires, in Unix seconds. */
+GW_API int64_t gw_browser_secret_expires_at(const gw_browser_secret *secret);
+/** The model alias the secret is bound to. */
+GW_API const char *gw_browser_secret_model(const gw_browser_secret *secret);
+/** The origin the secret may be sent from; NULL for a server's secret. */
+GW_API const char *gw_browser_secret_origin(const gw_browser_secret *secret);
+GW_API const char *gw_browser_secret_request_id(const gw_browser_secret *secret);
+/** Free the secret, wiping its value. */
+GW_API void gw_browser_secret_free(gw_browser_secret *secret);
 
 #ifdef __cplusplus
 }

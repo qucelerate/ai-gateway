@@ -8,6 +8,9 @@ hero:
   tagline: A self-hosted, open-source (MIT) gateway written in Rust. It authenticates every request, holds its cost against budgets and rate limits before calling the provider, routes it through a versioned catalog, and records what happened.
   actions:
     - theme: brand
+      text: Quickstart
+      link: '#quickstart'
+    - theme: alt
       text: Install it
       link: /install/agents
     - theme: alt
@@ -53,17 +56,24 @@ features:
 
 ## Quickstart
 
-On a machine with Docker, git and openssl, the [installation runbook](/install/agents.md) goes from clone to first request. In short:
+On a machine with Docker (Compose 2.24 or later), git, openssl and curl:
 
 ```bash
 git clone https://github.com/qucelerate/ai-gateway.git && cd ai-gateway
-cp .env.example .env          # then replace each REPLACE_WITH_… placeholder
-docker compose --profile app up --build -d
-curl -fsS http://localhost:8080/healthz             # {"status":"ok"}
-docker compose --profile app exec gateway gateway doctor
+scripts/quickstart.sh
 ```
 
-Then create an organization, a catalog release, a key and a budget. The runbook gives every command and the output to expect.
+The script writes `.env` with fresh secrets, starts the signed release images with PostgreSQL, and prints a one-time setup link. Open it to create the first organization and its owner, then, in the console at `http://localhost:8080`, connect a provider, add an organization budget, and create a service account and an API key. Try a model in the console's Playground, or call it:
+
+```bash
+curl http://localhost:8080/api/inference/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H "Idempotency-Key: $(openssl rand -hex 16)" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "<your alias>", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+The [installation runbook](/install/agents.md) covers every step with the output to expect, building the images yourself, Helm on Kubernetes and `gateway doctor`.
 
 ## What it is, and what it is not
 

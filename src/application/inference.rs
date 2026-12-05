@@ -56,6 +56,22 @@ impl PublicOperation {
         }
     }
 
+    /// The operation a catalog route serves, by its catalog name.
+    fn from_catalog(operation: &str) -> Option<Self> {
+        Some(match operation {
+            "chat" => Self::Chat,
+            "chat_stream" => Self::ChatStream,
+            "embeddings" => Self::Embeddings,
+            "chat_batch" => Self::ChatBatch,
+            "embeddings_batch" => Self::EmbeddingsBatch,
+            "image_generation" => Self::ImageGeneration,
+            "transcription" => Self::Transcription,
+            "speech" => Self::Speech,
+            "realtime" => Self::Realtime,
+            _ => return None,
+        })
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
@@ -69,6 +85,16 @@ impl PublicOperation {
             Self::Realtime => "realtime",
         }
     }
+}
+
+/// An alias in a model listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedModel {
+    pub name: String,
+    /// Catalog operation names, sorted.
+    pub operations: Vec<&'static str>,
+    /// The chat route's output cap, where the alias serves chat.
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -87,6 +113,9 @@ pub struct PublicModelAlias {
     /// Whether every deployment the route may reach takes structured
     /// output (D-040).
     pub structured_output: bool,
+    /// The reasoning efforts every deployment the route may reach takes
+    /// (D-041).
+    pub reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// The sizes and qualities every deployment the route may reach takes
     /// (D-037); empty for other operations.
     pub image_options: Vec<crate::domain::catalog::ImageOption>,
@@ -130,6 +159,7 @@ impl PublicModelCatalog {
                     tools: true,
                     images: true,
                     structured_output: true,
+                    reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -149,6 +179,7 @@ impl PublicModelCatalog {
                     tools: true,
                     images: true,
                     structured_output: true,
+                    reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -168,6 +199,7 @@ impl PublicModelCatalog {
                     tools: true,
                     images: true,
                     structured_output: true,
+                    reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -187,6 +219,7 @@ impl PublicModelCatalog {
                     tools: true,
                     images: true,
                     structured_output: true,
+                    reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -208,6 +241,7 @@ impl PublicModelCatalog {
                     tools: true,
                     images: true,
                     structured_output: true,
+                    reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
                     image_options: Vec::new(),
                     image_prices: Vec::new(),
                     audio_input: true,
@@ -236,18 +270,8 @@ impl PublicModelCatalog {
         route: ResolvedCatalogRoute,
         base: &AccountingPolicy,
     ) -> Result<PublicModelAlias, InferenceFacadeError> {
-        let operation = match route.operation.as_str() {
-            "chat" => PublicOperation::Chat,
-            "chat_stream" => PublicOperation::ChatStream,
-            "embeddings" => PublicOperation::Embeddings,
-            "chat_batch" => PublicOperation::ChatBatch,
-            "embeddings_batch" => PublicOperation::EmbeddingsBatch,
-            "image_generation" => PublicOperation::ImageGeneration,
-            "transcription" => PublicOperation::Transcription,
-            "speech" => PublicOperation::Speech,
-            "realtime" => PublicOperation::Realtime,
-            _ => return Err(InferenceFacadeError::UnknownModel),
-        };
+        let operation = PublicOperation::from_catalog(&route.operation)
+            .ok_or(InferenceFacadeError::UnknownModel)?;
         let capability = operation.capability();
         let count_mode = route.chat_input_count_mode;
         let policy = base.clone().with_catalog(
@@ -291,6 +315,7 @@ impl PublicModelCatalog {
             tools: route.tools,
             images: route.images,
             structured_output: route.structured_output,
+            reasoning_efforts: route.reasoning_efforts,
             image_options: route.image_options,
             image_prices: route.image_prices,
             audio_input: route.audio_input,
@@ -330,6 +355,10 @@ pub enum InferenceFacadeError {
     /// not take it (D-040).
     #[error("this model alias does not take structured output")]
     StructuredOutputUnsupported,
+    /// The request asks for a reasoning effort that not every deployment
+    /// of the alias's route takes (D-041).
+    #[error("this model alias does not take this reasoning effort")]
+    ReasoningEffortUnsupported,
     /// No size and quality the alias's route takes matches the image
     /// generation request's, on every deployment it may reach (D-037).
     #[error("this model alias does not generate images of the size and quality asked for")]
@@ -360,6 +389,11 @@ pub(crate) fn check_capabilities(
     }
     if request.uses_structured_output() && !alias.structured_output {
         return Err(InferenceFacadeError::StructuredOutputUnsupported);
+    }
+    if let Some(effort) = request.reasoning_effort {
+        if !alias.reasoning_efforts.contains(&effort) {
+            return Err(InferenceFacadeError::ReasoningEffortUnsupported);
+        }
     }
     check_tools(alias, request)
 }
@@ -900,6 +934,94 @@ impl InferenceFacade {
             .map_err(Into::into)
     }
 
+    /// The aliases `identity`'s key may call, each with the operations it
+    /// serves (chat streams under `chat`), sorted by name: those with a
+    /// deployment the routing policy permits, for operations the key's
+    /// scopes cover.
+    pub async fn models(&self, identity: &VerifiedIdentity) -> Vec<ListedModel> {
+        let served: Vec<(String, PublicOperation, Option<u32>)> = match &self.config {
+            Some(config) => config
+                .served_aliases(identity.organization_id)
+                .into_iter()
+                .filter_map(|served| {
+                    let operation = PublicOperation::from_catalog(&served.operation)?;
+                    let cap = u32::try_from(served.max_output_tokens).ok();
+                    Some((served.alias, operation, cap))
+                })
+                .collect(),
+            None => self
+                .catalog
+                .aliases
+                .iter()
+                .map(|alias| (alias.name.clone(), alias.operation, None))
+                .collect(),
+        };
+        let mut models: Vec<ListedModel> = Vec::new();
+        for (name, operation, cap) in served {
+            if !identity.scopes.contains(&operation.capability()) {
+                continue;
+            }
+            // The cap of the chat route itself, not a pre-D-020 stream route.
+            let chat_cap = if operation == PublicOperation::Chat {
+                cap
+            } else {
+                None
+            };
+            let operation = match operation {
+                PublicOperation::ChatStream => PublicOperation::Chat,
+                other => other,
+            };
+            let index = match models.iter().position(|model| model.name == name) {
+                Some(index) => index,
+                None => {
+                    models.push(ListedModel {
+                        name,
+                        operations: Vec::new(),
+                        max_output_tokens: None,
+                    });
+                    models.len() - 1
+                }
+            };
+            let model = &mut models[index];
+            if !model.operations.contains(&operation.as_str()) {
+                model.operations.push(operation.as_str());
+            }
+            if chat_cap.is_some() {
+                model.max_output_tokens = chat_cap;
+            }
+        }
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        for model in &mut models {
+            model.operations.sort_unstable();
+        }
+        models
+    }
+
+    /// How many input tokens `request` is on `alias`'s chat route, counted
+    /// as a request would be reserved: exactly, with the provider, where the
+    /// route counts that way, otherwise the route's upper bound. Nothing is
+    /// held, charged or traced.
+    pub async fn count_chat_tokens(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: ChatRequest,
+        correlation_id: CorrelationId,
+    ) -> Result<u64, InferenceFacadeError> {
+        let resolved = self
+            .resolve(identity, alias, PublicOperation::Chat, None)
+            .await?;
+        if !identity.scopes.contains(&resolved.alias.capability) {
+            return Err(InferenceFacadeError::InsufficientScope);
+        }
+        check_capabilities(&resolved.alias, &request)?;
+        let context = Self::context(identity, &resolved.alias, correlation_id, "count-tokens")?;
+        let accounting = self
+            .accounting_for(identity, &resolved.alias, &context)
+            .await?;
+        Ok(accounting.count_chat_input(&context, &request).await?)
+    }
+
     pub async fn chat_stream(
         &self,
         identity: &VerifiedIdentity,
@@ -1336,6 +1458,7 @@ mod tests {
             tools: false,
             images: false,
             structured_output: false,
+            reasoning_efforts: Vec::new(),
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: false,
@@ -1472,6 +1595,7 @@ mod tests {
             tools: false,
             images: false,
             structured_output: false,
+            reasoning_efforts: Vec::new(),
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: false,
@@ -1505,6 +1629,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reasoning_effort_is_taken_only_where_the_route_lists_it() {
+        use crate::domain::inference::ReasoningEffort;
+        let alias = |efforts: Vec<ReasoningEffort>| PublicModelAlias {
+            name: "chat".into(),
+            operation: PublicOperation::Chat,
+            capability: ApiKeyScope::Inference,
+            deployment: "deployment".into(),
+            model: "model".into(),
+            adapter_instance_key: Some("key".into()),
+            provider_family: Some("openai".into()),
+            tools: false,
+            images: false,
+            structured_output: false,
+            reasoning_efforts: efforts,
+            image_options: Vec::new(),
+            image_prices: Vec::new(),
+            audio_input: false,
+            realtime: Default::default(),
+            mixed_tool_call_ids: false,
+            tool_option_refusals: Default::default(),
+            policy: AccountingPolicy::for_tests(),
+        };
+        let asking = |effort| ChatRequest {
+            reasoning_effort: Some(effort),
+            ..Default::default()
+        };
+        let some = alias(vec![ReasoningEffort::Low, ReasoningEffort::High]);
+        assert!(check_capabilities(&some, &asking(ReasoningEffort::Low)).is_ok());
+        assert!(check_capabilities(&some, &asking(ReasoningEffort::High)).is_ok());
+        assert!(matches!(
+            check_capabilities(&some, &asking(ReasoningEffort::Medium)),
+            Err(InferenceFacadeError::ReasoningEffortUnsupported)
+        ));
+        // A request that asks for none is served anywhere.
+        assert!(check_capabilities(&alias(Vec::new()), &ChatRequest::default()).is_ok());
+        assert!(matches!(
+            check_capabilities(&alias(Vec::new()), &asking(ReasoningEffort::None)),
+            Err(InferenceFacadeError::ReasoningEffortUnsupported)
+        ));
+    }
+
+    #[test]
     fn tool_refusals_follow_the_wire_and_the_routes_call_id_dialects() {
         use crate::domain::inference::{ToolChoice, ToolDefinition};
         let alias = |family: &str, model: &str| PublicModelAlias {
@@ -1518,6 +1684,7 @@ mod tests {
             tools: true,
             images: true,
             structured_output: true,
+            reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
             image_options: Vec::new(),
             image_prices: Vec::new(),
             audio_input: true,

@@ -10,7 +10,7 @@ needs Java 17 or later and depends only on `java.net.http` and Jackson.
 <dependency>
   <groupId>com.qucelerate</groupId>
   <artifactId>qucelerate-ai-gateway</artifactId>
-  <version>2026.12.2</version>
+  <version>2026.12.3</version>
 </dependency>
 ```
 
@@ -174,12 +174,38 @@ A secret opens one session, on the alias it was minted for, within
 route is refused with `realtime_unsupported`; see the gateway's realtime
 quickstart for close codes and what the gateway enforces.
 
+## Browser apps
+
+A web page can call one model alias directly through the gateway's Gemini
+API endpoints (`/api/inference/gemini`) with Google's `@google/genai` SDK,
+using a browser client secret your server mints in place of a key (D-042).
+The page never sees your gateway key.
+
+```java
+BrowserClientSecret secret = client.browserClientSecret("chat", "https://app.example.com", 900, "user-42");
+// secret.value() (gwbs_...), secret.expiresAt() (Unix seconds), secret.model(), secret.origin()
+```
+
+`browserClientSecret` and `browserClientSecretAsync` take `(model, origin,
+expiresIn, user)` or a `BrowserClientSecretRequest` (`withExpiresIn`,
+`withUser`); `null` fields are not sent. `origin` is the page's origin
+exactly as its browser sends it (`https://app.example.com`,
+`http://localhost:5173`: no path or trailing slash); the secret works only
+from there and only for `model`. A `null` origin (or
+`new BrowserClientSecretRequest(model)`) mints a server's secret, such as for
+Gemini Live from Node, where the key goes in the URL: the gateway takes it only
+from requests that carry no `Origin` header, and the returned `origin()` is
+`null`. `expiresIn` is 60 to 3600 seconds (600 by
+default). `toString()` leaves the secret out. Mint from your server only: a
+request carrying an `Origin` header is refused with
+`browser_credential_refused`. No `Idempotency-Key` is sent.
+
 ## Behavior
 
 - **Idempotency.** Every inference call sends an `Idempotency-Key`: a generated UUID,
   or `CallOptions.idempotencyKey(...)` when you set one. A retry of the call
   reuses it, so the gateway never runs or charges the call twice. A realtime
-  client secret mint sends none; it is retried on the same codes.
+  or browser client secret mint sends none; it is retried on the same codes.
 - **Retries.** The client retries automatically only when the gateway
   refused the request before reserving anything (`rate_limit_exceeded`,
   `concurrency_limit_exceeded`, `provider_circuit_open`), at most
@@ -210,10 +236,12 @@ quickstart for close codes and what the gateway enforces.
   to 1 MiB.
 - **Request IDs.** `ChatResponse.requestId()`, `EmbeddingResponse.requestId()`,
   `ImageGenerationResponse.requestId()`, `TranscriptionResponse.requestId()`,
-  `SpeechResponse.requestId()`, `RealtimeClientSecret.requestId()` and `ChatStream.requestId()` hold the `X-Request-Id` response header; quote
+  `SpeechResponse.requestId()`, `RealtimeClientSecret.requestId()`, `BrowserClientSecret.requestId()`
+  and `ChatStream.requestId()` hold the `X-Request-Id` response header; quote
   it when reporting a problem. `CallOptions.withRequestId` sends your own.
 - **Secrets.** The API key is never logged; `GatewayClient.toString()`
-  redacts it, as `RealtimeClientSecret.toString()` does the secret.
+  redacts it, as `RealtimeClientSecret.toString()` and `BrowserClientSecret.toString()` do
+  their secrets.
 
 ## Tests
 

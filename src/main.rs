@@ -36,7 +36,19 @@ enum StartupError {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), StartupError> {
+async fn main() -> std::process::ExitCode {
+    // An error is printed as its message, not as Rust's debug form, which
+    // a `Result` returned from `main` would print.
+    match run_command().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_command() -> Result<(), StartupError> {
     dotenvy::dotenv().ok();
     let command = GatewayCommand::parse(std::env::args_os().skip(1))?;
     // Before logging starts, so nothing but the report reaches stdout.

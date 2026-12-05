@@ -17,6 +17,119 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.3] - 2026-12-05
+
+### Added
+
+- **MCP gateway** (Phase 15 M1, D-043). The gateway fronts the
+  organization's MCP servers as it fronts model providers: agents connect to
+  `/api/mcp/v1/{server}` (MCP streamable HTTP, `2025-06-18`) with a `gw_` key
+  holding the new `mcp` scope, and never hold the server's credential.
+  Servers are declared in a catalog release's `mcp_servers` (name, URL,
+  `none`, `bearer` or a named header, and a credential set like a provider's,
+  family `mcp`); the egress guard checks each URL when a release is created
+  or activated and on every connection (`GATEWAY_MCP_PRIVATE_ENDPOINTS`
+  admits private origins). Administrators discover a server's tools
+  (`POST .../catalog/mcp-servers/{server}/discover`), approve a snapshot
+  (`.../approve`), and read the drift (`.../tools`); agents list and call
+  approved tools only, and a tool whose schema changed is refused until
+  approved again, without reaching the server. The gateway mints its own
+  session ids, bound to the key, with idle expiry; bounds and timeouts are
+  set with `GATEWAY_MCP_*`. Every `tools/call` is recorded (without
+  arguments or results), counted in `gateway_mcp_tool_calls_total` and
+  `gateway_mcp_tool_call_duration_seconds`, and traced. New problem codes
+  `mcp_server_not_found`, `mcp_session_required`, `mcp_session_not_found`,
+  `mcp_request_invalid`, `mcp_server_unavailable` and `mcp_server_timeout`.
+  Migration 0175. See the MCP servers quickstart.
+
+- **Gemini Live** (Phase 18 M2). `ai.live.connect` from Google's
+  `@google/genai` SDK runs against the gateway with only its base URL and
+  key changed: a WebSocket at `/api/inference/gemini/ws/google.ai.generativelanguage.{v1beta|v1alpha|v1}.GenerativeService.BidiGenerateContent`
+  on any alias with a realtime route, whatever provider it reaches, held and
+  charged per response as any realtime session. `setup`, audio (PCM16 at
+  16 kHz, resampled), text, client turns, activity signals and function
+  responses go in; audio, text, transcripts, function calls, interruptions,
+  turn ends, usage and `goAway` come out. The key in the URL must be a
+  browser client secret; what has no equivalent (sampling options, session
+  resumption, context compression, images, video, non-function tools) closes
+  the socket with 1007 and a reason naming the field.
+- **Browser client secrets without an origin.** `origin` is optional when
+  minting: such a secret is a server's (Gemini Live from Node sends its key
+  in the URL) and is taken only from requests that carry no `Origin`; the
+  answer's `origin` is null. Migration 0174. The client libraries take no
+  origin too: Python `origin=None`, Rust `None`, Java `null`, Go `""`, C
+  `NULL`.
+- **Browser apps** (Phase 18 M2, D-042). `POST /api/inference/v1/client_secrets`
+  mints a browser client secret (`gwbs_...`) on the app's server: a page
+  sends it in place of a key to call one model alias through the Gemini API
+  shape, from one origin only, until it expires (60 to 3,600 seconds). The
+  Gemini API endpoints answer CORS preflights; a request carrying `Origin`
+  is taken only with a secret for that origin and alias, and a gateway key
+  sent from a page is refused (`403 browser_credential_refused`). Revoking
+  the minting key ends its secrets at once. Migration 0173. Every client
+  library mints them: Rust and Python `browser_client_secret`, Go
+  `BrowserClientSecret`, Java `browserClientSecret`, C
+  `gw_browser_client_secret` (C++ `Client::browser_client_secret`).
+  Conformance cases 39 to 41.
+- **Gemini API image output** (Phase 18 M2). `generateContent` asking for
+  `IMAGE` in `responseModalities` is served by the alias's image generation
+  route: `imageConfig.aspectRatio` and `imageSize` pick the route's size and
+  quality, `candidateCount` the number of images, returned as `inlineData`.
+  An image size written as an aspect ratio (`3:2`) now also matches a route
+  option in pixels of that ratio (`1536x1024`), on the gateway's own images
+  API too.
+- **Model listing and `countTokens`** (Phase 18 M2). `GET
+  /api/inference/v1/models` and `/models/{alias}` list the aliases a key may
+  call, in OpenAI's list shape with each alias's operations; the Gemini API
+  shape serves `GET models` and `models/{alias}`, so Google's SDKs can list
+  models. `models/{alias}:countTokens` answers `totalTokens` as the gateway
+  would reserve the request (the provider's exact count where the route
+  counts with the provider, otherwise its upper bound), holding and charging
+  nothing.
+- An architecture diagram at the top of the README (also at
+  `/images/architecture.svg` on the documentation site), drawn for light and
+  dark themes.
+- `scripts/quickstart.sh`: one command that writes `.env` with fresh
+  secrets, starts the published release images (`compose.release.yaml`;
+  `--build` builds them from the checkout instead) and prints the first-run
+  setup link. The README and the documentation home page now start from it,
+  end with a first request, and show a table of what each provider family
+  serves.
+- **Reasoning effort** (D-041). Chat requests, single, streamed or in a
+  batch, take `reasoning_effort`: `none`, `minimal`, `low`, `medium`,
+  `high`, `xhigh` or `max`. Each provider gets its own form: OpenAI, Azure
+  and OpenAI-compatible `reasoning_effort`, Claude's `output_config.effort`
+  (Anthropic, Foundry, Agent Platform and Bedrock), Amazon Nova's
+  `reasoningConfig` on Bedrock, Gemini's `thinkingConfig.thinkingLevel`.
+  A new chat capability list, `reasoning_efforts`, says which levels a
+  deployment takes. It is empty until an administrator checks levels
+  (catalog editor, **Reasoning effort**), and an alias that does not take
+  the level asked for refuses the request with
+  `reasoning_effort_unsupported`; an unknown level is
+  `reasoning_effort_invalid`. Without the field nothing changes. The Gemini
+  API takes `thinkingConfig.thinkingLevel` the same way (`thinkingBudget`
+  and `includeThoughts: true` stay refused). Migration 0172 adds the column;
+  existing releases keep their digests. All five client libraries take it.
+
+### Fixed
+
+- The admin catalog contract (`openapi/admin-catalog-v1.json`) lists a
+  capability's `structured_output` flag, which the API has returned since
+  2026.12.2; a test now fails when a capability field is left out.
+- Releases: `scripts/registry-tag.sh` checks again for up to 25 seconds when a
+  just-pushed tag still reads back its old digest (the registry's
+  read-after-write lag), instead of failing the image publish job.
+- A catalog manifest the gateway refuses for breaking a catalog rule now
+  says which entry broke which rule and what to change (`invalid_manifest`'s
+  `detail` in the admin API, and `gateway catalog apply`), instead of only
+  "catalog graph is invalid". For example: "the price for deployment
+  `image-a` operation `image_generation` lists `image_prices` and also
+  charges `output_minor_per_token`; output tokens on top of per-image prices
+  need `output_tokens` on every image option ...". An unknown provider
+  family or operation is named with the values that are known, an
+  operation a provider cannot serve names the deployment and what the
+  provider does serve, and a blank or too-long name says which field.
+
 ## [2026.12.2] - 2026-12-04
 
 ### Added
@@ -397,7 +510,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.2...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...main
+[2026.12.3]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.1
 [2026.12.0]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.0

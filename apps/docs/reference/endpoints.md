@@ -28,6 +28,10 @@ Every documented endpoint requires `Authorization: Bearer <key>` and `Idempotenc
 
 Chat messages may carry `input_audio` parts (base64 WAV or MP3). See [Audio](/quickstarts/audio.md).
 
+## Models
+
+`GET /api/inference/v1/models` lists the aliases the key may call, in OpenAI's list shape (`{"object": "list", "data": [{"id", "object": "model", "created": 0, "owned_by": "gateway", "operations", "max_output_tokens"}]}`), sorted by id: those the active catalog release routes to a deployment the organization's routing policy permits, for operations the key's scopes cover. `GET /api/inference/v1/models/<alias>` returns one, or `404 model_unavailable`. Neither takes an `Idempotency-Key` or holds anything.
+
 ## Realtime voice
 
 `GET /api/inference/v1/realtime?model=<alias>` upgrades to a WebSocket (HTTP/1.1, or an extended CONNECT over HTTP/2; not HTTP/3) carrying OpenAI Realtime events as JSON text frames. It takes no `Idempotency-Key`. Authenticate with `Authorization: Bearer <key>`, or from a browser with a client secret offered as the subprotocol `gateway-client-secret.<secret>` beside `realtime`. Each response is held before it starts and charged at its reported usage; a refusal after the upgrade is an `error` event, and a close with code 1008 when a budget or limit ends the session.
@@ -36,6 +40,16 @@ Chat messages may carry `input_audio` parts (base64 WAV or MP3). See [Audio](/qu
 
 ## Gemini API shape
 
-`POST /api/inference/gemini/v1beta/models/<alias>:generateContent`, `:streamGenerateContent`, `:embedContent` and `:batchEmbedContents` (also under `/v1`) take and return Google's Gemini API shapes, for apps on Google's SDKs. They take the gateway key in `x-goog-api-key` or `Authorization`, and an optional `Idempotency-Key`; errors are Google's error shape with the problem code in an `ErrorInfo` detail. They are not in the OpenAPI artifact, which describes the gateway's own API. See [Gemini API apps](/quickstarts/gemini-api.md).
+`POST /api/inference/gemini/v1beta/models/<alias>:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent` and `:batchEmbedContents`, and `GET .../models` and `.../models/<alias>` (also under `/v1`) take and return Google's Gemini API shapes, for apps on Google's SDKs. They take the gateway key in `x-goog-api-key` or `Authorization`, and an optional `Idempotency-Key`; errors are Google's error shape with the problem code in an `ErrorInfo` detail. They are not in the OpenAPI artifact, which describes the gateway's own API. See [Gemini API apps](/quickstarts/gemini-api.md).
+
+`GET /api/inference/gemini/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` (also `v1alpha` and `v1`) upgrades to a WebSocket speaking Gemini Live, as `@google/genai`'s `ai.live.connect` opens it. The key in `?key=` must be a browser client secret (a gateway key there is refused with `403 browser_credential_refused`); a server may send a gateway key in `x-goog-api-key` or `Authorization` instead. The session opens on the alias the client's `setup` names (a secret's own alias only) and is a realtime session on its route, held and charged per response. Refusals before the upgrade are Google's error shape; after it, a close with code 1007 (a field the gateway cannot take, named), 1008 (a credential, budget or limit), 1011 (a provider failure) or 1000, the problem code first in the reason. See [Gemini API apps](/quickstarts/gemini-api.md#live).
+
+## Browser apps
+
+`POST /api/inference/v1/client_secrets` takes `model`, and optional `origin` (the page's origin exactly as its browser sends it, such as `https://app.example.com`), `expires_in` (60–3,600 seconds, 600 by default) and `user`, and returns `{"value", "expires_at", "model", "origin"}`: a browser client secret (`gwbs_...`) the page sends in place of a key, on every call, until it expires. Without `origin` (null in the answer) it is a server's secret, taken only from requests that carry no `Origin`: for Gemini Live, whose SDK sends its key in the URL. Mint it on your server with an `inference` key, for an alias the key may call for chat, image generation, embeddings or realtime; it takes no `Idempotency-Key`, and a request carrying an `Origin` header is refused. The Gemini API shape's endpoints answer browsers' CORS preflights, and take a request with an `Origin` header only with a secret minted for that origin and the alias in its path (else `403 browser_credential_refused`). Revoking the minting key ends its secrets at once. See [Gemini API apps](/quickstarts/gemini-api.md#browser-apps).
+
+## MCP servers
+
+`POST /api/mcp/v1/<server>` speaks MCP's streamable HTTP transport (`2025-06-18`, and `2025-03-26`'s subset) to the organization's MCP server of that name, with a key holding the `mcp` scope. Each POST carries one JSON-RPC message as `application/json` (a batch is refused with a JSON-RPC error); the answer is JSON or `text/event-stream`. `initialize` returns the gateway's `Mcp-Session-Id`, which every later request sends; it is bound to the key. `MCP-Protocol-Version` and `Gateway-End-User` are honoured. `DELETE` with the session id ends the session (`204`); `GET` answers `405`. `tools/list` shows only approved tools, and a `tools/call` for any other tool gets a JSON-RPC error and is never sent. Errors before a session exists are problem documents (`mcp_server_not_found`, `mcp_session_required`, `mcp_session_not_found`, `mcp_request_invalid`, `mcp_server_unavailable`, `mcp_server_timeout`). These routes are not in the OpenAPI artifact, which describes the inference API. See [MCP servers](/quickstarts/mcp.md).
 
 For exact schemas, response fields, and status references, use the [OpenAPI JSON artifact](/openapi/inference-v1.json).

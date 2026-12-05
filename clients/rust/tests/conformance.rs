@@ -406,6 +406,25 @@ async fn run(case: Value) {
                 Err(error) => check_error(&expect["error"], &error, &name),
             }
         }
+        "browser_client_secret" => {
+            let body = &call["body"];
+            let result = client
+                .browser_client_secret(
+                    body["model"].as_str().unwrap(),
+                    body["origin"].as_str(),
+                    body["expires_in"].as_u64().map(|value| value as u32),
+                    body["user"].as_str(),
+                )
+                .await;
+            match result {
+                Ok(secret) => subset(
+                    &expect["result"],
+                    &serde_json::to_value(&secret).unwrap(),
+                    &name,
+                ),
+                Err(error) => check_error(&expect["error"], &error, &name),
+            }
+        }
         "audio_speech" => {
             let request: SpeechRequest = serde_json::from_value(call["body"].clone()).unwrap();
             match client.audio_speech_with(&request, options).await {

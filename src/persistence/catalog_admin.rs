@@ -54,6 +54,7 @@ struct ManifestCapabilityRow {
     realtime_session_seconds: Option<i32>,
     realtime_input_tokens: Option<i32>,
     structured_output: bool,
+    reasoning_efforts: Vec<String>,
 }
 
 #[derive(FromRow)]
@@ -83,6 +84,19 @@ fn json_list<T: serde::de::DeserializeOwned>(
     value.map_or(Ok(Vec::new()), |text| {
         serde_json::from_str(text).map_err(|_| CatalogAdminStoreError::InvalidState)
     })
+}
+
+/// A capability's stored reasoning efforts (D-041), in the stored order.
+fn efforts(
+    names: &[String],
+) -> Result<Vec<crate::domain::inference::ReasoningEffort>, CatalogAdminStoreError> {
+    names
+        .iter()
+        .map(|name| {
+            crate::domain::inference::ReasoningEffort::parse(name)
+                .ok_or(CatalogAdminStoreError::InvalidState)
+        })
+        .collect()
 }
 
 impl ManifestPriceRow {
@@ -228,6 +242,7 @@ struct CapabilityRow {
     realtime_session_seconds: Option<i32>,
     realtime_input_tokens: Option<i32>,
     structured_output: bool,
+    reasoning_efforts: Vec<String>,
 }
 
 #[derive(FromRow)]
@@ -330,7 +345,8 @@ impl CatalogAdminStore {
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds,
                     chat_input_count_mode, reasoning_allowance_tokens, tools, images,
                     image_options::TEXT AS image_options, audio_input,
-                    realtime_session_seconds, realtime_input_tokens, structured_output
+                    realtime_session_seconds, realtime_input_tokens, structured_output,
+                    reasoning_efforts
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2
              ORDER BY deployment_id, operation",
@@ -357,6 +373,7 @@ impl CatalogAdminStore {
                 tools: row.tools,
                 images: row.images,
                 structured_output: row.structured_output,
+                reasoning_efforts: efforts(&row.reasoning_efforts)?,
                 image_options: json_list(row.image_options.as_deref())?,
                 audio_input: row.audio_input,
                 realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,
@@ -434,7 +451,30 @@ impl CatalogAdminStore {
             },
         )
         .collect();
+        let mcp_servers =
+            sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>)>(
+                "SELECT name, url, auth, header_name, credential FROM gateway.catalog_mcp_server
+             WHERE organization_id = $1 AND release_id = $2
+             ORDER BY name",
+            )
+            .bind(organization_id.0)
+            .bind(release_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|(name, url, auth, header_name, credential)| {
+                Ok(crate::domain::mcp::McpServerManifest {
+                    name,
+                    url,
+                    auth: crate::domain::mcp::McpAuth::parse(&auth)
+                        .ok_or(CatalogAdminStoreError::InvalidState)?,
+                    header_name,
+                    credential,
+                })
+            })
+            .collect::<Result<_, CatalogAdminStoreError>>()?;
         Ok(Some(CatalogManifest {
+            mcp_servers,
             release: ReleaseManifest { version },
             providers,
             deployments,
@@ -629,7 +669,8 @@ impl CatalogAdminStore {
                     max_tokens_per_byte, tokenizer, reservation_ttl_seconds, chat_input_count_mode,
                     reasoning_allowance_tokens, tools, images,
                     image_options::TEXT AS image_options, audio_input,
-                    realtime_session_seconds, realtime_input_tokens, structured_output
+                    realtime_session_seconds, realtime_input_tokens, structured_output,
+                    reasoning_efforts
              FROM gateway.catalog_capability
              WHERE organization_id = $1 AND release_id = $2 AND deployment_id = ANY($3)",
         )
@@ -671,6 +712,7 @@ impl CatalogAdminStore {
                 tools: row.tools,
                 images: row.images,
                 structured_output: row.structured_output,
+                reasoning_efforts: efforts(&row.reasoning_efforts)?,
                 image_options: json_list(row.image_options.as_deref())?,
                 audio_input: row.audio_input,
                 realtime: realtime_limits(row.realtime_session_seconds, row.realtime_input_tokens)?,

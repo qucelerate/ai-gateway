@@ -21,7 +21,7 @@ API keys never reach admin routes, and agent tokens and sessions never authorize
 
 An API key is a bearer credential for a **service account**, the non-human identity an application runs as. It is 32 random bytes, shown once when it is created or rotated. The gateway stores only an HMAC-SHA256 digest of it, keyed with the server-held `API_KEY_PEPPER`, and compares digests in constant time; a database copy alone cannot be used to authenticate. Without the same pepper, every existing key fails, so the pepper is backed up with the database ([backup and recovery](../operations/recovery.md)).
 
-- **Scopes.** `inference` (chat), `embeddings`, `catalog-read` and `admin-read`. Each inference operation checks the scope it needs; admin mutations are never granted to API keys.
+- **Scopes.** `inference` (chat), `embeddings`, `catalog-read`, `admin-read` and `mcp`. Each inference operation checks the scope it needs; `mcp` reaches only the MCP gateway (`/api/mcp/v1/{server}`), and only it does; admin mutations are never granted to API keys.
 - **Lifecycle.** Keys are listed by prefix, expire, record when they were last used, and are revoked or rotated; rotation issues the new key before the old one is revoked. Revocation is read live, so it takes effect on the next request in every region.
 - **Limits.** A key can have its own budget and rate-limit policy, beside its service account's, team's and organization's; see [budgets and rate limits](budgets-and-rate-limits.md).
 

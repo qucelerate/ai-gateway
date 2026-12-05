@@ -50,7 +50,7 @@ import java.util.function.Function;
  * for concurrent use.
  */
 public final class GatewayClient {
-    static final String VERSION = "2026.12.2";
+    static final String VERSION = "2026.12.3";
     private static final String CHAT_PATH = "/api/inference/v1/chat/completions";
     private static final String STREAM_PATH = "/api/inference/v1/chat/completions/stream";
     private static final String EMBEDDINGS_PATH = "/api/inference/v1/embeddings";
@@ -59,6 +59,7 @@ public final class GatewayClient {
     private static final String SPEECH_PATH = "/api/inference/v1/audio/speech";
     private static final String FILES_PATH = "/api/inference/v1/files";
     private static final String BATCHES_PATH = "/api/inference/v1/batches";
+    private static final String BROWSER_CLIENT_SECRETS_PATH = "/api/inference/v1/client_secrets";
     private static final long MAX_WAIT_SECONDS = 60;
     private static final int MAX_KEY_CHARS = 255;
     private static final int MAX_REQUEST_ID_CHARS = 128;
@@ -295,6 +296,47 @@ public final class GatewayClient {
                 .header("Content-Type", "application/json")
                 .build();
         return send(http, false, response -> Json.decode(response.body().bytes(), RealtimeClientSecret.class)
+                .withRequestId(requestId(response)));
+    }
+
+    /**
+     * Mint a browser client secret (D-042): a web page at {@code origin} sends
+     * it as its key to call {@code model} through the gateway's Gemini API
+     * endpoints, so the page never holds a gateway key. Call it from your
+     * server: a request carrying an {@code Origin} header is refused with
+     * {@code browser_credential_refused}. Sends no {@code Idempotency-Key}: a
+     * retry only mints another secret. {@code expiresIn} and {@code user} may
+     * be {@code null}. A {@code null} {@code origin} (not sent) mints a
+     * server's secret, for Gemini Live from Node where the key goes in the
+     * URL: the gateway takes it only from requests with no {@code Origin}
+     * header.
+     */
+    public BrowserClientSecret browserClientSecret(String model, String origin, Integer expiresIn, String user) {
+        return browserClientSecret(new BrowserClientSecretRequest(model, origin, expiresIn, user));
+    }
+
+    public BrowserClientSecret browserClientSecret(BrowserClientSecretRequest request) {
+        return await(browserClientSecretAsync(request));
+    }
+
+    public CompletableFuture<BrowserClientSecret> browserClientSecretAsync(String model, String origin,
+            Integer expiresIn, String user) {
+        return browserClientSecretAsync(new BrowserClientSecretRequest(model, origin, expiresIn, user));
+    }
+
+    public CompletableFuture<BrowserClientSecret> browserClientSecretAsync(BrowserClientSecretRequest request) {
+        Objects.requireNonNull(request, "request");
+        byte[] json;
+        try {
+            json = Json.MAPPER.writeValueAsBytes(request);
+        } catch (JsonProcessingException error) {
+            return CompletableFuture.failedFuture(new ConfigException("the request is not serializable: " + error));
+        }
+        HttpRequest http = plain(BROWSER_CLIENT_SECRETS_PATH)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json))
+                .header("Content-Type", "application/json")
+                .build();
+        return send(http, false, response -> Json.decode(response.body().bytes(), BrowserClientSecret.class)
                 .withRequestId(requestId(response)));
     }
 

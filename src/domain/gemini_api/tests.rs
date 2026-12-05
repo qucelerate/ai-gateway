@@ -242,7 +242,22 @@ fn what_the_gateway_cannot_pass_on_is_refused_by_name() {
                       "responseJsonSchema": {"type": "object"}}))
         .contains("not both")
     );
-    assert!(config(json!({"thinkingConfig": {"thinkingBudget": 0}})).contains("thinking"));
+    let budget = config(json!({"thinkingConfig": {"thinkingBudget": 0}}));
+    assert!(budget.contains("thinkingBudget") && budget.contains("use thinkingLevel"));
+    assert!(
+        config(json!({"thinkingConfig": {"thinkingLevel": "LOW", "thinkingBudget": 1024}}))
+            .contains("thinkingBudget")
+    );
+    assert!(
+        config(json!({"thinkingConfig": {"includeThoughts": true}})).contains("includeThoughts")
+    );
+    assert!(
+        config(json!({"thinkingConfig": {"thinkingLevel": "EXTREME"}})).contains("thinkingLevel")
+    );
+    assert!(config(json!({"thinkingConfig": {"thinkingLevel": "none"}})).contains("thinkingLevel"));
+    assert!(config(json!({"thinkingConfig": {"thinkingLevel": 2}})).contains("thinkingLevel"));
+    assert!(config(json!({"thinkingConfig": {"mode": "x"}})).contains("thinkingConfig.mode"));
+    assert!(config(json!({"thinkingConfig": "HIGH"})).contains("thinkingConfig"));
     assert!(config(json!({"topP": 0.9})).contains("topP"));
     assert!(config(json!({"candidateCount": 2})).contains("candidateCount"));
     assert!(config(json!({"responseModalities": ["IMAGE"]})).contains("images"));
@@ -550,4 +565,152 @@ fn a_response_schema_becomes_the_gateways_structured_output() {
     let plain = request(json!({"contents": contents,
                                "generationConfig": {"responseMimeType": "text/plain"}}));
     assert!(plain.response_format.is_none());
+}
+
+#[test]
+fn a_thinking_level_becomes_the_gateways_reasoning_effort() {
+    use crate::domain::inference::ReasoningEffort;
+    let contents = json!([{"parts": [{"text": "Think it through"}]}]);
+    let with = |config: Value| {
+        request(json!({"contents": contents, "generationConfig": {"thinkingConfig": config}}))
+            .reasoning_effort
+    };
+    // Upper case as Google's reference writes the enum, lower case as its
+    // guides do: the same level.
+    for (level, effort) in [
+        ("MINIMAL", ReasoningEffort::Minimal),
+        ("low", ReasoningEffort::Low),
+        ("Medium", ReasoningEffort::Medium),
+        ("HIGH", ReasoningEffort::High),
+        ("xhigh", ReasoningEffort::Xhigh),
+    ] {
+        assert_eq!(
+            with(json!({"thinkingLevel": level})),
+            Some(effort),
+            "{level}"
+        );
+    }
+    // Unspecified, null, or thoughts left off ask for nothing more.
+    assert_eq!(
+        with(json!({"thinkingLevel": "THINKING_LEVEL_UNSPECIFIED"})),
+        None
+    );
+    assert_eq!(with(json!({"thinkingLevel": null})), None);
+    assert_eq!(
+        with(json!({"thinkingLevel": "LOW", "includeThoughts": false})),
+        Some(ReasoningEffort::Low)
+    );
+    let plain = request(json!({"contents": contents}));
+    assert_eq!(plain.reasoning_effort, None);
+}
+
+#[test]
+fn a_request_for_images_becomes_an_image_generation_body() {
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "A lighthouse"}, {"text": "at dusk"}]}],
+        "generationConfig": {
+            "responseModalities": ["TEXT", "image"],
+            "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+            "candidateCount": 2,
+        },
+    });
+    assert!(asks_for_images(&body));
+    let image = image_body("images", body).unwrap();
+    assert_eq!(image.model, "images");
+    assert_eq!(image.prompt, "A lighthouse\nat dusk");
+    assert_eq!(image.n, Some(2));
+    assert_eq!(image.size.as_deref(), Some("16:9"));
+    assert_eq!(image.quality.as_deref(), Some("2K"));
+    // A bare prompt, as the SDK sends a string, takes the route's defaults.
+    let image = image_body(
+        "images",
+        json!({"contents": {"parts": [{"text": "A cat"}]},
+               "generationConfig": {"responseModalities": ["IMAGE"]}}),
+    )
+    .unwrap();
+    assert_eq!((image.n, image.size, image.quality), (None, None, None));
+    assert!(!asks_for_images(
+        &json!({"generationConfig": {"responseModalities": ["TEXT"]}})
+    ));
+}
+
+#[test]
+fn an_image_request_refuses_what_a_prompt_cannot_carry() {
+    let config = json!({"responseModalities": ["IMAGE"]});
+    let refused = |body: Value| image_body("images", body).unwrap_err().0;
+    let user = |parts: Value| json!({"role": "user", "parts": parts});
+    for (body, says) in [
+        (
+            json!({"contents": [user(json!([{"text": "a"}])), {"role": "model", "parts": [{"text": "b"}]}],
+                   "generationConfig": config}),
+            "one user turn",
+        ),
+        (
+            json!({"contents": [{"role": "model", "parts": [{"text": "a"}]}], "generationConfig": config}),
+            "must be the user's",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "edit"}, {"inlineData": {"mimeType": "image/png", "data": PNG}}]))],
+                   "generationConfig": config}),
+            "does not edit images",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "a"}]))], "generationConfig": config,
+                   "systemInstruction": {"parts": [{"text": "s"}]}}),
+            "systemInstruction is not supported",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "a"}]))],
+                   "generationConfig": {"responseModalities": ["IMAGE"], "temperature": 1}}),
+            "generationConfig.temperature",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "a"}]))],
+                   "generationConfig": {"responseModalities": ["IMAGE", "AUDIO"]}}),
+            "TEXT and IMAGE only",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "a"}]))],
+                   "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": {"personGeneration": "ALLOW_ALL"}}}),
+            "imageConfig.personGeneration",
+        ),
+        (
+            json!({"contents": [user(json!([{"text": "a"}]))],
+                   "generationConfig": {"responseModalities": ["IMAGE"], "candidateCount": "2"}}),
+            "candidateCount",
+        ),
+        (
+            json!({"model": "models/other", "contents": [user(json!([{"text": "a"}]))], "generationConfig": config}),
+            "must match",
+        ),
+        (
+            json!({"contents": [{"role": "user", "parts": [{"text": "a"}], "metadata": {}}],
+                   "generationConfig": config}),
+            "contents[0].metadata is not supported",
+        ),
+    ] {
+        let message = refused(body);
+        assert!(message.contains(says), "{message} lacks {says}");
+    }
+}
+
+#[test]
+fn generated_images_answer_as_inline_data_candidates() {
+    use crate::domain::inference::{GeneratedImage, ImageGenerationResponse};
+    let image = || GeneratedImage::from_base64(PNG.to_owned(), None).unwrap();
+    let response =
+        ImageGenerationResponse::new(None, "gemini-image".into(), 0, vec![image(), image()], None)
+            .unwrap();
+    let body = image_response(&response, "images", "request-id");
+    assert_eq!(body["modelVersion"], "images");
+    assert_eq!(body["responseId"], "request-id");
+    let candidates = body["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[1]["index"], 1);
+    assert_eq!(candidates[0]["finishReason"], "STOP");
+    assert_eq!(
+        candidates[0]["content"]["parts"],
+        json!([{"inlineData": {"mimeType": "image/png", "data": PNG}}])
+    );
+    assert!(body.get("usageMetadata").is_none());
 }

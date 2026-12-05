@@ -117,6 +117,18 @@ impl ConfigCache {
         version.document.candidates(alias, operation, Utc::now())
     }
 
+    /// Every alias and operation `organization` serves now, for a model
+    /// listing; empty when it has no served version.
+    pub(crate) fn served_aliases(
+        &self,
+        organization: OrganizationId,
+    ) -> Vec<crate::persistence::config_versions::ServedAlias> {
+        let Some(version) = self.read().organizations.get(&organization).cloned() else {
+            return Vec::new();
+        };
+        version.document.served_aliases(Utc::now())
+    }
+
     /// As [`routes`](Self::routes), but a miss first reads the feed (at most
     /// once a second), so a release activated moments ago is served at once
     /// by the process that sees the request.
@@ -164,6 +176,38 @@ impl ConfigCache {
             .organizations
             .get(&organization)
             .map(|version| version.version_id)
+    }
+
+    /// The catalog release `organization`'s served version was built from,
+    /// for its MCP servers (D-043).
+    pub fn served_release(&self, organization: OrganizationId) -> Option<Uuid> {
+        self.read()
+            .organizations
+            .get(&organization)
+            .and_then(|version| version.document.release.as_ref())
+            .map(|release| release.id)
+    }
+
+    /// As [`served_release`](Self::served_release), but a miss first reads
+    /// the feed (at most once a second), as routes do.
+    pub(crate) async fn served_release_or_refresh(
+        &self,
+        organization: OrganizationId,
+    ) -> Option<Uuid> {
+        if let Some(release) = self.served_release(organization) {
+            return Some(release);
+        }
+        {
+            let mut refreshing = self.inner.refreshing.lock().await;
+            if refreshing.is_some_and(|at| at.elapsed() < MISS_REFRESH_INTERVAL) {
+                return self.served_release(organization);
+            }
+            *refreshing = Some(Instant::now());
+            if let Err(error) = self.refresh_locked().await {
+                tracing::warn!(%error, "configuration refresh failed");
+            }
+        }
+        self.served_release(organization)
     }
 
     /// The feed entry this process has applied.

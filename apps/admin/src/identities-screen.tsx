@@ -33,7 +33,7 @@ import {
 import { OrganizationScreen } from './organization-screen';
 import { EndUsersSection } from './end-users-section';
 
-const apiKeyScopes: ApiKeyScope[] = ['Inference', 'Embeddings', 'CatalogRead', 'AdminRead'];
+const apiKeyScopes: ApiKeyScope[] = ['Inference', 'Embeddings', 'CatalogRead', 'AdminRead', 'Mcp'];
 
 
 type AccountSection = 'keys' | 'end-users';

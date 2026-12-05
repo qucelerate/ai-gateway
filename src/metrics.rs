@@ -402,7 +402,18 @@ pub static ANALYTICS_READS: Family = counter(
     &["store", "reason"],
 );
 
-static FAMILIES: [&Family; 57] = [
+pub static MCP_TOOL_CALLS: Family = counter(
+    "gateway_mcp_tool_calls_total",
+    "MCP tools/call requests through the MCP gateway (D-043), by server, tool (other when not approved) and outcome (ok, tool_error, refused, upstream_failure, timeout).",
+    &["server", "tool", "outcome"],
+);
+pub static MCP_TOOL_CALL_DURATION: Family = histogram(
+    "gateway_mcp_tool_call_duration_seconds",
+    "MCP tools/call duration through the MCP gateway, by server and tool, until the server's response (or the refusal).",
+    &["server", "tool"],
+);
+
+static FAMILIES: [&Family; 59] = [
     &BUILD_INFO,
     &PROCESS_START,
     &HTTP_REQUESTS,
@@ -460,6 +471,8 @@ static FAMILIES: [&Family; 57] = [
     &ANALYTICS_SINK_LAG,
     &ANALYTICS_SINK_PHASE,
     &ANALYTICS_READS,
+    &MCP_TOOL_CALLS,
+    &MCP_TOOL_CALL_DURATION,
 ];
 
 /// Upper bounds of the duration buckets, in seconds. Provider calls run up

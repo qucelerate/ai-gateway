@@ -35,9 +35,10 @@ use crate::{
         identity::{ApiKeyScope, VerifiedIdentity},
     },
     metrics::InferenceOperation,
+    transport::browser::Credential,
     transport::inference::{
         CountedStream, IDEMPOTENCY_HEADER, ProblemCode, REQUEST_ID_HEADER, accounting_error,
-        authenticate, chat_request, correlation, embedding_request, end_user, idempotency, problem,
+        chat_request, correlation, embedding_request, end_user, idempotency, problem,
         provider_event_code, request_id,
     },
 };
@@ -53,10 +54,14 @@ const GOOGLE_KEY_HEADER: &str = "x-goog-api-key";
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 
 pub fn routes(body_limit: usize) -> Router<AppState> {
-    Router::new().route(
-        GEMINI_PATH,
-        any(gemini).layer(DefaultBodyLimit::max(body_limit)),
-    )
+    Router::new()
+        .route(
+            GEMINI_PATH,
+            any(gemini).layer(DefaultBodyLimit::max(body_limit)),
+        )
+        // Gemini Live's WebSocket, on static paths that win over the
+        // wildcard.
+        .merge(crate::transport::gemini_live::routes())
 }
 
 /// A Google error response, as the gateway's metrics count it.
@@ -92,7 +97,7 @@ async fn not_served(headers: HeaderMap) -> Response {
     let id = request_id(&headers);
     error(
         StatusCode::NOT_FOUND,
-        "the gateway serves generateContent, streamGenerateContent, embedContent and batchEmbedContents on models/{model}",
+        "the gateway serves models, models/{model}, and generateContent, streamGenerateContent, countTokens, embedContent and batchEmbedContents on models/{model}",
         "gemini_method_unsupported",
         &id,
     )
@@ -101,7 +106,7 @@ async fn not_served(headers: HeaderMap) -> Response {
 /// A response the shared inference code wrote, with a problem body turned
 /// into Google's error shape. Status, headers and the metrics' problem code
 /// are kept.
-async fn google(response: Response, id: &str) -> Response {
+pub(crate) async fn google(response: Response, id: &str) -> Response {
     // Successes, and errors already in Google's shape (JSON; the shared
     // code's problems are `application/problem+json`), pass as they are.
     let google_shaped = response
@@ -185,6 +190,7 @@ fn shared_headers(headers: &HeaderMap) -> HeaderMap {
 enum Method {
     Generate,
     Stream,
+    Count,
     Embed,
     BatchEmbed,
 }
@@ -194,13 +200,15 @@ impl Method {
         match self {
             Self::Generate => "chat",
             Self::Stream => "chat_stream",
+            Self::Count => "count_tokens",
             Self::Embed | Self::BatchEmbed => "embeddings",
         }
     }
 }
 
-/// `POST {v1beta|v1}/models/{model}:{method}`; anything else under the
-/// prefix is not served.
+/// The prefix's requests, answering a browser's CORS preflight and letting
+/// its page read the answer to its own call (D-042): what a page may do is
+/// decided by its credential, before anything is held or sent.
 async fn gemini(
     State(state): State<AppState>,
     request_method: axum::http::Method,
@@ -208,7 +216,48 @@ async fn gemini(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    if request_method == axum::http::Method::OPTIONS {
+        if let Some(response) = crate::transport::browser::preflight(&headers) {
+            return response;
+        }
+    }
+    let origin = headers.get(axum::http::header::ORIGIN).cloned();
+    let mut response = served(state, request_method, rest, headers, body).await;
+    if let Some(origin) = origin {
+        crate::transport::browser::allow_origin(&mut response, origin);
+    }
+    response
+}
+
+/// `GET {v1beta|v1}/models` and `models/{model}`, and `POST
+/// {v1beta|v1}/models/{model}:{method}`; anything else under the prefix is
+/// not served.
+async fn served(
+    state: AppState,
+    request_method: axum::http::Method,
+    rest: String,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     let id = request_id(&headers);
+    if request_method == axum::http::Method::GET {
+        let listing = ["v1beta/models", "v1/models"]
+            .iter()
+            .any(|prefix| rest.trim_end_matches('/') == *prefix);
+        if listing {
+            return list_models(&state, &headers, None, &id).await;
+        }
+        // An alias may hold any character, `:` and `/` included, so the
+        // rest of the path is the name, as listing returns it.
+        let named = ["v1beta/models/", "v1/models/"]
+            .iter()
+            .find_map(|prefix| rest.strip_prefix(prefix))
+            .filter(|name| !name.is_empty());
+        return match named {
+            Some(name) => list_models(&state, &headers, Some(name), &id).await,
+            None => not_served(headers).await,
+        };
+    }
     let target = ["v1beta/models/", "v1/models/"]
         .iter()
         .find_map(|prefix| rest.strip_prefix(prefix));
@@ -224,14 +273,7 @@ async fn gemini(
         "streamGenerateContent" => Method::Stream,
         "embedContent" => Method::Embed,
         "batchEmbedContents" => Method::BatchEmbed,
-        "countTokens" => {
-            return error(
-                StatusCode::NOT_IMPLEMENTED,
-                "countTokens is not offered by the gateway",
-                "gemini_method_unsupported",
-                &id,
-            );
-        }
+        "countTokens" => Method::Count,
         _ => return not_served(headers).await,
     };
     if model.is_empty() {
@@ -243,9 +285,12 @@ async fn gemini(
         &id,
     )
     .await;
-    response
-        .extensions_mut()
-        .insert(InferenceOperation(operation));
+    // An image request labels itself; everything else by its method.
+    if response.extensions().get::<InferenceOperation>().is_none() {
+        response
+            .extensions_mut()
+            .insert(InferenceOperation(operation));
+    }
     response
 }
 
@@ -259,11 +304,20 @@ async fn serve(
 ) -> Response {
     let headers = shared_headers(headers);
     let scope = match method {
-        Method::Generate | Method::Stream => ApiKeyScope::Inference,
+        Method::Generate | Method::Stream | Method::Count => ApiKeyScope::Inference,
         Method::Embed | Method::BatchEmbed => ApiKeyScope::Embeddings,
     };
-    let identity = match authenticate(state, &headers, &[scope], id, PROBLEM_PATH).await {
-        Ok(identity) => identity,
+    let credential = match crate::transport::browser::authenticate_browser(
+        state,
+        &headers,
+        Some(model),
+        &[scope],
+        id,
+        PROBLEM_PATH,
+    )
+    .await
+    {
+        Ok(credential) => credential,
         Err(response) => return response,
     };
     let key = match idempotency(&headers, id, PROBLEM_PATH) {
@@ -291,20 +345,155 @@ async fn serve(
             );
         }
     };
-    let identity = match end_user(&headers, None, PROBLEM_PATH, id) {
-        Ok(end_user) => VerifiedIdentity {
-            end_user,
-            ..identity
+    // A browser client secret's end user is the one it was minted for.
+    let identity = match credential {
+        Credential::Secret(identity) => identity,
+        Credential::Key(identity) => match end_user(&headers, None, PROBLEM_PATH, id) {
+            Ok(end_user) => VerifiedIdentity {
+                end_user,
+                ..identity
+            },
+            Err(response) => return response,
         },
-        Err(response) => return response,
     };
     match method {
         Method::Generate => generate(state, &identity, model, body, &key, id).await,
         Method::Stream => stream(state, &identity, model, body, &key, id).await,
+        Method::Count => count(state, &identity, model, body, id).await,
         Method::Embed | Method::BatchEmbed => {
             let batch = matches!(method, Method::BatchEmbed);
             embed(state, &identity, model, body, batch, &key, id).await
         }
+    }
+}
+
+/// The methods Google's model resource lists for what an alias serves.
+fn generation_methods(operations: &[&str]) -> Vec<&'static str> {
+    let mut methods = Vec::new();
+    if operations.contains(&"chat") {
+        methods.extend(["generateContent", "streamGenerateContent", "countTokens"]);
+    } else if operations.contains(&"image_generation") {
+        // An image model answers generateContent asking for images only.
+        methods.extend(["generateContent", "streamGenerateContent"]);
+    }
+    if operations.contains(&"embeddings") {
+        methods.extend(["embedContent", "batchEmbedContents"]);
+    }
+    methods
+}
+
+/// Google's model resource for an alias.
+fn model_resource(model: crate::application::inference::ListedModel) -> Option<Value> {
+    let methods = generation_methods(&model.operations);
+    if methods.is_empty() {
+        return None;
+    }
+    let mut resource = serde_json::json!({
+        "name": format!("models/{}", model.name),
+        "baseModelId": model.name,
+        "version": "gateway",
+        "displayName": model.name,
+        "supportedGenerationMethods": methods,
+    });
+    if let Some(cap) = model.max_output_tokens {
+        resource["outputTokenLimit"] = cap.into();
+    }
+    Some(resource)
+}
+
+/// `GET models` (every alias the key may call through this API's methods,
+/// in one page) or `GET models/{model}`.
+async fn list_models(
+    state: &AppState,
+    headers: &HeaderMap,
+    name: Option<&str>,
+    id: &str,
+) -> Response {
+    let headers = shared_headers(headers);
+    // A listing names no alias, so a browser client secret lists nothing.
+    let identity = match crate::transport::browser::authenticate_browser(
+        state,
+        &headers,
+        None,
+        &[ApiKeyScope::Inference, ApiKeyScope::Embeddings],
+        id,
+        PROBLEM_PATH,
+    )
+    .await
+    {
+        Ok(Credential::Key(identity) | Credential::Secret(identity)) => identity,
+        Err(response) => return google(response, id).await,
+    };
+    let models = state.inference().models(&identity).await;
+    let response = match name {
+        None => {
+            let resources: Vec<Value> = models.into_iter().filter_map(model_resource).collect();
+            axum::Json(serde_json::json!({ "models": resources })).into_response()
+        }
+        Some(name) => {
+            let name = gemini_api::model_name(name);
+            match models
+                .into_iter()
+                .find(|model| model.name == name)
+                .and_then(model_resource)
+            {
+                Some(resource) => axum::Json(resource).into_response(),
+                None => {
+                    return error(
+                        StatusCode::NOT_FOUND,
+                        "no model of that name is available to this key",
+                        "model_unavailable",
+                        id,
+                    );
+                }
+            }
+        }
+    };
+    with_request_id(response, id)
+}
+
+/// `models/{model}:countTokens`: the request's input tokens on the alias's
+/// chat route, as a request would be reserved. The body holds `contents`,
+/// or a whole request in `generateContentRequest`. Nothing is held or
+/// charged.
+async fn count(
+    state: &AppState,
+    identity: &VerifiedIdentity,
+    model: &str,
+    body: Value,
+    id: &str,
+) -> Response {
+    let body = match body {
+        Value::Object(mut fields) => match fields.remove("generateContentRequest") {
+            Some(_) if !fields.is_empty() => {
+                return invalid(
+                    Invalid("send contents or generateContentRequest, not both".to_owned()),
+                    id,
+                );
+            }
+            Some(request) => request,
+            None => Value::Object(fields),
+        },
+        other => other,
+    };
+    let body = match chat_body(model, body) {
+        Ok(body) => body,
+        Err(reason) => return invalid(reason, id),
+    };
+    let (alias, request) = match chat_request(body, PROBLEM_PATH, id) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match state
+        .inference()
+        .count_chat_tokens(identity, &alias, request, correlation(id))
+        .await
+    {
+        Ok(count) => with_request_id(
+            axum::Json(serde_json::json!({ "totalTokens": count })).into_response(),
+            id,
+        ),
+        Err(error) => accounting_error(error, PROBLEM_PATH, id),
     }
 }
 
@@ -316,6 +505,12 @@ async fn generate(
     key: &str,
     id: &str,
 ) -> Response {
+    if crate::domain::gemini_api::asks_for_images(&body) {
+        return image_operation(match images(state, identity, model, body, key, id).await {
+            Ok(images) => with_request_id(axum::Json(images).into_response(), id),
+            Err(response) => response,
+        });
+    }
     let body = match chat_body(model, body) {
         Ok(body) => body,
         Err(reason) => return invalid(reason, id),
@@ -337,9 +532,41 @@ async fn generate(
     }
 }
 
+/// `response`, counted in metrics as image generation.
+fn image_operation(mut response: Response) -> Response {
+    response
+        .extensions_mut()
+        .insert(InferenceOperation("image_generation"));
+    response
+}
+
+/// Images from a `GenerateContentRequest` asking for them (D-037): served
+/// by the alias's image generation route, answered as Gemini's response.
+async fn images(
+    state: &AppState,
+    identity: &VerifiedIdentity,
+    model: &str,
+    body: Value,
+    key: &str,
+    id: &str,
+) -> Result<Value, Response> {
+    let body = crate::domain::gemini_api::image_body(model, body).map_err(|e| invalid(e, id))?;
+    let (alias, request) = crate::domain::public_request::image_generation_request(body)
+        .map_err(|detail| crate::transport::inference::image_invalid(detail, PROBLEM_PATH, id))?;
+    let response = state
+        .inference()
+        .generate_images(identity, &alias, request, key, correlation(id))
+        .await
+        .map_err(|error| crate::transport::inference::image_error(error, PROBLEM_PATH, id))?;
+    Ok(crate::domain::gemini_api::image_response(
+        &response, &alias, id,
+    ))
+}
+
 /// Server-sent events, as Google's API sends with `alt=sse` (which Google's
 /// SDKs always ask for): one `GenerateContentResponse` per event, and an
-/// error object if the provider fails once the stream has started.
+/// error object if the provider fails once the stream has started. Images
+/// come whole, in one event, once made.
 async fn stream(
     state: &AppState,
     identity: &VerifiedIdentity,
@@ -348,6 +575,20 @@ async fn stream(
     key: &str,
     id: &str,
 ) -> Response {
+    if crate::domain::gemini_api::asks_for_images(&body) {
+        let images = match images(state, identity, model, body, key, id).await {
+            Ok(images) => images,
+            Err(response) => return image_operation(response),
+        };
+        let mut response = Response::new(Body::from(format!("data: {images}\r\n\r\n")));
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
+        return image_operation(with_request_id(response, id));
+    }
     let body = match chat_body(model, body) {
         Ok(body) => body,
         Err(reason) => return invalid(reason, id),

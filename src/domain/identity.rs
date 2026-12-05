@@ -123,6 +123,10 @@ pub enum ApiKeyScope {
     CatalogRead,
     #[serde(alias = "admin-read")]
     AdminRead,
+    /// Reaches the MCP gateway (`/api/mcp/v1/{server}`, D-043) and nothing
+    /// else.
+    #[serde(alias = "mcp")]
+    Mcp,
 }
 
 impl ApiKeyScope {
@@ -132,6 +136,7 @@ impl ApiKeyScope {
             Self::Embeddings => "embeddings",
             Self::CatalogRead => "catalog-read",
             Self::AdminRead => "admin-read",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -145,6 +150,7 @@ impl FromStr for ApiKeyScope {
             "embeddings" => Ok(Self::Embeddings),
             "catalog-read" => Ok(Self::CatalogRead),
             "admin-read" => Ok(Self::AdminRead),
+            "mcp" => Ok(Self::Mcp),
             _ => Err(()),
         }
     }
@@ -199,7 +205,7 @@ mod tests {
     #[test]
     fn scopes_read_in_either_spelling_and_write_in_pascal_case() {
         let scopes: Vec<ApiKeyScope> = serde_json::from_str(
-            r#"["Inference", "embeddings", "catalog-read", "CatalogRead", "admin-read"]"#,
+            r#"["Inference", "embeddings", "catalog-read", "CatalogRead", "admin-read", "mcp", "Mcp"]"#,
         )
         .unwrap();
         assert_eq!(
@@ -209,13 +215,17 @@ mod tests {
                 ApiKeyScope::Embeddings,
                 ApiKeyScope::CatalogRead,
                 ApiKeyScope::CatalogRead,
-                ApiKeyScope::AdminRead
+                ApiKeyScope::AdminRead,
+                ApiKeyScope::Mcp,
+                ApiKeyScope::Mcp
             ]
         );
         assert_eq!(
             serde_json::to_string(&scopes).unwrap(),
-            r#"["Inference","Embeddings","CatalogRead","CatalogRead","AdminRead"]"#
+            r#"["Inference","Embeddings","CatalogRead","CatalogRead","AdminRead","Mcp","Mcp"]"#
         );
+        assert_eq!("mcp".parse::<ApiKeyScope>(), Ok(ApiKeyScope::Mcp));
+        assert_eq!(ApiKeyScope::Mcp.as_str(), "mcp");
         assert!(serde_json::from_str::<ApiKeyScope>(r#""catalog_read""#).is_err());
     }
 

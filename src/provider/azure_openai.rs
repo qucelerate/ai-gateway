@@ -1885,6 +1885,27 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_goes_on_the_wire_only_when_asked() {
+        use crate::domain::inference::{ChatMessage, ChatRole, ReasoningEffort};
+        let plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            ..Default::default()
+        };
+        let without =
+            serde_json::to_value(ChatWireRequest::from_domain(&context(), &plain, false)).unwrap();
+        assert!(without.get("reasoning_effort").is_none());
+        let asking = ChatRequest {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..plain
+        };
+        let mut with =
+            serde_json::to_value(ChatWireRequest::from_domain(&context(), &asking, false)).unwrap();
+        assert_eq!(with["reasoning_effort"], "high");
+        with.as_object_mut().unwrap().remove("reasoning_effort");
+        assert_eq!(with, without);
+    }
+
+    #[test]
     fn tools_and_tool_calls_go_on_the_wire_as_openai_documents() {
         use crate::domain::inference::{ChatMessage, ChatRole, ToolChoice};
         let mut request = crate::provider::tools::tool_conversation();

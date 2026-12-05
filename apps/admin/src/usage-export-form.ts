@@ -25,7 +25,7 @@ const kindFamilies: Record<StorageKind, ProviderFamily[]> = {
  * access keys look alike here; the server refuses keys when verifying.
  */
 export function connectionsFor(kind: StorageKind, credentials: ProviderCredential[]): ProviderCredential[] {
-  return credentials.filter(credential => kindFamilies[kind].includes(credential.family) && (kind === 's3' || credential.cloud_principal !== undefined));
+  return credentials.filter(credential => credential.family !== 'mcp' && kindFamilies[kind].includes(credential.family) && (kind === 's3' || credential.cloud_principal !== undefined));
 }
 
 /** Whether a refused verification was about the connection, not storage access. */

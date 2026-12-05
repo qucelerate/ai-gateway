@@ -878,6 +878,26 @@ async fn releases_are_created_inactive_then_activated_and_rolled_back() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["code"], "invalid_manifest");
 
+    // A refused entry is named, with the rule it breaks.
+    let mut unpriced = manifest_json("unpriced", 9);
+    unpriced["prices"].as_array_mut().unwrap().remove(2);
+    let (status, body, _) = harness
+        .send(
+            Method::POST,
+            &releases,
+            Some(&owner),
+            &write_headers("create-unpriced", None),
+            Some(&unpriced),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "invalid_manifest");
+    assert_eq!(
+        body["detail"],
+        "alias `smart` routes `chat` to deployment `claude-a`, which has no `chat` price; add a price for deployment `claude-a` and operation `chat`",
+        "{body}"
+    );
+
     let (status, second, _) = harness
         .send(
             Method::POST,
@@ -2481,7 +2501,8 @@ async fn a_release_reads_back_as_its_manifest() {
     created["deployments"][0]["capabilities"][0] = json!({
         "operation": "chat", "max_input_bytes": 4097, "max_output_tokens": 33,
         "max_tokens_per_byte": 2, "tokenizer": "configured", "reservation_ttl_seconds": 19,
-        "chat_input_count_mode": "unsupported", "structured_output": true
+        "chat_input_count_mode": "unsupported", "structured_output": true,
+        "reasoning_efforts": ["high", "low"]
     });
     let release = harness
         .release(org, &serde_json::from_value(created.clone()).unwrap())

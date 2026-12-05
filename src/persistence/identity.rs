@@ -503,6 +503,7 @@ impl IdentityStore {
             ApiKeyScope::Embeddings,
             ApiKeyScope::CatalogRead,
             ApiKeyScope::AdminRead,
+            ApiKeyScope::Mcp,
         ] {
             if let Some(identity) = self.verify_bearer_key(bearer, scope).await? {
                 return Ok(Some(identity));

@@ -258,6 +258,11 @@ impl GeminiAdapter {
             generation_config.insert("responseMimeType".to_owned(), json!("application/json"));
             generation_config.insert("responseJsonSchema".to_owned(), format.schema.clone());
         }
+        // Reasoning effort (D-041) as Gemini's thinking level, its enum
+        // name as Google's API reference writes it.
+        if let Some(level) = thinking_level(request)? {
+            generation_config.insert("thinkingConfig".to_owned(), json!({"thinkingLevel": level}));
+        }
         if !generation_config.is_empty() {
             body["generationConfig"] = Value::Object(generation_config);
         }
@@ -1811,9 +1816,10 @@ const GEMINI_MODEL_PAGE: PageShape = PageShape {
 };
 
 /// Whether a batch prediction job can take `request` as a line: what
-/// `generateContent` takes.
+/// `generateContent` takes, with a thinking level Gemini has (D-041).
 pub(crate) fn validate_batch_line(request: &ChatRequest) -> Result<(), ProviderError> {
     validate_text_request(request)?;
+    thinking_level(request)?;
     validate_gemini_tool_options(request)
 }
 
@@ -1831,6 +1837,27 @@ fn validate_text_request(request: &ChatRequest) -> Result<(), ProviderError> {
         return Err(invalid_request());
     }
     Ok(())
+}
+
+/// The request's reasoning effort as Gemini's `thinkingLevel` (D-041), the
+/// `ThinkingLevel` enum name: `MINIMAL` to `XHIGH`. Gemini has no `none` or
+/// `max` level: those are refused before anything is sent. Which of the
+/// others a model takes is the catalog's to say.
+fn thinking_level(request: &ChatRequest) -> Result<Option<&'static str>, ProviderError> {
+    use crate::domain::inference::ReasoningEffort;
+    Ok(match request.reasoning_effort {
+        None => None,
+        Some(ReasoningEffort::Minimal) => Some("MINIMAL"),
+        Some(ReasoningEffort::Low) => Some("LOW"),
+        Some(ReasoningEffort::Medium) => Some("MEDIUM"),
+        Some(ReasoningEffort::High) => Some("HIGH"),
+        Some(ReasoningEffort::Xhigh) => Some("XHIGH"),
+        Some(ReasoningEffort::None | ReasoningEffort::Max) => {
+            return Err(ProviderError::not_sent(
+                ProviderErrorCategory::UnsupportedFeature,
+            ));
+        }
+    })
 }
 
 /// Gemini cannot be asked for one call at a time; refused rather than sent
@@ -4921,6 +4948,46 @@ mod tests {
                 {"inlineData": {"mimeType": "image/png", "data": image}},
                 {"text": "Be brief."}
             ])
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_a_thinking_level() {
+        use crate::domain::inference::ReasoningEffort;
+        let request = |effort| ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Think")],
+            reasoning_effort: effort,
+            ..Default::default()
+        };
+        for (effort, level) in [
+            (ReasoningEffort::Minimal, "MINIMAL"),
+            (ReasoningEffort::Low, "LOW"),
+            (ReasoningEffort::Medium, "MEDIUM"),
+            (ReasoningEffort::High, "HIGH"),
+            (ReasoningEffort::Xhigh, "XHIGH"),
+        ] {
+            let body = adapter().request_body(&request(Some(effort))).unwrap();
+            assert_eq!(
+                body["generationConfig"],
+                json!({"thinkingConfig": {"thinkingLevel": level}})
+            );
+        }
+        for effort in [ReasoningEffort::None, ReasoningEffort::Max] {
+            assert_eq!(
+                adapter()
+                    .request_body(&request(Some(effort)))
+                    .unwrap_err()
+                    .category(),
+                ProviderErrorCategory::UnsupportedFeature
+            );
+        }
+        // Without it, no generation config at all.
+        assert!(
+            adapter()
+                .request_body(&request(None))
+                .unwrap()
+                .get("generationConfig")
+                .is_none()
         );
     }
 

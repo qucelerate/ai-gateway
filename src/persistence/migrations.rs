@@ -59,6 +59,11 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
     // each connection's batch jobs stage (D-021).
     "organization_batch_settings",
     "batch_staging",
+    // The MCP gateway (D-043): the served release's servers and the tools
+    // administrators approved.
+    "catalog_mcp_server",
+    "mcp_tool_snapshot",
+    "mcp_tool_approval",
 ];
 /// Functions that take locks on its behalf: rate-limit admission locks the
 /// organization and its policies, which needs the right to update them.
@@ -104,6 +109,12 @@ pub(crate) const DATA_PLANE_WRITES: &[&str] = &[
     // Browser client secrets for realtime sessions (D-039), minted and
     // spent by data planes.
     "realtime_client_secret",
+    // Browser client secrets for pages (D-042), minted and checked by data
+    // planes.
+    "browser_client_secret",
+    // MCP sessions and the record of every tool call (D-043).
+    "mcp_session",
+    "mcp_tool_call",
 ];
 
 #[derive(Debug, Error)]

@@ -3884,6 +3884,350 @@
           }
         }
       }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers": {
+      "get": {
+        "operationId": "listMcpServers",
+        "summary": "List the active release's MCP servers",
+        "description": "Permission `catalog_read`. Each server with when its tools were approved for its URL (D-043).",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The active release's MCP servers, by name.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServers"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/tools": {
+      "get": {
+        "operationId": "getMcpServerTools",
+        "summary": "Read an MCP server's snapshots and drift",
+        "description": "Permission `catalog_read`. The latest discovery at the URL the active release names, the approved snapshot in force there, and the drift between them (D-043).",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the active release.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's tools.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpTools"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "description": "`not_found`: no active release, or it declares no MCP server of this name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/discover": {
+      "post": {
+        "operationId": "discoverMcpServerTools",
+        "summary": "Discover an MCP server's tools",
+        "description": "Permission `catalog_write`. Connects to the server through the egress guard with its credential, calls `initialize` and every page of `tools/list` (at most 100 pages and 1024 tools, within `GATEWAY_MCP_CALL_TIMEOUT_SECONDS`), ends the session it opened, and stores a new snapshot: each tool's name, description and input schema digest. Nothing is approved. Audited `mcp_server.discovered`. Requires `Idempotency-Key`; a replay returns the recorded snapshot without connecting. D-043.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the active release.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The new snapshot.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolSnapshot"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "An idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpToolSnapshot"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "description": "`not_found`: no active release, or it declares no MCP server of this name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency_conflict` or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`mcp_server_unreachable` (the egress guard refuses the address, the name does not resolve, or the credential is not set; nothing was sent) or `mcp_discovery_failed` (the server's answers were errors or out of bounds; nothing was stored). The detail says which.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/approve": {
+      "post": {
+        "operationId": "approveMcpServerTools",
+        "summary": "Approve an MCP server's snapshot",
+        "description": "Permission `catalog_write`. From then on agents list and call the snapshot's tools on the server while the release names the URL it was discovered at; a tool whose schema a later discovery or listing shows changed is refused until a snapshot with the new schema is approved. Audited `mcp_server.approved`. Requires `Idempotency-Key`. D-043.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the active release.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpApproveInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The approval, or an idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpApproval"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "404": {
+            "description": "`not_found`: no active release, no MCP server of this name, or no snapshot of it with this id.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency_conflict` or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4138,7 +4482,8 @@
           "chat_input_count_mode",
           "reasoning_allowance_tokens",
           "tools",
-          "images"
+          "images",
+          "structured_output"
         ],
         "properties": {
           "id": {
@@ -4181,6 +4526,10 @@
             "type": "boolean",
             "description": "Whether the deployment takes images in chat messages (D-036). Set in the release manifest's capability (`images`, omitted when false); chat operations only. A route takes images only when every deployment it routes to does; a request with an image to one that does not is refused with `images_unsupported`."
           },
+          "structured_output": {
+            "type": "boolean",
+            "description": "Whether the deployment holds chat answers to a JSON Schema (D-040). Set in the release manifest's capability (`structured_output`, omitted when false); chat operations only, and never set automatically, since which models take it differs by provider and model. A route takes structured output only when every deployment it routes to does; a request with `response_format` `json_schema` to one that does not is refused with `structured_output_unsupported`."
+          },
           "audio_input": {
             "type": "boolean",
             "description": "Whether the deployment hears audio clips in chat messages (D-038). Set in the release manifest's capability (`audio_input`, omitted when false); chat operations only, and never on Anthropic or Bedrock, nor on Gemini through the OpenAI-compatible wire. A route takes audio only when every deployment it routes to does; a request with a clip to one that does not is refused with `audio_input_unsupported`."
@@ -4195,6 +4544,25 @@
             "description": "An image generation capability's sizes and qualities (D-037), in the provider's terms, the first the default; absent on every other operation. Set in the release manifest's capability (`image_options`), unique by size and quality.",
             "items": {
               "$ref": "#/components/schemas/ImageOption"
+            }
+          },
+          "reasoning_efforts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 7,
+            "uniqueItems": true,
+            "description": "The reasoning efforts a chat request may ask the deployment for (D-041), each a request's `reasoning_effort` level; absent when it takes none, so a request that asks for one is refused with `reasoning_effort_unsupported`. Chat capabilities only. Set in the release manifest's capability (`reasoning_efforts`); never set by automatic offers.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max"
+              ]
             }
           }
         }
@@ -4587,7 +4955,7 @@
       },
       "CatalogManifest": {
         "type": "object",
-        "description": "Catalog manifest (the same document `gateway catalog apply` reads): `release`, `providers`, `deployments`, `prices`, `routes`. At most 1 MiB. Validated and canonicalized server-side; its SHA-256 digest identifies the release. Each `routes` entry is `{alias, operation, deployment}` with optional `weight` (1–1000) and `priority` (1–10), both 1 when omitted; an alias may route one operation to up to 8 deployments, all priced in one currency (D-023).",
+        "description": "Catalog manifest (the same document `gateway catalog apply` reads): `release`, `providers`, `deployments`, `prices`, `routes`, and optionally `mcp_servers`. At most 1 MiB. Validated and canonicalized server-side; its SHA-256 digest identifies the release. Each `routes` entry is `{alias, operation, deployment}` with optional `weight` (1–1000) and `priority` (1–10), both 1 when omitted; an alias may route one operation to up to 8 deployments, all priced in one currency (D-023).",
         "required": [
           "release",
           "providers",
@@ -4622,6 +4990,14 @@
             "items": {
               "type": "object"
             }
+          },
+          "mcp_servers": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/components/schemas/McpServer"
+            },
+            "description": "Optional: the organization's MCP servers (D-043)."
           }
         }
       },
@@ -4737,7 +5113,16 @@
             "type": "string"
           },
           "family": {
-            "$ref": "#/components/schemas/ProviderFamily"
+            "description": "The provider family the secret is sealed for, or `mcp` for an MCP server's credential (D-043).",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderFamily"
+              },
+              {
+                "type": "string",
+                "const": "mcp"
+              }
+            ]
           },
           "key_id": {
             "type": "string",
@@ -7254,6 +7639,399 @@
             "type": "integer",
             "minimum": 1,
             "description": "One image's price, in money units of `currency` (10⁻⁶ of the currency's smallest unit): $0.04 is `4000000`."
+          }
+        }
+      },
+      "McpServer": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "An MCP server a release declares (D-043): reached over MCP's streamable HTTP transport, never stdio. Validated with the manifest; its `url` must also pass the egress guard when the release is created or activated (HTTPS on public addresses, or an origin the operator lists in `GATEWAY_MCP_PRIVATE_ENDPOINTS`).",
+        "required": [
+          "name",
+          "url",
+          "auth"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "description": "Unique in the release; agents reach the server at `/api/mcp/v1/{name}`."
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 2048,
+            "description": "The server's streamable HTTP endpoint: `https`, or `http` for an origin the operator allows; no credentials, query or fragment."
+          },
+          "auth": {
+            "type": "string",
+            "enum": [
+              "none",
+              "bearer",
+              "header"
+            ],
+            "description": "`bearer` sends `Authorization: Bearer <secret>`; `header` sends the secret in `header_name`."
+          },
+          "header_name": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "For `auth: header` only: the header carrying the secret (not a hop-by-hop, MCP or `Authorization` header)."
+          },
+          "credential": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "For `bearer` and `header`: the key of the credential holding the secret, set with `PUT .../catalog/credentials/{key}` and only an `api_key` (family `mcp`). Not a provider's `adapter_instance_key`."
+          }
+        }
+      },
+      "McpServerView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "url",
+          "auth",
+          "approved_at"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "auth": {
+            "type": "string",
+            "enum": [
+              "none",
+              "bearer",
+              "header"
+            ]
+          },
+          "header_name": {
+            "type": "string"
+          },
+          "credential": {
+            "type": "string"
+          },
+          "approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the approval in force for this URL was made; null when agents see no tools yet."
+          }
+        }
+      },
+      "McpServers": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpServerView"
+            }
+          }
+        }
+      },
+      "McpTool": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "input_schema_digest"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "input_schema_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex SHA-256 of the tool's input schema as canonical JSON."
+          }
+        }
+      },
+      "McpToolSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What one discovery found. Snapshots are never changed; a new discovery adds one.",
+        "required": [
+          "id",
+          "server",
+          "url",
+          "release_id",
+          "protocol_version",
+          "server_info",
+          "tools",
+          "tool_count",
+          "digest",
+          "discovered_by",
+          "discovered_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "server": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL it was discovered at; an approval holds only while the release names the same one."
+          },
+          "release_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "protocol_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_info": {
+            "type": "object",
+            "description": "The server's `serverInfo` name and version, when it gave them."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpTool"
+            }
+          },
+          "tool_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "discovered_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "discovered_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "McpApproval": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "snapshot_id",
+          "approved_by",
+          "approved_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "snapshot_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "approved_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "approved_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "McpApprovedSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The approved snapshot in force, with its approval.",
+        "required": [
+          "id",
+          "server",
+          "url",
+          "release_id",
+          "protocol_version",
+          "server_info",
+          "tools",
+          "tool_count",
+          "digest",
+          "discovered_by",
+          "discovered_at",
+          "approval"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "server": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "The URL it was discovered at; an approval holds only while the release names the same one."
+          },
+          "release_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "protocol_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_info": {
+            "type": "object",
+            "description": "The server's `serverInfo` name and version, when it gave them."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpTool"
+            }
+          },
+          "tool_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "discovered_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "discovered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "approval": {
+            "$ref": "#/components/schemas/McpApproval"
+          }
+        }
+      },
+      "McpDrift": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "added",
+          "removed",
+          "changed"
+        ],
+        "properties": {
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools the latest snapshot lists and the approved one does not: not callable until approved."
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tools in both whose input schema changed: refused until a snapshot with the new schema is approved."
+          }
+        }
+      },
+      "McpTools": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "server",
+          "url",
+          "latest",
+          "approved",
+          "drift"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpToolSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The latest discovery at the release's URL."
+          },
+          "approved": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpApprovedSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The approval in force: what agents may list and call."
+          },
+          "drift": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpDrift"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "From the approved snapshot (or none) to the latest; null before any discovery."
+          }
+        }
+      },
+      "McpApproveInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "snapshot_id"
+        ],
+        "properties": {
+          "snapshot_id": {
+            "type": "string",
+            "format": "uuid"
           }
         }
       }

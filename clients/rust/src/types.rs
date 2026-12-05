@@ -492,6 +492,27 @@ pub struct ChatRequest {
     /// Structured output; `None` sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
+    /// How hard a reasoning model thinks; `None` sends none, the provider's
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// How hard a reasoning model thinks before it answers (D-041), sent as
+/// `reasoning_effort`. Providers and models take different levels: a model
+/// alias whose route does not take the level refuses the request
+/// (`reasoning_effort_unsupported`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
 }
 
 impl ChatRequest {
@@ -505,6 +526,7 @@ impl ChatRequest {
             tool_choice: None,
             parallel_tool_calls: None,
             response_format: None,
+            reasoning_effort: None,
         }
     }
     pub fn temperature(mut self, temperature: f64) -> Self {
@@ -529,6 +551,10 @@ impl ChatRequest {
     }
     pub fn response_format(mut self, response_format: ResponseFormat) -> Self {
         self.response_format = Some(response_format);
+        self
+    }
+    pub fn reasoning_effort(mut self, reasoning_effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = Some(reasoning_effort);
         self
     }
 }
@@ -1389,6 +1415,43 @@ mod tests {
         assert_eq!(
             image_data_url("image/webp", &[0xff, 0xfe, 0xfd, 0x00]),
             "data:image/webp;base64,//79AA=="
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_goes_on_the_wire() {
+        let request = ChatRequest::new("chat-default", vec![Message::user("Think it through.")])
+            .reasoning_effort(ReasoningEffort::Xhigh);
+        let wire = json!({
+            "model": "chat-default",
+            "messages": [{"role": "user", "content": "Think it through."}],
+            "reasoning_effort": "xhigh",
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let back: ChatRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, request);
+        let names: Vec<_> = [
+            ReasoningEffort::None,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ]
+        .iter()
+        .map(|effort| serde_json::to_value(effort).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"].map(|name| json!(name))
+        );
+        let plain = ChatRequest::new("chat-default", vec![Message::user("hi")]);
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("reasoning_effort")
+                .is_none()
         );
     }
 

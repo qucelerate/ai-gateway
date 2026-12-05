@@ -33,6 +33,7 @@ pub mod end_users;
 pub mod identity_provider;
 pub mod inference;
 pub mod invitations;
+pub mod mcp;
 pub mod model_agreements;
 pub mod model_cards;
 pub mod model_evaluations;
@@ -113,6 +114,8 @@ pub struct AppState {
     /// The largest inference request body accepted (chat, streams and
     /// embeddings); other routes keep their own, smaller limits.
     inference_max_body_bytes: usize,
+    /// The MCP gateway's settings (D-043).
+    mcp: Arc<mcp::McpSettings>,
     /// This process's budget leases (`GATEWAY_BUDGET_LEASES`), returned
     /// when it stops.
     budget_leases: Option<Arc<crate::persistence::leases::BudgetLeases>>,
@@ -226,6 +229,7 @@ impl AppState {
             oidc,
             local_accounts: crate::config::LocalAccountsConfig::default(),
             inference_max_body_bytes: crate::config::DEFAULT_INFERENCE_MAX_BODY_BYTES,
+            mcp: Arc::default(),
             budget_leases: None,
             rate_limit_leases: None,
             sign_in_limiter: Arc::default(),
@@ -259,6 +263,23 @@ impl AppState {
 
     pub fn inference_max_body_bytes(&self) -> usize {
         self.inference_max_body_bytes
+    }
+
+    /// The MCP gateway's settings; see `GATEWAY_MCP_*`.
+    #[doc(hidden)]
+    pub fn with_mcp_settings(mut self, settings: mcp::McpSettings) -> Self {
+        self.mcp = Arc::new(settings);
+        self
+    }
+
+    /// Reaching the organizations' MCP servers (D-043).
+    pub fn mcp(&self) -> mcp::McpGateway {
+        mcp::McpGateway::new(
+            self.mcp.clone(),
+            crate::persistence::mcp::McpStore::new(self.db.clone()),
+            self.provider_credentials.clone(),
+            self.credential_cipher.clone(),
+        )
     }
 
     fn with_budget_leases(
@@ -380,6 +401,10 @@ impl AppState {
         &self.identity
     }
     /// Browser client secrets for realtime sessions (D-039).
+    pub fn browser_secrets(&self) -> crate::persistence::browser_secrets::BrowserSecretStore {
+        crate::persistence::browser_secrets::BrowserSecretStore::new(self.db.clone())
+    }
+
     pub fn realtime_secrets(&self) -> crate::persistence::realtime::RealtimeSecretStore {
         crate::persistence::realtime::RealtimeSecretStore::new(self.db.clone())
     }
@@ -662,6 +687,10 @@ pub enum ApplicationError {
     OidcBackendUnavailable,
     #[error("catalog operation failed")]
     Catalog,
+    /// `gateway catalog apply` read a manifest the catalog refuses; the
+    /// text says which entry and rule.
+    #[error("catalog manifest is invalid: {0}")]
+    CatalogManifest(String),
     /// The message names what failed, never a database detail.
     #[error("configuration versions could not be loaded: {0}")]
     Configuration(&'static str),
@@ -757,7 +786,12 @@ pub async fn apply_catalog(
     service
         .apply_file(organization_id, file)
         .await
-        .map_err(|_| ApplicationError::Catalog)?;
+        .map_err(|error| match error {
+            catalog::CatalogApplicationError::Manifest(error) => {
+                ApplicationError::CatalogManifest(error.to_string())
+            }
+            _ => ApplicationError::Catalog,
+        })?;
     Ok(())
 }
 
@@ -1387,6 +1421,7 @@ pub async fn connect(config: &AppConfig) -> Result<AppState, ApplicationError> {
     .with_config(config_versions)
     .with_local_accounts(config.local_accounts)
     .with_inference_max_body_bytes(config.inference_max_body_bytes)
+    .with_mcp_settings(config.mcp.clone())
     .with_budget_leases(budget_leases)
     .with_rate_limit_leases(rate_limit_leases)
     .with_model_cards(Arc::new(model_cards))

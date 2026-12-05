@@ -365,6 +365,35 @@ ws.handshake(host, "/api/inference/v1/realtime?model=voice"); // the path and qu
 ws.write(net::buffer(std::string(R"({"type":"response.create"})")));
 ```
 
+### Browser apps
+
+A web page can call one model alias directly through the gateway's Gemini
+API endpoints (`/api/inference/gemini`) with Google's `@google/genai` SDK,
+using a browser client secret your server mints in place of a key (D-042).
+The page never sees your gateway key.
+
+```cpp
+auto secret = client.browser_client_secret("chat", "https://app.example.com", 900); // expires_in 60..3600, default 600
+// Hand secret.value and secret.expires_at to the page; mint a new one before it expires.
+```
+
+In C: `gw_browser_client_secret(client, model, origin, expires_in, user,
+options, &secret, &error)` (`expires_in` 0 and `user` NULL send neither)
+gives a `gw_browser_secret` with `gw_browser_secret_value`, `_expires_at`
+(Unix seconds), `_model`, `_origin` and `_request_id`; free it with
+`gw_browser_secret_free`, which wipes the value. `origin` is the page's
+origin exactly as its browser sends it (`https://app.example.com`,
+`http://localhost:5173`: no path or trailing slash); the secret works only
+from there and only for `model`. A NULL `origin` (in C++, `std::nullopt`)
+sends none and mints a server's secret, such as for Gemini Live from Node,
+where the key goes in the URL: the gateway takes it only from requests that
+carry no `Origin` header, and `gw_browser_secret_origin` returns NULL (the C++
+`origin` is unset). `user` names the end user, which the page
+cannot change. Mint from your server only: a request carrying an `Origin`
+header is refused with `browser_credential_refused`. A mint sends no
+`Idempotency-Key`. `GW_HAS_BROWSER_SECRETS` is defined by headers that
+declare these calls.
+
 ## Building
 
 ```sh
@@ -398,8 +427,8 @@ library's warnings into errors, as CI does.
   `Idempotency-Key`: a generated UUID, or the key set with
   `gw_call_options_set_idempotency_key`. A retry of the call reuses it, so
   the gateway never runs or charges the call twice. File uploads, batch
-  reads, lists, cancels and downloads, and realtime client secrets, send
-  none.
+  reads, lists, cancels and downloads, and realtime and browser client
+  secrets, send none.
 - **Retries.** The client retries automatically only when the gateway
   refused the request before reserving anything (`rate_limit_exceeded`,
   `concurrency_limit_exceeded`, `provider_circuit_open`), at most
@@ -440,7 +469,8 @@ library's warnings into errors, as CI does.
 - **Request IDs.** `gw_chat_response_request_id`,
   `gw_embedding_response_request_id`, `gw_image_response_request_id`,
   `gw_transcription_response_request_id`, `gw_speech_response_request_id`,
-  `gw_realtime_secret_request_id` and `gw_stream_request_id` give the
+  `gw_realtime_secret_request_id`, `gw_browser_secret_request_id` and
+  `gw_stream_request_id` give the
   `X-Request-Id` response header; quote it when reporting a problem.
   `gw_call_options_set_request_id` sends your own.
 - **Transport.** Only `http` and `https` are allowed, redirects are not
@@ -453,19 +483,20 @@ library's warnings into errors, as CI does.
   `gw_allocator` for the library's own memory (libcurl keeps its own).
 - **Secrets.** The API key is sent only in the `Authorization` header and
   is never logged. A realtime client secret is wiped when freed; hand it
-  only to the one client that opens its session.
+  only to the one client that opens its session. A browser client secret is
+  wiped when freed too.
 
 ## Tests
 
 `ctest` runs `test_c`, unit tests of the C API (the stream parser, argument
 checks, limits, timeouts, cancellation, and the files and batches requests
-as a local server receives them, and the realtime mint, URL and
-subprotocols) on a counting allocator that fails
+as a local server receives them, the realtime mint, URL and
+subprotocols, and the browser client secret mint) on a counting allocator that fails
 any test that leaks, and `conformance`, which serves every case of
 `clients/conformance` from a local server through the C++ wrapper and
 checks the requests this client sends and the results it returns. The
-conformance cases cover chat, streams, embeddings, image generation, audio and realtime client
-secrets; files and batches
+conformance cases cover chat, streams, embeddings, image generation, audio, and realtime and
+browser client secrets; files and batches
 have none yet in any client.
 
 This library is not published; build it from this directory.

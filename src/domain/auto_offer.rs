@@ -571,6 +571,9 @@ pub fn plan(input: &PlanInput<'_>) -> Result<Plan, &'static str> {
                     // Structured output is left for an admin to set: which
                     // models take it is no simple rule (D-040).
                     structured_output: false,
+                    // Likewise reasoning efforts: which levels a model takes
+                    // differs by model and provider (D-041).
+                    reasoning_efforts: Vec::new(),
                     image_options: Vec::new(),
                     // Audio in chat only for models known to hear it
                     // (D-038).
@@ -996,6 +999,7 @@ mod tests {
 
     fn base() -> CatalogManifest {
         CatalogManifest {
+            mcp_servers: Vec::new(),
             release: ReleaseManifest {
                 version: "base".into(),
             },

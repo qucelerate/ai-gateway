@@ -223,7 +223,7 @@ Commands:
   agents list | get ID | create --name N --role ROLE [--description D] | delete ID
   tokens create AGENT --name N [--expires-in-days D] [--service-account-id SA] | revoke AGENT TOKEN
   service-accounts list | get ID | create --name N | delete ID
-  keys list SA | get SA KEY | create SA --scopes inference,embeddings[,catalog-read] [--expires-at TIME]
+  keys list SA | get SA KEY | create SA --scopes inference,embeddings[,catalog-read][,mcp] [--expires-at TIME]
        | rotate SA KEY | revoke SA KEY
   end-users settings SA | configure SA --currency C [--requirement optional|required]
        [--default-plan P] | plans SA | plan-set SA PLAN --allowance MINOR
@@ -923,8 +923,9 @@ fn wire_scope(scope: &str) -> Result<&'static str, String> {
         "embeddings" => Ok("Embeddings"),
         "catalogread" => Ok("CatalogRead"),
         "adminread" => Ok("AdminRead"),
+        "mcp" => Ok("Mcp"),
         _ => Err(format!(
-            "unknown scope `{scope}`; expected inference, embeddings, catalog-read or admin-read"
+            "unknown scope `{scope}`; expected inference, embeddings, catalog-read, admin-read or mcp"
         )),
     }
 }

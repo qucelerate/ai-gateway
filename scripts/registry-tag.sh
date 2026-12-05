@@ -88,8 +88,18 @@ case "$command" in
       fi
       curl -fsS -o /dev/null -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
         --data-binary "@$work/manifest" "$api/$tag"
-      [ "$(digest_of "$tag")" = "$digest" ] ||
-        { echo "registry-tag.sh: $image:$tag does not point at $digest after the push" >&2; exit 1; }
+      # GHCR can answer a HEAD with the tag's previous digest for a few
+      # seconds after the push (seen on a moved `latest`): check again
+      # before calling it a failure.
+      for attempt in 1 2 3 4 5 6; do
+        now=$(digest_of "$tag")
+        [ "$now" = "$digest" ] && break
+        if [ "$attempt" -eq 6 ]; then
+          echo "registry-tag.sh: $image:$tag does not point at $digest after the push (it points at ${now:-nothing})" >&2
+          exit 1
+        fi
+        sleep 5
+      done
       echo "$image:$tag -> $digest${current:+ (was $current)}"
     done
     ;;

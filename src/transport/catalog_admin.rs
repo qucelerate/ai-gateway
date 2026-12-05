@@ -136,11 +136,22 @@ pub fn router(
     credentials: ProviderCredentialStore,
     cipher: Option<CredentialCipher>,
 ) -> Router {
-    let writes = Arc::new(CatalogWriteService::new(
-        admin.clone(),
-        store.clone(),
-        cipher,
-    ));
+    router_with_mcp(auth, admin, crypto, store, credentials, cipher, None)
+}
+
+/// [`router`], checking MCP servers' URLs against the egress guard when a
+/// release is created or activated (D-043).
+pub fn router_with_mcp(
+    auth: AuthStore,
+    admin: AdminStore,
+    crypto: Option<AuthCrypto>,
+    store: CatalogAdminStore,
+    credentials: ProviderCredentialStore,
+    cipher: Option<CredentialCipher>,
+    mcp: Option<crate::application::mcp::McpGateway>,
+) -> Router {
+    let writes =
+        Arc::new(CatalogWriteService::new(admin.clone(), store.clone(), cipher).with_mcp(mcp));
     let overrides = PriceOverrideStore::new(store.pool().clone());
     let service = Arc::new(CatalogAdminService::new(
         admin,

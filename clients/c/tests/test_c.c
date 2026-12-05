@@ -689,6 +689,28 @@ static void test_tools(void) {
 
 /* ----------------------------------------------------- structured output */
 
+static void test_reasoning_effort(void) {
+    gw_chat_request *request = gw_chat_request_new("m");
+    CHECK(gw_chat_request_add_message(request, "user", "Think it through.") == GW_OK);
+    char *json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && !strstr(json, "reasoning_effort")); /* unset: left out */
+    free(json);
+    CHECK(gw_chat_request_set_reasoning_effort(NULL, "low") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_reasoning_effort(request, "HIGH") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_reasoning_effort(request, "extreme") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_reasoning_effort(request, "") == GW_E_CONFIG);
+    CHECK(gw_chat_request_set_reasoning_effort(request, "low") == GW_OK);
+    CHECK(gw_chat_request_set_reasoning_effort(request, "xhigh") == GW_OK); /* replaces */
+    json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && strstr(json, "\"reasoning_effort\":\"xhigh\"") && !strstr(json, "\"low\""));
+    free(json);
+    CHECK(gw_chat_request_set_reasoning_effort(request, NULL) == GW_OK); /* clears */
+    json = yyjson_mut_write(request->doc, 0, NULL);
+    CHECK(json && !strstr(json, "reasoning_effort"));
+    free(json);
+    gw_chat_request_free(request);
+}
+
 static void test_response_format(void) {
     gw_chat_request *request = gw_chat_request_new("m");
     CHECK(gw_chat_request_add_message(request, "user", "Name a colour.") == GW_OK);
@@ -1608,6 +1630,117 @@ static void test_realtime(void) {
     CHECK(gw_realtime_secret_model(NULL) == NULL && gw_realtime_secret_request_id(NULL) == NULL);
 }
 
+/* -------------------------------------------------------------- browser */
+
+static void test_browser(void) {
+    char url[64];
+    char *reply = reply_with("{\"value\":\"gwbs_abc\",\"expires_at\":1796155800,\"model\":\"chat\","
+                             "\"origin\":\"https://app.example.com\",\"extra\":1}");
+    captured mint = serve_capture(reply);
+    gw_client *client = client_for(url_of(&mint.s, url, sizeof url), 20000);
+    gw_call_options *options = gw_call_options_new();
+    CHECK(gw_call_options_set_idempotency_key(options, "ignored") == GW_OK);
+    gw_browser_secret *secret = NULL;
+    gw_error *error = NULL;
+    CHECK(gw_browser_client_secret(client, "chat", "https://app.example.com", 900, "user-42", options, &secret,
+                                   &error) == GW_OK);
+    CHECK(error == NULL && secret != NULL);
+    CHECK(strcmp(gw_browser_secret_value(secret), "gwbs_abc") == 0);
+    CHECK(gw_browser_secret_expires_at(secret) == 1796155800);
+    CHECK(strcmp(gw_browser_secret_model(secret), "chat") == 0);
+    CHECK(strcmp(gw_browser_secret_origin(secret), "https://app.example.com") == 0);
+    CHECK(strcmp(gw_browser_secret_request_id(secret), "req-1") == 0);
+    gw_browser_secret_free(secret);
+    size_t length = 0;
+    char *request = captured_request(&mint, &length);
+    CHECK(strncmp(request, "POST /api/inference/v1/client_secrets HTTP/1.1\r\n", 48) == 0);
+    CHECK(!has_header(request, "Idempotency-Key"));
+    CHECK(!has_header(request, "Origin"));
+    CHECK(strstr(request, "\r\nAuthorization: Bearer gw_test\r\n") != NULL);
+    CHECK(strstr(request, "\r\n\r\n{\"model\":\"chat\",\"origin\":\"https://app.example.com\",\"expires_in\":900,"
+                          "\"user\":\"user-42\"}") != NULL);
+    free(request);
+    free(reply);
+    gw_client_free(client);
+
+    /* Only the fields given are sent. */
+    reply = reply_with("{\"value\":\"gwbs_x\",\"expires_at\":1,\"model\":\"chat\",\"origin\":\"http://localhost:5173\"}");
+    captured bare = serve_capture(reply);
+    client = client_for(url_of(&bare.s, url, sizeof url), 20000);
+    CHECK(gw_browser_client_secret(client, "chat", "http://localhost:5173", 0, NULL, NULL, &secret, NULL) == GW_OK);
+    gw_browser_secret_free(secret);
+    request = captured_request(&bare, &length);
+    CHECK(strstr(request, "\r\n\r\n{\"model\":\"chat\",\"origin\":\"http://localhost:5173\"}") != NULL);
+    free(request);
+    free(reply);
+    gw_client_free(client);
+
+    /* No origin: a server's secret; none is sent and a null origin reads as NULL. */
+    reply = reply_with("{\"value\":\"gwbs_s\",\"expires_at\":1,\"model\":\"chat\",\"origin\":null}");
+    captured server_secret = serve_capture(reply);
+    client = client_for(url_of(&server_secret.s, url, sizeof url), 20000);
+    CHECK(gw_browser_client_secret(client, "chat", NULL, 300, NULL, NULL, &secret, NULL) == GW_OK && secret);
+    CHECK(strcmp(gw_browser_secret_value(secret), "gwbs_s") == 0);
+    CHECK(gw_browser_secret_origin(secret) == NULL);
+    gw_browser_secret_free(secret);
+    request = captured_request(&server_secret, &length);
+    CHECK(strstr(request, "\r\n\r\n{\"model\":\"chat\",\"expires_in\":300}") != NULL);
+    free(request);
+    free(reply);
+    gw_client_free(client);
+
+    /* A body off the contract is a decode error. */
+    reply = reply_with("{\"value\":\"gwbs_x\",\"expires_at\":1,\"model\":\"chat\"}");
+    server odd = serve(reply, strlen(reply), 0, 0);
+    client = client_for(url_of(&odd, url, sizeof url), 20000);
+    CHECK(gw_browser_client_secret(client, "chat", "https://app.example.com", 0, NULL, NULL, &secret, &error) ==
+              GW_E_DECODE &&
+          !secret);
+    CHECK(error && strstr(gw_error_message(error), "origin"));
+    gw_error_free(error);
+    gw_client_free(client);
+    server_close(&odd);
+    free(reply);
+
+    /* A refusal is a problem. */
+    const char problem[] = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,"
+                           "\"code\":\"browser_credential_refused\",\"request_id\":\"req-3\"}";
+    char refused[512];
+    snprintf(refused, sizeof refused,
+             "HTTP/1.1 403 Forbidden\r\nContent-Type: application/problem+json\r\n"
+             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(problem), problem);
+    captured failed = serve_capture(refused);
+    client = client_for(url_of(&failed.s, url, sizeof url), 20000);
+    CHECK(gw_browser_client_secret(client, "chat", "https://app.example.com", 0, NULL, NULL, &secret, &error) ==
+              GW_E_PROBLEM &&
+          !secret);
+    CHECK(error && gw_error_http_status(error) == 403);
+    CHECK(error && strcmp(gw_error_code(error), "browser_credential_refused") == 0);
+    CHECK(error && strcmp(gw_error_request_id(error), "req-3") == 0);
+    gw_error_free(error);
+    free(captured_request(&failed, &length));
+    gw_client_free(client);
+
+    /* Arguments. */
+    client = client_for("https://gateway.example.com", 1000);
+    CHECK(gw_browser_client_secret(client, NULL, "https://a.example", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG &&
+          !secret);
+    CHECK(gw_browser_client_secret(client, "", "https://a.example", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+    CHECK(gw_browser_client_secret(client, "chat", "", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+    CHECK(gw_browser_client_secret(client, "chat", "https://a.example", -1, NULL, NULL, &secret, NULL) ==
+          GW_E_CONFIG);
+    CHECK(gw_browser_client_secret(NULL, "chat", "https://a.example", 0, NULL, NULL, &secret, NULL) == GW_E_CONFIG);
+    CHECK(gw_browser_client_secret(client, "chat", "https://a.example", 0, NULL, NULL, NULL, NULL) == GW_E_CONFIG);
+    gw_client_free(client);
+
+    gw_call_options_free(options);
+    gw_browser_secret_free(NULL);
+    CHECK(gw_browser_secret_value(NULL) == NULL && gw_browser_secret_expires_at(NULL) == 0);
+    CHECK(gw_browser_secret_model(NULL) == NULL && gw_browser_secret_origin(NULL) == NULL);
+    CHECK(gw_browser_secret_request_id(NULL) == NULL);
+}
+
 int main(void) {
     gw_allocator counting = {count_malloc, count_realloc, count_free, NULL};
     if (gw_global_init(&counting) != GW_OK) {
@@ -1627,6 +1760,7 @@ int main(void) {
         {"body_limits", test_body_limits},
         {"tools", test_tools},
         {"response_format", test_response_format},
+        {"reasoning_effort", test_reasoning_effort},
         {"content_parts", test_content_parts},
         {"images", test_images},
         {"audio_part", test_audio_part},
@@ -1635,6 +1769,7 @@ int main(void) {
         {"files", test_files},
         {"batches", test_batches},
         {"realtime", test_realtime},
+        {"browser", test_browser},
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = failures;

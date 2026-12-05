@@ -333,7 +333,7 @@ const TOOLS: &[Tool] = &[
             required(
                 "scopes",
                 Kind::List,
-                "inference, embeddings, catalog-read, admin-read.",
+                "inference, embeddings, catalog-read, admin-read, mcp.",
             ),
             optional(
                 "expires_at",

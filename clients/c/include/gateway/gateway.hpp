@@ -1,6 +1,6 @@
 // gateway.hpp: a header-only C++17 wrapper over the C client (gateway.h):
 // chat, streams, embeddings, image generation, audio, batch files and
-// batches, and realtime client secrets.
+// batches, realtime client secrets and browser client secrets.
 //
 // It copies everything into standard types (std::string, std::vector,
 // std::optional, std::variant), so no C++ type crosses the library boundary
@@ -273,6 +273,13 @@ struct ChatRequest {
     std::optional<bool> parallel_tool_calls = std::nullopt;
     /** Ask for a JSON reply matching a schema; unset sends no response_format. */
     std::optional<JsonSchemaFormat> response_format = std::nullopt;
+    /**
+     * How hard a reasoning model thinks (D-041): "none", "minimal", "low",
+     * "medium", "high", "xhigh" or "max"; unset sends none, the provider's
+     * default. An alias whose route does not take the level refuses it
+     * (reasoning_effort_unsupported).
+     */
+    std::optional<std::string> reasoning_effort = std::nullopt;
 };
 
 struct EmbeddingRequest {
@@ -671,6 +678,21 @@ struct RealtimeSecret {
     std::string request_id;
 };
 
+// ----------------------------------------------------------------- browser
+
+/** A browser client secret (D-042): a web page at `origin` sends it as its key. */
+struct BrowserSecret {
+    /** gwbs_...: hand it to the page, which calls the Gemini API endpoints with it. */
+    std::string value;
+    /** When it expires, in Unix seconds. */
+    std::int64_t expires_at = 0;
+    /** The model alias it is bound to. */
+    std::string model;
+    /** The origin it may be sent from; unset for a server's secret. */
+    std::optional<std::string> origin;
+    std::string request_id;
+};
+
 // ------------------------------------------------------------------ client
 
 struct ClientOptions {
@@ -981,6 +1003,36 @@ public:
     }
 
     /**
+     * Mint a browser client secret a web page at `origin` (exactly as its
+     * browser sends it, e.g. "https://app.example.com") sends as its key to
+     * call `model` through the Gemini API endpoints (expires_in 60 to 3600
+     * seconds; unset, the gateway's 600). Call it from your server; it sends
+     * no Idempotency-Key. With `origin` unset (not sent), the secret is a
+     * server's secret, for Gemini Live from Node where the key goes in the
+     * URL, taken only from requests with no Origin header.
+     */
+    BrowserSecret browser_client_secret(const std::string &model, const std::optional<std::string> &origin,
+                                        std::optional<int> expires_in = std::nullopt,
+                                        const std::optional<std::string> &user = std::nullopt,
+                                        const CallOptions &options = {}) {
+        if (expires_in && *expires_in <= 0) {
+            detail::check(GW_E_CONFIG);
+        }
+        auto c_options = call_options(options);
+        gw_browser_secret *raw = nullptr;
+        gw_error *error = nullptr;
+        gw_status status =
+            gw_browser_client_secret(client_.get(), model.c_str(), origin ? origin->c_str() : nullptr,
+                                     expires_in.value_or(0),
+                                     user ? user->c_str() : nullptr, c_options.get(), &raw, &error);
+        detail::check(status, error);
+        detail::Owned<gw_browser_secret, gw_browser_secret_free> secret(raw);
+        return BrowserSecret{detail::str(gw_browser_secret_value(raw)), gw_browser_secret_expires_at(raw),
+                             detail::str(gw_browser_secret_model(raw)), detail::opt(gw_browser_secret_origin(raw)),
+                             detail::str(gw_browser_secret_request_id(raw))};
+    }
+
+    /**
      * The realtime WebSocket URL for `model` (wss:// or ws://). Connect with
      * `Authorization: Bearer <your API key>`, or with realtime_subprotocols.
      */
@@ -1069,6 +1121,9 @@ private:
             if (format.strict) {
                 detail::check(gw_chat_request_set_response_format_strict(out.get(), *format.strict));
             }
+        }
+        if (request.reasoning_effort) {
+            detail::check(gw_chat_request_set_reasoning_effort(out.get(), request.reasoning_effort->c_str()));
         }
         if (request.temperature) {
             detail::check(gw_chat_request_set_temperature(out.get(), *request.temperature));

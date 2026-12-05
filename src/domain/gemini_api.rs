@@ -18,9 +18,9 @@ use super::inference::{
     ChatChoice, ChatResponse, ChatStreamEvent, EmbeddingResponse, FinishReason, Usage,
 };
 use super::public_request::{
-    ChatBody, EmbeddingBody, FunctionType, PublicContent, PublicFunction, PublicFunctionCall,
-    PublicFunctionName, PublicMessage, PublicNamedToolChoice, PublicTool, PublicToolCall,
-    PublicToolChoice,
+    ChatBody, EmbeddingBody, FunctionType, ImageGenerationBody, PublicContent, PublicFunction,
+    PublicFunctionCall, PublicFunctionName, PublicMessage, PublicNamedToolChoice, PublicTool,
+    PublicToolCall, PublicToolChoice,
 };
 
 /// What joins a call's id to the thought signature Gemini gave with it, as
@@ -47,15 +47,12 @@ const GENERATION_FIELDS: &[&str] = &[
     "responseSchema",
     "responseJsonSchema",
     "_responseJsonSchema",
+    "thinkingConfig",
 ];
 
-/// Why a field of `generationConfig` is refused, where it is one Google
-/// documents.
+/// Why a field of `generationConfig` is refused.
 fn unsupported_generation_field(name: &str) -> String {
-    match name {
-        "thinkingConfig" => "generationConfig.thinkingConfig is not supported: the gateway does not pass thinking settings to the model yet".to_owned(),
-        _ => format!("generationConfig.{name} is not supported by the gateway"),
-    }
+    format!("generationConfig.{name} is not supported by the gateway")
 }
 
 /// `body`, a `GenerateContentRequest`, as the chat request it asks for on
@@ -103,6 +100,7 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
         temperature,
         max_tokens,
         response_format,
+        reasoning_effort,
     } = match body.remove("generationConfig") {
         None | Some(Value::Null) => Generation::default(),
         Some(value) => generation_config(value)?,
@@ -124,6 +122,7 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
         tool_choice,
         parallel_tool_calls: None,
         response_format,
+        reasoning_effort,
     })
 }
 
@@ -132,7 +131,7 @@ pub fn model_name(name: &str) -> &str {
     name.strip_prefix("models/").unwrap_or(name)
 }
 
-fn system_text(system: Value) -> Result<String, Invalid> {
+pub(crate) fn system_text(system: Value) -> Result<String, Invalid> {
     match system {
         Value::String(text) => Ok(text),
         Value::Object(mut content) => {
@@ -471,7 +470,7 @@ fn model_message(
     Ok(())
 }
 
-fn tools(value: Value) -> Result<Vec<PublicTool>, Invalid> {
+pub(crate) fn tools(value: Value) -> Result<Vec<PublicTool>, Invalid> {
     let Value::Array(entries) = value else {
         return Err(invalid("tools must be an array"));
     };
@@ -668,6 +667,61 @@ struct Generation {
     /// OpenAI's `response_format` for a JSON answer held to a schema
     /// (D-040).
     response_format: Option<Value>,
+    /// The gateway's `reasoning_effort`, from `thinkingConfig.thinkingLevel`
+    /// (D-041).
+    reasoning_effort: Option<Value>,
+}
+
+/// Reads `thinkingConfig` (D-041): `thinkingLevel` is the gateway's
+/// reasoning effort, in lower case whatever case Google's clients send it
+/// in. A thinking budget in tokens has no form on every provider, and
+/// thoughts are not returned, so `thinkingBudget` and `includeThoughts:
+/// true` are refused by name.
+fn thinking_config(value: Value) -> Result<Option<Value>, Invalid> {
+    let Value::Object(mut config) = value else {
+        return Err(invalid("generationConfig.thinkingConfig must be an object"));
+    };
+    if config
+        .remove("thinkingBudget")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(invalid(
+            "generationConfig.thinkingConfig.thinkingBudget is not supported: use thinkingLevel",
+        ));
+    }
+    match config.remove("includeThoughts") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => {
+            return Err(invalid(
+                "generationConfig.thinkingConfig.includeThoughts is not supported: the gateway does not return thoughts",
+            ));
+        }
+    }
+    let level = match config.remove("thinkingLevel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(level)) => match level.to_ascii_lowercase().as_str() {
+            "thinking_level_unspecified" => None,
+            level @ ("minimal" | "low" | "medium" | "high" | "xhigh") => {
+                Some(Value::String(level.to_owned()))
+            }
+            _ => {
+                return Err(invalid(
+                    "generationConfig.thinkingConfig.thinkingLevel must be MINIMAL, LOW, MEDIUM, HIGH or XHIGH",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(invalid(
+                "generationConfig.thinkingConfig.thinkingLevel must be a string",
+            ));
+        }
+    };
+    if let Some(field) = config.keys().next() {
+        return Err(invalid(format!(
+            "generationConfig.thinkingConfig.{field} is not supported by the gateway"
+        )));
+    }
+    Ok(level)
 }
 
 fn generation_config(value: Value) -> Result<Generation, Invalid> {
@@ -770,14 +824,19 @@ fn generation_config(value: Value) -> Result<Generation, Invalid> {
             }) => {}
         Some(_) => {
             return Err(invalid(
-                "generationConfig.responseModalities may ask for TEXT only: generate images and speech with the gateway's images and audio APIs",
+                "generationConfig.responseModalities may ask for TEXT here: images come from generateContent, speech from the gateway's audio API",
             ));
         }
     }
+    let reasoning_effort = match config.remove("thinkingConfig") {
+        None | Some(Value::Null) => None,
+        Some(value) => thinking_config(value)?,
+    };
     Ok(Generation {
         temperature,
         max_tokens,
         response_format,
+        reasoning_effort,
     })
 }
 
@@ -891,6 +950,183 @@ fn candidate(choice: &ChatChoice) -> Value {
 pub fn generate_response(response: &ChatResponse, model: &str, response_id: &str) -> Value {
     let mut body = json!({
         "candidates": response.choices().iter().map(candidate).collect::<Vec<_>>(),
+        "modelVersion": model,
+        "responseId": response_id,
+    });
+    if let Some(usage) = response.usage() {
+        body["usageMetadata"] = usage_metadata(&usage.usage());
+    }
+    body
+}
+
+/// Whether `body`, a `GenerateContentRequest`, asks for images: its
+/// `generationConfig.responseModalities` names `IMAGE` (either case).
+pub fn asks_for_images(body: &Value) -> bool {
+    body.pointer("/generationConfig/responseModalities")
+        .and_then(Value::as_array)
+        .is_some_and(|modalities| {
+            modalities
+                .iter()
+                .any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("image")))
+        })
+}
+
+/// The fields of `generationConfig` an image request may hold.
+const IMAGE_GENERATION_FIELDS: &[&str] = &["responseModalities", "imageConfig", "candidateCount"];
+
+/// `body`, a `GenerateContentRequest` asking for images, as the image
+/// generation request (D-037) it asks for on alias `model`: one user turn
+/// of text is the prompt; `imageConfig.aspectRatio` is the size (a route
+/// option of that ratio, `16:9` or `1536x1024` alike) and
+/// `imageConfig.imageSize` the quality (`1K`, `2K`, `4K`), each the route's
+/// default when absent; `candidateCount` the number of images. Everything a
+/// prompt could not carry (a conversation, an image to edit, a system
+/// instruction, tools, sampling) is refused by name.
+pub fn image_body(model: &str, body: Value) -> Result<ImageGenerationBody, Invalid> {
+    let Value::Object(mut body) = body else {
+        return Err(invalid("the request body must be a JSON object"));
+    };
+    if let Some(named) = body.remove("model") {
+        if named.as_str().map(model_name) != Some(model) {
+            return Err(invalid(
+                "model in the body must match the model in the path",
+            ));
+        }
+    }
+    let contents = match body.remove("contents") {
+        Some(Value::Array(contents)) => contents,
+        Some(Value::Object(content)) => vec![Value::Object(content)],
+        _ => return Err(invalid("contents must be a non-empty array of Content")),
+    };
+    let [content] = contents.as_slice() else {
+        return Err(invalid(
+            "an image request takes one user turn: the gateway generates images from a prompt, not a conversation",
+        ));
+    };
+    if let Some(name) = content.as_object().and_then(|content| {
+        content
+            .keys()
+            .find(|name| !matches!(name.as_str(), "role" | "parts"))
+    }) {
+        return Err(invalid(format!(
+            "contents[0].{name} is not supported on an image request"
+        )));
+    }
+    if content
+        .get("role")
+        .is_some_and(|role| !role.is_null() && role.as_str() != Some("user"))
+    {
+        return Err(invalid("an image request's turn must be the user's"));
+    }
+    let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+        return Err(invalid("contents[0].parts must be an array of Part"));
+    };
+    let mut prompt = Vec::new();
+    for part in parts {
+        match part.get("text").and_then(Value::as_str) {
+            Some(text) if part.as_object().is_some_and(|part| part.len() == 1) => prompt.push(text),
+            _ => {
+                return Err(invalid(
+                    "an image request's parts must be text: the gateway does not edit images",
+                ));
+            }
+        }
+    }
+    let config = match body.remove("generationConfig") {
+        Some(Value::Object(config)) => config,
+        _ => return Err(invalid("generationConfig must be an object")),
+    };
+    if let Some(name) = body.keys().next() {
+        return Err(invalid(format!(
+            "{name} is not supported on an image request"
+        )));
+    }
+    if let Some(name) = config
+        .keys()
+        .find(|name| !IMAGE_GENERATION_FIELDS.contains(&name.as_str()))
+    {
+        return Err(invalid(format!(
+            "generationConfig.{name} is not supported on an image request"
+        )));
+    }
+    if let Some(Value::Array(modalities)) = config.get("responseModalities") {
+        if modalities.iter().any(|m| {
+            !m.as_str()
+                .is_some_and(|m| m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("text"))
+        }) {
+            return Err(invalid(
+                "generationConfig.responseModalities may ask for TEXT and IMAGE only",
+            ));
+        }
+    }
+    let n = match config.get("candidateCount") {
+        None | Some(Value::Null) => None,
+        Some(count) => Some(count.as_u64().ok_or_else(|| {
+            invalid("generationConfig.candidateCount must be a positive integer")
+        })?),
+    };
+    let (mut size, mut quality) = (None, None);
+    match config.get("imageConfig") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(image)) => {
+            for (name, value) in image {
+                let text = || {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid(format!("imageConfig.{name} must be a string")))
+                };
+                match name.as_str() {
+                    "aspectRatio" => size = Some(text()?),
+                    "imageSize" => quality = Some(text()?),
+                    _ => {
+                        return Err(invalid(format!(
+                            "generationConfig.imageConfig.{name} is not supported by the gateway"
+                        )));
+                    }
+                }
+            }
+        }
+        Some(_) => return Err(invalid("generationConfig.imageConfig must be an object")),
+    }
+    Ok(ImageGenerationBody {
+        model: model.to_owned(),
+        prompt: prompt.join("\n"),
+        n,
+        size,
+        quality,
+        output_format: None,
+        user: None,
+    })
+}
+
+/// Generated images as a `GenerateContentResponse`: one candidate per
+/// image, its `inlineData` part the image, under the alias the client
+/// asked for.
+pub fn image_response(
+    response: &super::inference::ImageGenerationResponse,
+    model: &str,
+    response_id: &str,
+) -> Value {
+    let candidates: Vec<Value> = response
+        .images()
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let mime = image
+                .media_type()
+                .map_or("image/png", super::media::ImageMediaType::as_str);
+            json!({
+                "index": index,
+                "content": {"role": "model", "parts": [
+                    {"inlineData": {"mimeType": mime, "data": image.b64_json()}}
+                ]},
+                "finishReason": "STOP",
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "candidates": candidates,
         "modelVersion": model,
         "responseId": response_id,
     });

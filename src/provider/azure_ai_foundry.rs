@@ -2084,4 +2084,35 @@ mod tests {
         assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
         assert!(body.get("parallel_tool_calls").is_none());
     }
+
+    #[test]
+    fn reasoning_effort_goes_on_the_wire_only_when_asked() {
+        use crate::domain::inference::{ChatMessage, ChatRole, ReasoningEffort};
+        let plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            ..Default::default()
+        };
+        let without = serde_json::to_value(ChatWireRequest::from_domain(
+            &context(),
+            &plain,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(without.get("reasoning_effort").is_none());
+        let asking = ChatRequest {
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            ..plain
+        };
+        let mut with = serde_json::to_value(ChatWireRequest::from_domain(
+            &context(),
+            &asking,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(with["reasoning_effort"], "medium");
+        with.as_object_mut().unwrap().remove("reasoning_effort");
+        assert_eq!(with, without);
+    }
 }

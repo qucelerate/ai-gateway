@@ -74,7 +74,7 @@ fn invalid(detail: &'static str, path: &str, id: &str) -> Response {
 
 /// A refusal before the upgrade: `realtime_unsupported` for an alias with
 /// no realtime route, otherwise as any inference request's.
-fn refusal(error: InferenceFacadeError, path: &str, id: &str) -> Response {
+pub(crate) fn refusal(error: InferenceFacadeError, path: &str, id: &str) -> Response {
     match error {
         InferenceFacadeError::UnknownModel => problem(
             StatusCode::NOT_FOUND,
@@ -86,7 +86,7 @@ fn refusal(error: InferenceFacadeError, path: &str, id: &str) -> Response {
     }
 }
 
-fn valid_alias(alias: &str) -> bool {
+pub(crate) fn valid_alias(alias: &str) -> bool {
     !alias.trim().is_empty() && alias.chars().count() <= MAX_MODEL_ALIAS_CHARS
 }
 

@@ -41,6 +41,9 @@ OPERATIONS = {
     "realtime_client_secret": (
         "/api/inference/v1/realtime/client_secrets", "RealtimeClientSecretRequest", "RealtimeClientSecret"
     ),
+    "browser_client_secret": (
+        "/api/inference/v1/client_secrets", "BrowserClientSecretRequest", "BrowserClientSecret"
+    ),
 }
 # Speech's usage headers (D-038) and the Usage field each one carries.
 USAGE_HEADERS = {
@@ -52,7 +55,7 @@ USAGE_HEADERS = {
     "x-gateway-usage-completeness": "completeness",
 }
 # Operations that take no Idempotency-Key: a retry only mints another secret.
-KEYLESS = {"realtime_client_secret"}
+KEYLESS = {"realtime_client_secret", "browser_client_secret"}
 CASE_KEYS = {"name", "description", "operation", "client", "call", "expect_request", "responses", "expect"}
 EXPECT_KEYS = {"attempts", "same_idempotency_key", "sleeps", "result", "events", "error"}
 ERROR_KINDS = {"problem", "http", "stream", "protocol"}

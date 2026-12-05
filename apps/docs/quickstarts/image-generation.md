@@ -19,7 +19,7 @@ The images come back inline, base64 in `data[].b64_json`; the gateway never retu
 ## Options
 
 - `n`: how many images, 1 to 4 (default 1). DALL·E 3 and Gemini's image models make one per request.
-- `size` and `quality`: one of the combinations the model name offers, in its provider's terms: `1024x1024` and `high` for OpenAI, an aspect ratio such as `16:9` and `1K` or `2K` for Google. Leave either out for the model name's default. A combination not every deployment behind the model name offers is refused with `422 image_options_unsupported`; your administrator can tell you which it offers.
+- `size` and `quality`: one of the combinations the model name offers, in its provider's terms: `1024x1024` and `high` for OpenAI, an aspect ratio such as `16:9` and `1K` or `2K` for Google. Leave either out for the model name's default. A size written as an aspect ratio also matches an option in pixels of that ratio (`3:2` matches `1536x1024`); a size in pixels matches only itself. A combination not every deployment behind the model name offers is refused with `422 image_options_unsupported`; your administrator can tell you which it offers.
 - `output_format`: `png` (default), `jpeg` or `webp`, where the model writes it; otherwise `422 image_options_unsupported`.
 - `user`: an ID for the end user, as on chat.
 

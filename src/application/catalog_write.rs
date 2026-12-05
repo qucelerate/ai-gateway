@@ -31,8 +31,9 @@ use crate::domain::{
     catalog::{CatalogError, CatalogManifest, ProviderFamily},
     catalog_admin::CatalogReleaseSummary,
     credentials::{
-        CredentialBinding, CredentialCipher, CredentialError, ProviderCredentialMetadata,
-        ProviderSecret, ProviderSecretInput, validate_adapter_instance_key,
+        CredentialBinding, CredentialCipher, CredentialError, MCP_CREDENTIAL_FAMILY,
+        ProviderCredentialMetadata, ProviderSecret, ProviderSecretInput, mcp_secret,
+        validate_adapter_instance_key,
     },
     identity::{OrganizationId, UserAccountId},
     price_override::{
@@ -134,6 +135,10 @@ pub struct CatalogWriteService {
     admin: AdminStore,
     catalog: CatalogAdminStore,
     cipher: Option<CredentialCipher>,
+    /// Checks MCP servers' URLs against the egress guard when a release is
+    /// created or activated (D-043). Absent, the check is left to every
+    /// connection, which makes it anyway.
+    mcp: Option<crate::application::mcp::McpGateway>,
 }
 
 impl CatalogWriteService {
@@ -146,7 +151,44 @@ impl CatalogWriteService {
             admin,
             catalog,
             cipher,
+            mcp: None,
         }
+    }
+
+    pub fn with_mcp(mut self, mcp: Option<crate::application::mcp::McpGateway>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    /// Refuses MCP servers whose URLs the egress guard refuses now (D-009),
+    /// once the actor may write the catalog, so nobody else makes the
+    /// gateway resolve names.
+    async fn check_mcp_destinations(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        servers: &[crate::domain::mcp::McpServerManifest],
+    ) -> Result<(), CatalogWriteError> {
+        let Some(mcp) = &self.mcp else {
+            return Ok(());
+        };
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let context = self
+            .admin
+            .authorization_context(actor, organization_id)
+            .await
+            .map_err(map_admin_error)?;
+        if !context.allows(
+            AdminPermission::CatalogWrite,
+            AdminScope::Organization(organization_id),
+        ) {
+            return Err(CatalogWriteError::Forbidden);
+        }
+        mcp.check_manifest(servers)
+            .await
+            .map_err(CatalogWriteError::InvalidManifest)
     }
 
     /// Store a sealed, inactive release. An identical manifest (same
@@ -160,6 +202,8 @@ impl CatalogWriteService {
         request_id: Uuid,
     ) -> Result<MutationOutcome<CatalogReleaseSummary>, CatalogWriteError> {
         let (manifest, digest) = CatalogManifest::parse(manifest).map_err(manifest_error)?;
+        self.check_mcp_destinations(actor, organization_id, &manifest.mcp_servers)
+            .await?;
         let digest_hex = digest.to_string();
         let target_id = deterministic_target_id(&[
             "catalog_release",
@@ -243,6 +287,25 @@ impl CatalogWriteService {
         idempotency_key: AdminIdempotencyKey,
         request_id: Uuid,
     ) -> Result<MutationOutcome<Activation>, CatalogWriteError> {
+        if let Some(mcp) = &self.mcp {
+            // A server whose name now resolves somewhere the guard refuses
+            // is not activated; the connection checks again anyway.
+            let servers = mcp
+                .store()
+                .servers_in_release(organization_id, release_id)
+                .await?
+                .into_iter()
+                .map(|row| crate::domain::mcp::McpServerManifest {
+                    auth: row.auth().unwrap_or(crate::domain::mcp::McpAuth::None),
+                    name: row.name,
+                    url: row.url,
+                    header_name: row.header_name,
+                    credential: row.credential,
+                })
+                .collect::<Vec<_>>();
+            self.check_mcp_destinations(actor, organization_id, &servers)
+                .await?;
+        }
         let request = AdminMutationRequest {
             actor_id: actor,
             organization_id,
@@ -404,19 +467,33 @@ impl CatalogWriteService {
                 )
                 .await?
                 .ok_or(CatalogWriteError::ProviderAccountNotFound)?;
-                let family = ProviderFamily::from_str(&family_name).map_err(|_| {
-                    CatalogWriteError::Store("unknown stored provider family".into())
-                })?;
-                let secret = ProviderSecret::for_family(family, input).map_err(credential_error)?;
-                let binding = CredentialBinding {
-                    organization_id,
-                    adapter_instance_key,
-                    family,
+                let (sealed, principal_digest) = if family_name == MCP_CREDENTIAL_FAMILY {
+                    // An MCP server's secret (D-043): sealed under its own
+                    // associated data, acting as no cloud principal.
+                    let secret = mcp_secret(input).map_err(credential_error)?;
+                    let sealed = cipher
+                        .seal_mcp_secret(organization_id, adapter_instance_key, &secret)
+                        .map_err(credential_error)?;
+                    (sealed, None)
+                } else {
+                    let family = ProviderFamily::from_str(&family_name).map_err(|_| {
+                        CatalogWriteError::Store("unknown stored provider family".into())
+                    })?;
+                    let secret =
+                        ProviderSecret::for_family(family, input).map_err(credential_error)?;
+                    let binding = CredentialBinding {
+                        organization_id,
+                        adapter_instance_key,
+                        family,
+                    };
+                    let sealed = cipher.seal(binding, &secret).map_err(credential_error)?;
+                    // The principal is recorded only by digest; the inference
+                    // path refuses it until an operator binds it.
+                    (
+                        sealed,
+                        secret.cloud_principal().map(|principal| principal.digest()),
+                    )
                 };
-                let sealed = cipher.seal(binding, &secret).map_err(credential_error)?;
-                // The principal is recorded only by digest; the inference
-                // path refuses it until an operator binds it.
-                let principal_digest = secret.cloud_principal().map(|principal| principal.digest());
                 let created = ProviderCredentialStore::upsert(
                     tx,
                     organization_id,

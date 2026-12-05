@@ -1,0 +1,26 @@
+# Runs the published, signed release images instead of building them here:
+#
+#   docker compose -f compose.yaml -f compose.release.yaml --profile app up -d
+#
+# scripts/quickstart.sh does this for you. GATEWAY_VERSION picks a release
+# (for example 2026.12.2); it defaults to `latest`. The images are built for
+# linux/amd64 only (hence `platform`): elsewhere Docker runs them under
+# emulation, which must be installed, or build them
+# natively with compose.yaml alone (`docker compose --profile app up --build -d`).
+services:
+  migrate:
+    build: !reset null
+    image: ghcr.io/qucelerate/ai-gateway:${GATEWAY_VERSION:-latest}
+    platform: linux/amd64
+    pull_policy: missing
+
+  gateway:
+    image: ghcr.io/qucelerate/ai-gateway:${GATEWAY_VERSION:-latest}
+    platform: linux/amd64
+    pull_policy: missing
+
+  admin:
+    build: !reset null
+    image: ghcr.io/qucelerate/ai-gateway-admin:${GATEWAY_VERSION:-latest}
+    platform: linux/amd64
+    pull_policy: missing

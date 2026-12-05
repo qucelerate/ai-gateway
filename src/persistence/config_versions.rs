@@ -164,6 +164,9 @@ pub struct DocumentCapability {
     /// Absent (false) unless set (D-040).
     #[serde(default)]
     pub structured_output: bool,
+    /// Absent (empty) unless set (D-041).
+    #[serde(default)]
+    pub reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// Absent (empty) unless set (D-037).
     #[serde(default)]
     pub image_options: Vec<crate::domain::catalog::ImageOption>,
@@ -193,7 +196,41 @@ pub struct DocumentOverride {
     pub created_at: DateTime<Utc>,
 }
 
+/// An alias and one operation it serves, as a model listing shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServedAlias {
+    pub(crate) alias: String,
+    pub(crate) operation: String,
+    /// The route's output cap: the tightest of its deployments' (D-023).
+    pub(crate) max_output_tokens: i64,
+}
+
 impl ConfigDocument {
+    /// Every alias and operation the organization serves at `now`: those
+    /// with at least one deployment its routing policy permits, sorted by
+    /// alias, then operation.
+    pub(crate) fn served_aliases(&self, now: DateTime<Utc>) -> Vec<ServedAlias> {
+        let mut pairs: Vec<(&str, &str)> = self
+            .routes
+            .iter()
+            .map(|route| (route.alias.as_str(), route.operation.as_str()))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+            .into_iter()
+            .filter_map(|(alias, operation)| {
+                let candidates = self.candidates(alias, operation, now);
+                let permitted = candidates.iter().find(|candidate| candidate.permitted)?;
+                Some(ServedAlias {
+                    alias: alias.to_owned(),
+                    operation: operation.to_owned(),
+                    max_output_tokens: permitted.row.max_output_tokens,
+                })
+            })
+            .collect()
+    }
+
     /// The route for `alias` and `operation` at `now`: of its deployments,
     /// the first of the lowest priority with the highest weight. Inference
     /// picks among [`Self::candidates`] by weight and health instead; this
@@ -275,6 +312,15 @@ impl ConfigDocument {
             let images = rows().all(|row| row.images);
             // And structured output (D-040).
             let structured_output = rows().all(|row| row.structured_output);
+            // And each reasoning effort (D-041): only those every
+            // deployment lists.
+            let reasoning_efforts: Vec<_> = candidates[0]
+                .row
+                .reasoning_efforts
+                .iter()
+                .copied()
+                .filter(|effort| rows().all(|row| row.reasoning_efforts.contains(effort)))
+                .collect();
             // And audio (D-038).
             let audio_input = rows().all(|row| row.audio_input);
             // A realtime session lasts no longer than any deployment allows,
@@ -316,6 +362,7 @@ impl ConfigDocument {
                 row.tools = tools;
                 row.images = images;
                 row.structured_output = structured_output;
+                row.reasoning_efforts = reasoning_efforts.clone();
                 row.audio_input = audio_input;
                 if row.operation == CatalogOperation::Realtime.as_str() {
                     row.realtime = realtime;
@@ -442,6 +489,7 @@ impl ConfigDocument {
             tools: capability.tools,
             images: capability.images,
             structured_output: capability.structured_output,
+            reasoning_efforts: capability.reasoning_efforts.clone(),
             image_options: capability.image_options.clone(),
             image_prices: price.image_prices.clone(),
             audio_input: capability.audio_input,
@@ -1120,6 +1168,29 @@ mod tests {
                 "{policy}"
             );
         }
+    }
+
+    /// A model listing shows an alias only while the routing policy permits
+    /// one of its deployments.
+    #[test]
+    fn served_aliases_leave_out_what_the_policy_forbids() {
+        let mut doc = document(json!([]));
+        let now = at("2026-11-14T00:00:00Z");
+        let served = doc.served_aliases(now);
+        assert_eq!(
+            served
+                .iter()
+                .map(|alias| (alias.alias.as_str(), alias.operation.as_str()))
+                .collect::<Vec<_>>(),
+            [("chat", "chat")]
+        );
+        assert_eq!(
+            served[0].max_output_tokens,
+            doc.candidates("chat", "chat", now)[0].row.max_output_tokens
+        );
+        doc.routing_policy =
+            Some(serde_json::from_value(json!({"providers": ["bedrock"]})).unwrap());
+        assert!(doc.served_aliases(now).is_empty());
     }
 
     fn price_override(id: u128, from: &str, until: Option<&str>, created: &str) -> Value {

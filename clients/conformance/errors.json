@@ -55,7 +55,7 @@
       "status": 400,
       "reserved": false,
       "retry": "fix",
-      "description": "The body is not valid JSON."
+      "description": "The body is not valid JSON, or does not fit the endpoint's schema: an unknown or missing field, a wrong type, or a value outside its bounds."
     },
     {
       "code": "request_body_unprocessable",
@@ -345,6 +345,28 @@
       "description": "The request asks for structured output (a json_schema response_format), and the model alias's route does not take it."
     },
     {
+      "code": "reasoning_effort_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request's reasoning_effort is not one of none, minimal, low, medium, high, xhigh or max."
+    },
+    {
+      "code": "reasoning_effort_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request asks for a reasoning_effort that not every deployment the model alias routes to is set to take."
+    },
+
+    {
+      "code": "browser_credential_refused",
+      "status": 403,
+      "reserved": false,
+      "retry": "fix",
+      "description": "A request from a web page (it carries an Origin header) used a gateway API key, or a browser client secret minted for another model alias or another origin."
+    },
+    {
       "code": "image_options_unsupported",
       "status": 422,
       "reserved": false,
@@ -399,6 +421,48 @@
       "reserved": false,
       "retry": "fix",
       "description": "A realtime request breaks the gateway's rules: a session request that is not a WebSocket upgrade or names no model, or a client secret request whose model or expires_in is out of bounds; the detail says which. Nothing was held."
+    },
+    {
+      "code": "mcp_server_not_found",
+      "status": 404,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The organization's catalog (the release this gateway serves) has no MCP server of the name in /api/mcp/v1/{server}. Nothing was sent to any server."
+    },
+    {
+      "code": "mcp_session_required",
+      "status": 400,
+      "reserved": false,
+      "retry": "fix",
+      "description": "An MCP request other than initialize came without the Mcp-Session-Id header. Send initialize first and use the session id the gateway returns."
+    },
+    {
+      "code": "mcp_session_not_found",
+      "status": 404,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The Mcp-Session-Id is unknown, ended (by DELETE or because the server ended its own), expired after sitting idle, or belongs to another API key. Start a new session with initialize."
+    },
+    {
+      "code": "mcp_request_invalid",
+      "status": 400,
+      "reserved": false,
+      "retry": "fix",
+      "description": "An MCP request body that is not one JSON-RPC 2.0 message, such as a batch or a response to nothing; the detail says which. Nothing was sent to the server."
+    },
+    {
+      "code": "mcp_server_unavailable",
+      "status": 502,
+      "reserved": false,
+      "retry": "new_key",
+      "description": "The MCP server could not be used before a session existed: the egress guard refuses its address, its credential is not set, it could not be reached, or it answered with an error status. The detail says which."
+    },
+    {
+      "code": "mcp_server_timeout",
+      "status": 504,
+      "reserved": false,
+      "retry": "none",
+      "description": "The MCP server did not answer within the gateway's timeout. It may have done the work."
     }
   ]
 }

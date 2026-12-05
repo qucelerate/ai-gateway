@@ -9,7 +9,8 @@
 // `application/problem+json` shape and always include a request id.
 //
 // Wire-format note: API-key `scopes` use the shared `ApiKeyScope` serde
-// vocabulary (`"Inference"`, `"Embeddings"`, `"CatalogRead"`, `"AdminRead"`),
+// vocabulary (`"Inference"`, `"Embeddings"`, `"CatalogRead"`, `"AdminRead"`,
+// `"Mcp"`),
 // because the create/rotate request and response DTOs are the foundation
 // `ApiKeyMutationRequest`/`ApiKeyOperationResponse` types. Persisted scope
 // strings remain the lowercase `as_str()` vocabulary used by verification.

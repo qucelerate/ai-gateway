@@ -434,7 +434,7 @@ impl BatchProvider for StagedBedrock<'_> {
         _tag: BatchTag,
         line: u32,
         _endpoint: BatchEndpoint,
-        _model: &str,
+        model: &str,
         request: &LineRequest,
     ) -> Result<String, ProviderError> {
         let LineRequest::Chat(request) = request else {
@@ -442,7 +442,7 @@ impl BatchProvider for StagedBedrock<'_> {
                 ProviderErrorCategory::UnsupportedFeature,
             ));
         };
-        let body = self.adapter.request_body(request)?;
+        let body = self.adapter.model_request_body(model, request)?;
         serde_json::to_string(&json!({
             "recordId": record_id(line),
             "modelInput": body,

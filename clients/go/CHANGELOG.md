@@ -9,6 +9,26 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.3
+
+### Added
+
+- Reasoning effort (D-041): `ChatRequest.ReasoningEffort` (a `ReasoningEffort` string, left out
+  when empty) says how hard a reasoning model thinks, on `Chat` and `ChatStream`; the constants
+  `ReasoningEffortNone` to `ReasoningEffortMax` name the levels. Refusals come as a
+  `*ProblemError` with `reasoning_effort_invalid` or `reasoning_effort_unsupported`.
+- Browser apps (D-042): `Client.BrowserClientSecret(ctx, BrowserClientSecretRequest{Model,
+  Origin, ExpiresIn, User})` mints a browser client secret (`POST
+  /api/inference/v1/client_secrets`) that a web page at `Origin` sends as its key, with Google's
+  `@google/genai` SDK against the gateway's Gemini API endpoints, to call `Model`. It returns a
+  `*BrowserClientSecret` (`Value`, `ExpiresAt` in Unix seconds, `Model`, `Origin`,
+  `RequestID`), which formats `Value` redacted. Call it from your server: it sends no
+  `Idempotency-Key` (`WithIdempotencyKey` has no effect), is retried on the same codes as every
+  call, and is refused with `browser_credential_refused` when it carries an `Origin` header. A
+  bad `Origin` or `ExpiresIn` (60 to 3600) is `invalid_request_body`.
+  An empty `Origin` is left out: the secret is then a server's secret (Gemini Live from Node, key
+  in the URL), taken only from requests with no `Origin` header, and its `Origin` is empty.
+
 ## 2026.12.2
 
 ### Added

@@ -9,9 +9,9 @@ import httpx
 from . import _base
 from ._errors import DecodeError, TransportError
 from ._types import (
-    Batch, BatchList, ChatResponse, EmbeddingResponse, FileObject, ImageGenerationResponse, MessageLike,
-    RealtimeClientSecret, ResponseFormatLike, SpeechResponse, StreamEvent, ToolChoice, ToolLike,
-    TranscriptionResponse,
+    Batch, BatchList, BrowserClientSecret, ChatResponse, EmbeddingResponse, FileObject, ImageGenerationResponse,
+    MessageLike, ReasoningEffort, RealtimeClientSecret, ResponseFormatLike, SpeechResponse, StreamEvent, ToolChoice,
+    ToolLike, TranscriptionResponse,
 )
 
 
@@ -75,14 +75,18 @@ class Client:
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
         response_format: Optional[ResponseFormatLike] = None,
+        reasoning_effort: Optional[ReasoningEffort] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> ChatResponse:
         """Create a chat completion. Messages are `Message`s or dicts with
         ``role`` and ``content``. `response_format` (a `JsonSchemaFormat` or
-        its wire dict) asks for a JSON reply matching a schema (D-040)."""
+        its wire dict) asks for a JSON reply matching a schema (D-040);
+        `reasoning_effort` (``"none"`` to ``"max"``) says how hard a reasoning
+        model thinks (D-041)."""
         body = _base.chat_body(
             model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+            reasoning_effort,
         )
         response, content = self._send(_base.CHAT_PATH, body, idempotency_key, request_id, stream=False)
         return _decode(ChatResponse.from_dict, response, content)
@@ -183,6 +187,7 @@ class Client:
         tool_choice: Optional[ToolChoice] = None,
         parallel_tool_calls: Optional[bool] = None,
         response_format: Optional[ResponseFormatLike] = None,
+        reasoning_effort: Optional[ReasoningEffort] = None,
         idempotency_key: Optional[str] = None,
         request_id: Optional[str] = None,
     ) -> "ChatStream":
@@ -191,6 +196,7 @@ class Client:
         as a context manager, or iterate it to the end, to close it."""
         body = _base.chat_body(
             model, messages, temperature, max_tokens, tools, tool_choice, parallel_tool_calls, response_format,
+            reasoning_effort,
         )
         response, _ = self._send(_base.STREAM_PATH, body, idempotency_key, request_id, stream=True)
         return ChatStream(response)
@@ -215,6 +221,38 @@ class Client:
             json=_base.realtime_secret_body(model, expires_in, user),
         )
         return _decode(RealtimeClientSecret.from_dict, response, body)
+
+    def browser_client_secret(
+        self,
+        model: str,
+        origin: Optional[str] = None,
+        *,
+        expires_in: Optional[int] = None,
+        user: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> BrowserClientSecret:
+        """Mint a browser client secret (D-042): a web page at `origin` (as
+        its browser sends it, e.g. ``https://app.example.com`` or
+        ``http://localhost:5173``) sends it as its key to call the alias
+        `model` through the Gemini API's endpoints, so the page never holds
+        a gateway key. Call it from your server: a request carrying an
+        ``Origin`` header is refused (``browser_credential_refused``).
+        `expires_in` is 60 to 3600 seconds (None: the gateway's 600); `user`
+        names the end user (D-028), which the page cannot change. Takes no
+        Idempotency-Key: it is retried only when the gateway refused it
+        before doing anything, and a retried mint only makes another secret.
+        A bad origin or `expires_in` raises ProblemError
+        ``invalid_request_body``; an alias the key cannot call,
+        ``model_unavailable``.
+
+        With `origin` None (left out), the secret is a server's secret, for
+        Gemini Live from Node (the key goes in the URL): the gateway takes it
+        only from requests that carry no ``Origin`` header."""
+        response, body = self._plain(
+            "POST", _base.BROWSER_CLIENT_SECRETS_PATH, None, request_id, write=False,
+            json=_base.browser_secret_body(model, origin, expires_in, user),
+        )
+        return _decode(BrowserClientSecret.from_dict, response, body)
 
     def realtime_url(self, model: str) -> str:
         """The realtime session's WebSocket URL for the alias `model`: the

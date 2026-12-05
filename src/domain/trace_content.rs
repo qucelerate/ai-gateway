@@ -229,6 +229,9 @@ pub struct TracedRequest {
     /// The schema the client asked the answer to follow (D-040).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<crate::domain::inference::JsonSchemaFormat>,
+    /// The reasoning effort the client asked for (D-041).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<crate::domain::inference::ReasoningEffort>,
 }
 
 impl From<&ChatRequest> for TracedRequest {
@@ -249,6 +252,7 @@ impl From<&ChatRequest> for TracedRequest {
             tool_choice: request.tool_choice.clone(),
             parallel_tool_calls: request.parallel_tool_calls,
             response_format: request.response_format.clone(),
+            reasoning_effort: request.reasoning_effort,
         }
     }
 }

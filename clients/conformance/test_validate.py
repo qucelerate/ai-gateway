@@ -163,6 +163,23 @@ class RealtimeClientSecret(unittest.TestCase):
         mutated["expect"]["result"]["value"] = "gwrt_other"
         self.assert_rejected(mutated)
 
+    def test_a_browser_mint_takes_a_valid_origin_and_no_key(self) -> None:
+        # An origin may be left out (case 42), but one given is an origin.
+        mutated = case("39")
+        mutated["call"]["body"]["origin"] = "http://"
+        mutated["expect_request"]["body"]["origin"] = "http://"
+        self.assert_rejected(mutated)
+        mutated = case("40")
+        mutated["call"]["body"]["expires_in"] = 3601
+        mutated["expect_request"]["body"]["expires_in"] = 3601
+        self.assert_rejected(mutated)
+        mutated = case("39")
+        del mutated["responses"][0]["json"]["origin"]
+        self.assert_rejected(mutated)
+        mutated = case("40")
+        mutated["expect_request"]["absent_headers"] = []
+        self.assert_rejected(mutated)
+
     def test_realtime_unsupported_is_a_404(self) -> None:
         mutated = case("38")
         mutated["responses"][0]["status"] = 400

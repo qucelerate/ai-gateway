@@ -876,6 +876,22 @@ impl EndUserStore {
         Self { pool }
     }
 
+    /// Whether `service_account_id`'s end user setting requires every
+    /// request to name its end user (`Gateway-End-User`).
+    pub(crate) async fn requires_end_user(
+        &self,
+        service_account_id: uuid::Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let requirement: Option<String> = sqlx::query_scalar(
+            "SELECT requirement FROM gateway.end_user_setting WHERE service_account_id = $1",
+        )
+        .bind(service_account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(requirement.as_deref().and_then(EndUserRequirement::parse)
+            == Some(EndUserRequirement::Required))
+    }
+
     pub(crate) async fn connection(
         &self,
     ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, sqlx::Error> {

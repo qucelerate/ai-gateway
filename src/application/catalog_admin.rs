@@ -636,6 +636,60 @@ mod tests {
         );
     }
 
+    /// Every field a deployment's capability always carries is documented
+    /// and required in the contract, so a new capability flag can't ship
+    /// undocumented (as `structured_output` once did).
+    #[test]
+    fn openapi_capability_documents_every_field() {
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../../openapi/admin-catalog-v1.json")).unwrap();
+        let schema = &contract["components"]["schemas"]["Capability"];
+        let view = crate::domain::catalog_admin::CapabilityView {
+            id: uuid::Uuid::nil(),
+            max_input_bytes: 1,
+            max_output_tokens: 1,
+            max_tokens_per_byte: 1,
+            tokenizer: "t".into(),
+            reservation_ttl_seconds: 1,
+            chat_input_count_mode: "estimate".into(),
+            reasoning_allowance_tokens: 0,
+            tools: false,
+            images: false,
+            structured_output: false,
+            reasoning_efforts: Vec::new(),
+            image_options: Vec::new(),
+            audio_input: false,
+            realtime: None,
+        };
+        let serialized = serde_json::to_value(&view).unwrap();
+        let mut always: Vec<&str> = serialized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        always.sort_unstable();
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(always, required);
+        for field in [
+            "reasoning_efforts",
+            "image_options",
+            "audio_input",
+            "realtime",
+        ] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "{field} undocumented"
+            );
+        }
+    }
+
     #[test]
     fn openapi_contract_documents_every_route() {
         let contract: serde_json::Value =
@@ -677,6 +731,10 @@ mod tests {
             crate::application::price_adoption::ROUTE_PRICE_HOLDS,
             crate::application::price_adoption::ROUTE_PRICE_HOLD_DISMISS,
             crate::application::routing_policy::ROUTE_ROUTING_POLICY,
+            crate::application::mcp::ROUTE_MCP_SERVERS,
+            crate::application::mcp::ROUTE_MCP_TOOLS,
+            crate::application::mcp::ROUTE_MCP_DISCOVER,
+            crate::application::mcp::ROUTE_MCP_APPROVE,
         ];
         routes.sort_unstable();
         assert_eq!(documented, routes);

@@ -765,6 +765,10 @@ fn message_params(model: &str, request: &ChatRequest) -> Result<Value, ProviderE
             "schema": super::tools::closed_objects(&format.schema),
         }});
     }
+    // Reasoning effort (D-041) beside any format, in the same object.
+    if let Some(effort) = super::tools::claude_effort(request)? {
+        body["output_config"]["effort"] = json!(effort);
+    }
     Ok(body)
 }
 
@@ -2442,6 +2446,38 @@ mod tests {
     use crate::provider::tools::tool_conversation;
 
     #[test]
+    fn reasoning_effort_maps_to_output_config_effort_beside_a_format() {
+        use crate::domain::inference::ReasoningEffort;
+        let mut request = crate::provider::tools::tool_conversation();
+        request.reasoning_effort = Some(ReasoningEffort::High);
+        let body = message_params("claude-x", &request).unwrap();
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+        // With structured output, both in the one object.
+        let mut structured = crate::provider::tools::structured_request();
+        structured.reasoning_effort = Some(ReasoningEffort::Max);
+        let body = message_params("claude-x", &structured).unwrap();
+        assert_eq!(
+            body["output_config"],
+            json!({"effort": "max", "format": {"type": "json_schema",
+                   "schema": crate::provider::tools::structured_schema()}})
+        );
+        // Claude has no none or minimal level: refused, never sent.
+        for effort in [ReasoningEffort::None, ReasoningEffort::Minimal] {
+            request.reasoning_effort = Some(effort);
+            let error = message_params("claude-x", &request).unwrap_err();
+            assert_eq!(error.category(), ProviderErrorCategory::UnsupportedFeature);
+        }
+        // Without it, the body is as before.
+        request.reasoning_effort = None;
+        assert!(
+            message_params("claude-x", &request)
+                .unwrap()
+                .get("output_config")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn structured_output_maps_to_output_config_format() {
         let mut request = crate::provider::tools::structured_request();
         let body = message_params("claude-x", &request).unwrap();
@@ -2674,7 +2710,8 @@ mod audio_tests {
             error.category(),
             crate::domain::inference::ProviderErrorCategory::UnsupportedFeature
         );
-        let error = crate::provider::bedrock::validate_batch_line(&request).unwrap_err();
+        let error = crate::provider::bedrock::validate_batch_line("anthropic.claude-x", &request)
+            .unwrap_err();
         assert!(error.was_not_sent());
         // In chat, only a Bedrock model known to hear audio takes it.
         let error = crate::provider::bedrock::validate_model_request(

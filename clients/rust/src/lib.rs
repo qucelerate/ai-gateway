@@ -21,12 +21,14 @@
 //! gateway refused the request before reserving anything; see
 //! [`ClientBuilder::max_retries`].
 
+mod browser;
 mod client;
 mod error;
 mod realtime;
 mod sse;
 mod types;
 
+pub use browser::BrowserClientSecret;
 pub use client::{ChatStream, Client, ClientBuilder, RequestOptions};
 pub use error::{Error, Problem};
 pub use realtime::{

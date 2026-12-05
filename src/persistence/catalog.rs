@@ -66,6 +66,9 @@ pub struct ResolvedCatalogRoute {
     /// Whether every deployment the route may reach takes structured
     /// output (D-040).
     pub structured_output: bool,
+    /// The reasoning efforts every deployment the route may reach takes
+    /// (D-041).
+    pub reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// The sizes and qualities every deployment the route may reach takes,
     /// with the largest output token bound of any (D-037); empty for other
     /// operations.
@@ -129,6 +132,9 @@ pub(crate) struct RouteRow {
     pub(crate) tools: bool,
     pub(crate) images: bool,
     pub(crate) structured_output: bool,
+    /// The reasoning efforts the capability takes (D-041), narrowed to the
+    /// route's.
+    pub(crate) reasoning_efforts: Vec<crate::domain::inference::ReasoningEffort>,
     /// The capability's image options (D-037), narrowed to the route's.
     pub(crate) image_options: Vec<crate::domain::catalog::ImageOption>,
     /// The catalog's per-image prices (D-037); an override never sets them.
@@ -339,6 +345,7 @@ pub(crate) fn route_from_row(row: RouteRow) -> Result<ResolvedCatalogRoute, Cata
         tools: row.tools,
         images: row.images,
         structured_output: row.structured_output,
+        reasoning_efforts: row.reasoning_efforts,
         image_options: row.image_options,
         image_prices: row.image_prices,
         audio_input: row.audio_input,
@@ -421,7 +428,7 @@ pub(crate) async fn insert_release(
                 reservation_ttl_seconds,
                 count_mode,
             ) = capability.limits();
-            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools,images,image_options,audio_input,realtime_session_seconds,realtime_input_tokens,structured_output) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18,$19)")
+            sqlx::query("INSERT INTO gateway.catalog_capability (id,organization_id,release_id,deployment_id,operation,max_input_bytes,max_output_tokens,max_tokens_per_byte,tokenizer,reservation_ttl_seconds,chat_input_count_mode,reasoning_allowance_tokens,tools,images,image_options,audio_input,realtime_session_seconds,realtime_input_tokens,structured_output,reasoning_efforts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::JSONB,$16,$17,$18,$19,$20)")
                 .bind(Uuid::new_v4()).bind(organization_id.0).bind(release_id)
                 .bind(id).bind(capability.operation())
                 .bind(i64::try_from(max_input_bytes).map_err(|_| CatalogStoreError::Graph)?)
@@ -437,6 +444,7 @@ pub(crate) async fn insert_release(
                 .bind(capability.realtime.map(|limits| i32::try_from(limits.max_session_seconds)).transpose().map_err(|_| CatalogStoreError::Graph)?)
                 .bind(capability.realtime.map(|limits| i32::try_from(limits.max_input_tokens)).transpose().map_err(|_| CatalogStoreError::Graph)?)
                 .bind(capability.structured_output)
+                .bind(capability.reasoning_efforts.iter().map(|effort| effort.as_str()).collect::<Vec<_>>())
                 .execute(&mut *conn).await?;
         }
     }
@@ -476,6 +484,13 @@ pub(crate) async fn insert_release(
             .bind(capability_id).bind(price_id)
             .bind(i32::try_from(route.weight).map_err(|_| CatalogStoreError::Graph)?)
             .bind(i32::try_from(route.priority).map_err(|_| CatalogStoreError::Graph)?)
+            .execute(&mut *conn).await?;
+    }
+    for server in &manifest.mcp_servers {
+        sqlx::query("INSERT INTO gateway.catalog_mcp_server (id,organization_id,release_id,name,url,auth,header_name,credential) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(Uuid::new_v4()).bind(organization_id.0).bind(release_id)
+            .bind(&server.name).bind(&server.url).bind(server.auth.as_str())
+            .bind(&server.header_name).bind(&server.credential)
             .execute(&mut *conn).await?;
     }
     // Seal the complete graph before publishing its release. A

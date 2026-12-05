@@ -309,6 +309,17 @@ impl RealtimeSession {
         self.session_id
     }
 
+    /// The dialect the provider speaks, which the client's events must too.
+    pub fn dialect(&self) -> Dialect {
+        self.upstream.dialect
+    }
+
+    /// How long the session has left before it reaches its longest
+    /// duration.
+    pub fn time_left(&self) -> Duration {
+        self.max_duration().saturating_sub(self.started.elapsed())
+    }
+
     /// How long the session may last.
     fn max_duration(&self) -> Duration {
         Duration::from_secs(u64::from(self.limits.max_session_seconds))

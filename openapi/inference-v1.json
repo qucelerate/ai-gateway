@@ -1378,6 +1378,112 @@
         }
       }
     },
+    "/api/inference/v1/client_secrets": {
+      "post": {
+        "operationId": "browserClientSecretsV1",
+        "description": "Mints a browser client secret (D-042): a credential a web page sends in place of a key (in `x-goog-api-key` or `Authorization: Bearer`) to call one model alias through the Gemini API's endpoints (`/api/inference/gemini/...`, Gemini Live included) from one origin only; or, minted without `origin`, a credential a server sends where only the URL carries one (Gemini Live's `?key=`), taken only from requests that carry no `Origin`. It is bound to the minting key (its budgets, limits and revocation: revoking the key ends the secret at once), its service account and the end user, and is taken on every call until it expires. Mint it on your server; a request carrying an `Origin` header is refused with `403 browser_credential_refused`. The alias must be one the key may call for chat, image generation, embeddings or realtime, which the Gemini API's endpoints serve (else `404 model_unavailable`).",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/EndUser"
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserClientSecretRequest"
+              },
+              "examples": {
+                "basic": {
+                  "summary": "A secret for one page, living ten minutes",
+                  "value": {
+                    "model": "chat",
+                    "origin": "https://app.example.com",
+                    "expires_in": 600
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The secret",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserClientSecret"
+                },
+                "examples": {
+                  "basic": {
+                    "summary": "A secret for one page",
+                    "value": {
+                      "value": "gwbs_conformance_secret_example",
+                      "expires_at": 1796155800,
+                      "model": "chat",
+                      "origin": "https://app.example.com"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem413"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem429"
+          },
+          "502": {
+            "$ref": "#/components/responses/Problem502"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Problem504"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/inference/v1/realtime": {
       "get": {
         "operationId": "realtimeV1",
@@ -1446,6 +1552,112 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/inference/v1/models": {
+      "get": {
+        "operationId": "listModelsV1",
+        "summary": "Models the key may call",
+        "description": "The aliases the key may call, in OpenAI's list shape, sorted by id: those the organization's active catalog release routes to at least one deployment its routing policy permits, for operations the key's scopes cover. A key with only the `embeddings` scope sees embedding aliases only. Nothing is held or charged, and no idempotency key is needed.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "200": {
+            "description": "The models",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inference/v1/models/{model}": {
+      "get": {
+        "operationId": "getModelV1",
+        "summary": "A model the key may call",
+        "description": "One alias from the listing; `404 model_unavailable` when the key may not call it.",
+        "security": [
+          {
+            "gatewayApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "description": "A model alias."
+          },
+          {
+            "$ref": "#/components/parameters/RequestId"
+          }
+        ],
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "200": {
+            "description": "The model",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
           }
         }
       }
@@ -1858,6 +2070,19 @@
           },
           "response_format": {
             "$ref": "#/components/schemas/ResponseFormat"
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "enum": [
+              "none",
+              "minimal",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "description": "How hard a reasoning model thinks before it answers (D-041), passed to each provider in its own form: OpenAI's `reasoning_effort`, Claude's `output_config.effort`, Gemini's `thinkingLevel`, Amazon Nova's `maxReasoningEffort`. Absent, the provider's default; nothing is sent. Any other value is refused with `reasoning_effort_invalid`. Only a model alias whose every deployment lists the level takes it; others refuse the request with `reasoning_effort_unsupported`, never drop it. Reasoning tokens are billed as the provider reports them, within the request's output bound."
           }
         }
       },
@@ -3538,6 +3763,139 @@
             }
           }
         ]
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by",
+          "operations"
+        ],
+        "description": "A model alias, in OpenAI's model shape with the gateway's `operations` and `max_output_tokens` added.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The alias, as requests name it in `model`."
+          },
+          "object": {
+            "const": "model"
+          },
+          "created": {
+            "type": "integer",
+            "const": 0,
+            "description": "OpenAI's field; always 0, since an alias has no creation time."
+          },
+          "owned_by": {
+            "const": "gateway"
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "chat",
+                "chat_batch",
+                "embeddings",
+                "embeddings_batch",
+                "image_generation",
+                "transcription",
+                "speech",
+                "realtime"
+              ]
+            },
+            "description": "What the alias serves for this key, sorted. Streaming is a mode of `chat`."
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The chat route's output cap; absent when the alias serves no chat."
+          }
+        }
+      },
+      "ModelList": {
+        "type": "object",
+        "required": [
+          "object",
+          "data"
+        ],
+        "properties": {
+          "object": {
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "BrowserClientSecretRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 8,
+            "maxLength": 512,
+            "description": "The page's origin exactly as its browser sends it in `Origin`: `https://host`, or with a port that is not the scheme's default (`http://localhost:5173`); lower case, no path or trailing slash. Leave it out (or null) for a secret a server sends, such as Gemini Live's from Node: one minted without an origin is taken only from requests that carry no `Origin`."
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "default": 600,
+            "description": "Seconds until the secret expires."
+          },
+          "user": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The end user the page's calls are for, as OpenAI's `user` field; used where `Gateway-End-User` is not sent (D-028). The page cannot change it."
+          }
+        }
+      },
+      "BrowserClientSecret": {
+        "type": "object",
+        "required": [
+          "value",
+          "expires_at",
+          "model",
+          "origin"
+        ],
+        "properties": {
+          "value": {
+            "type": "string",
+            "description": "The secret (`gwbs_...`), shown once. The page sends it as its key."
+          },
+          "expires_at": {
+            "type": "integer",
+            "description": "When the secret expires, in Unix seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model alias it is bound to."
+          },
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The origin it may be sent from; null for a server's secret, taken only from requests that carry no `Origin`."
+          }
+        }
       }
     }
   }

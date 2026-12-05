@@ -191,6 +191,21 @@ impl BedrockAdapter {
         self.base_url.join(&path).map_err(|_| internal_error())
     }
 
+    /// The Converse body for `request` to `model`: [`Self::request_body`]
+    /// with what depends on the model's family, its reasoning effort
+    /// (D-041) in `additionalModelRequestFields`.
+    pub(crate) fn model_request_body(
+        &self,
+        model: &str,
+        request: &ChatRequest,
+    ) -> Result<Value, ProviderError> {
+        let mut body = self.request_body(request)?;
+        if let Some(fields) = reasoning_fields(model, request)? {
+            body["additionalModelRequestFields"] = fields;
+        }
+        Ok(body)
+    }
+
     fn request_body(&self, request: &ChatRequest) -> Result<Value, ProviderError> {
         validate_chat_request(request)?;
         let mut messages = Vec::with_capacity(request.messages.len());
@@ -441,8 +456,8 @@ impl InferenceProviderAdapter for BedrockAdapter {
         let model = context.deployment.model().to_owned();
         let url = self.endpoint(&model, "converse")?;
         validate_model_request(&model, &request)?;
-        let body =
-            serde_json::to_vec(&self.request_body(&request)?).map_err(|_| internal_error())?;
+        let body = serde_json::to_vec(&self.model_request_body(&model, &request)?)
+            .map_err(|_| internal_error())?;
         let response = send_with_timeout(
             self.signed_request(url, body, "application/json").await?,
             self.request_timeout,
@@ -470,8 +485,8 @@ impl InferenceProviderAdapter for BedrockAdapter {
         let model = context.deployment.model().to_owned();
         let url = self.endpoint(&model, "converse-stream")?;
         validate_model_request(&model, &request)?;
-        let body =
-            serde_json::to_vec(&self.request_body(&request)?).map_err(|_| internal_error())?;
+        let body = serde_json::to_vec(&self.model_request_body(&model, &request)?)
+            .map_err(|_| internal_error())?;
         let response = send_with_timeout(
             self.signed_request(url, body, "application/vnd.amazon.eventstream")
                 .await?,
@@ -1751,15 +1766,17 @@ fn finish_reason_of(reason: &str) -> FinishReason {
     })
 }
 
-/// Whether a batch job can take `request` as a line: what `Converse` takes.
+/// Whether a batch job for `model` can take `request` as a line: what
+/// `Converse` takes, with the model's form of any reasoning effort (D-041).
 /// A batch line is a single request's check, but carries no audio: batch
 /// jobs are not where a clip is heard (D-038).
-pub(crate) fn validate_batch_line(request: &ChatRequest) -> Result<(), ProviderError> {
+pub(crate) fn validate_batch_line(model: &str, request: &ChatRequest) -> Result<(), ProviderError> {
     if request.uses_audio() {
         return Err(ProviderError::not_sent(
             ProviderErrorCategory::UnsupportedFeature,
         ));
     }
+    reasoning_fields(model, request)?;
     validate_chat_request(request)
 }
 
@@ -1781,7 +1798,48 @@ pub(crate) fn validate_model_request(
             ProviderErrorCategory::UnsupportedFeature,
         ));
     }
+    reasoning_fields(model, request)?;
     validate_chat_request(request)
+}
+
+/// Whether a Bedrock model id names a model of `vendor` whose name starts
+/// with `prefix`: `anthropic.claude-…` and its inference profiles
+/// (`us.anthropic.claude-…`), `amazon.nova-…`, by the id's dotted
+/// segments, within an ARN too.
+fn names_family(model: &str, vendor: &str, prefix: &str) -> bool {
+    model
+        .split('.')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].ends_with(vendor) && pair[1].starts_with(prefix))
+}
+
+/// The request's reasoning effort (D-041) as the model's own
+/// `additionalModelRequestFields`: Claude's native `output_config.effort`,
+/// or Nova's `reasoningConfig` with `maxReasoningEffort` (low or medium:
+/// Nova's `high` requires `maxTokens` unset, and the gateway always caps
+/// output so a request stays within what it reserved). Another model, or a
+/// level the family has no form for, is refused before anything is sent.
+fn reasoning_fields(model: &str, request: &ChatRequest) -> Result<Option<Value>, ProviderError> {
+    use crate::domain::inference::ReasoningEffort;
+    let Some(effort) = request.reasoning_effort else {
+        return Ok(None);
+    };
+    let unsupported = || ProviderError::not_sent(ProviderErrorCategory::UnsupportedFeature);
+    if names_family(model, "anthropic", "claude-") {
+        let effort = super::tools::claude_effort(request)?.ok_or_else(unsupported)?;
+        return Ok(Some(json!({"output_config": {"effort": effort}})));
+    }
+    if names_family(model, "amazon", "nova") {
+        return match effort {
+            ReasoningEffort::Low | ReasoningEffort::Medium => Ok(Some(json!({"reasoningConfig": {
+                "type": "enabled",
+                "maxReasoningEffort": effort.as_str(),
+            }}))),
+            _ => Err(unsupported()),
+        };
+    }
+    Err(unsupported())
 }
 
 fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
@@ -4409,6 +4467,85 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_maps_to_each_model_familys_request_fields() {
+        use crate::domain::inference::ReasoningEffort;
+        let request = |effort| ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Think")],
+            reasoning_effort: effort,
+            ..Default::default()
+        };
+        let body = |model: &str, effort| adapter().model_request_body(model, &request(effort));
+        // Claude, by id or inference profile: Anthropic's own field.
+        for model in [
+            "anthropic.claude-opus-4-8",
+            "us.anthropic.claude-sonnet-4-6",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-opus-4-8",
+        ] {
+            let sent = body(model, Some(ReasoningEffort::High)).unwrap();
+            assert_eq!(
+                sent["additionalModelRequestFields"],
+                json!({"output_config": {"effort": "high"}}),
+                "{model}"
+            );
+        }
+        // Nova: reasoningConfig, low and medium only (high needs no maxTokens).
+        for model in ["amazon.nova-2-lite-v1:0", "us.amazon.nova-2-lite-v1:0"] {
+            let sent = body(model, Some(ReasoningEffort::Medium)).unwrap();
+            assert_eq!(
+                sent["additionalModelRequestFields"],
+                json!({"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "medium"}}),
+                "{model}"
+            );
+            for effort in [
+                ReasoningEffort::None,
+                ReasoningEffort::Minimal,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+            ] {
+                assert_eq!(
+                    body(model, Some(effort)).unwrap_err().category(),
+                    ProviderErrorCategory::UnsupportedFeature
+                );
+            }
+        }
+        // Claude has no none or minimal; other models take no effort.
+        assert!(body("anthropic.claude-opus-4-8", Some(ReasoningEffort::Minimal)).is_err());
+        let refused = body(
+            "meta.llama4-maverick-17b-instruct-v1:0",
+            Some(ReasoningEffort::Low),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.category(),
+            ProviderErrorCategory::UnsupportedFeature
+        );
+        assert!(
+            validate_model_request(
+                "meta.llama4-maverick-17b-instruct-v1:0",
+                &request(Some(ReasoningEffort::Low))
+            )
+            .is_err()
+        );
+        // Without it, any model's body is as before.
+        for model in [
+            "anthropic.claude-opus-4-8",
+            "meta.llama4-maverick-17b-instruct-v1:0",
+        ] {
+            assert_eq!(
+                body(model, None).unwrap(),
+                adapter().request_body(&request(None)).unwrap()
+            );
+            assert!(
+                body(model, None)
+                    .unwrap()
+                    .get("additionalModelRequestFields")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn structured_output_maps_to_output_config_text_format() {
         let body = adapter()
             .request_body(&crate::provider::tools::structured_request())
@@ -4519,8 +4656,8 @@ mod tests {
             ..tool_conversation()
         };
         assert!(validate_chat_request(&serial).is_err());
-        assert!(validate_batch_line(&serial).is_err());
-        assert!(validate_batch_line(&tool_conversation()).is_ok());
+        assert!(validate_batch_line("amazon.nova-pro-v1:0", &serial).is_err());
+        assert!(validate_batch_line("amazon.nova-pro-v1:0", &tool_conversation()).is_ok());
     }
 
     #[test]

@@ -358,6 +358,53 @@ impl fmt::Debug for JsonSchemaFormat {
     }
 }
 
+/// How hard a reasoning model thinks before it answers (D-041): OpenAI's
+/// `reasoning_effort` levels, Claude's `effort` and Gemini's thinking
+/// levels under one name. Which a deployment takes is its catalog
+/// capability's `reasoning_efforts`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Every level, in order.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The level as the API names it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// The level named `name`, exactly as the API spells it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|effort| effort.as_str() == name)
+    }
+}
+
 /// Whether and which tools the model must call (D-032).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -390,6 +437,9 @@ pub struct ChatRequest {
     /// The JSON Schema the answer's text must follow (D-040).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<JsonSchemaFormat>,
+    /// How hard the model thinks (D-041); absent, the provider's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ChatRequest {
@@ -459,6 +509,7 @@ impl fmt::Debug for ChatRequest {
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
             .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }

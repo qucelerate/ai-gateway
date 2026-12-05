@@ -101,6 +101,27 @@ async fn openai_chat(State(seen): State<Seen>, Json(body): Json<Value>) -> Respo
     )
 }
 
+/// OpenAI's `images/generations`: `n` one-pixel PNGs, with token usage.
+async fn openai_images(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+    seen.0
+        .lock()
+        .unwrap()
+        .push(("images".to_owned(), body.clone()));
+    let n = body["n"].as_u64().unwrap_or(1);
+    respond(
+        "application/json",
+        json!({
+            "created": 1_764_547_200,
+            "data": (0..n).map(|_| json!({"b64_json": PIXEL})).collect::<Vec<_>>(),
+            "usage": {"input_tokens": 5, "output_tokens": 1056 * n, "total_tokens": 5 + 1056 * n},
+        })
+        .to_string(),
+    )
+}
+
+/// A one-pixel PNG.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
 async fn openai_embeddings(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
     seen.0
         .lock()
@@ -182,6 +203,7 @@ fn manifest() -> CatalogManifest {
                 let mut capability = capability(op);
                 if key == "openai-main" && *op != "embeddings" {
                     capability["structured_output"] = true.into();
+                    capability["reasoning_efforts"] = json!(["low", "high"]);
                 }
                 capability
             })
@@ -197,14 +219,32 @@ fn manifest() -> CatalogManifest {
     };
     let mut prices = Vec::new();
     let mut routes = Vec::new();
-    for (alias, deployment) in [("gpt", "gpt-chat"), ("flash", "gemini-flash")] {
+    for (alias, deployment) in [
+        ("gpt", "gpt-chat"),
+        ("flash", "gemini-flash"),
+        ("team:chat/v2", "gpt-chat"),
+    ] {
         for operation in ["chat", "chat_stream"] {
-            prices.push(price(deployment, operation));
+            // A deployment is priced once, whichever aliases route to it.
+            if alias != "team:chat/v2" {
+                prices.push(price(deployment, operation));
+            }
             routes.push(json!({"alias": alias, "operation": operation, "deployment": deployment}));
         }
     }
     prices.push(price("gpt-embed", "embeddings"));
     routes.push(json!({"alias": "embed", "operation": "embeddings", "deployment": "gpt-embed"}));
+    // `images` generates images on OpenAI, sized in pixels (D-037).
+    prices.push(price("gpt-image", "image_generation"));
+    routes.push(
+        json!({"alias": "images", "operation": "image_generation", "deployment": "gpt-image"}),
+    );
+    let mut image_capability = capability("image_generation");
+    image_capability["tools"] = false.into();
+    image_capability["image_options"] = json!([
+        {"size": "1024x1024", "quality": "medium", "output_tokens": 1056},
+        {"size": "1536x1024", "quality": "high", "output_tokens": 4160}
+    ]);
     serde_json::from_value(json!({
         "release": {"version": "gemini-api-1"},
         "providers": [
@@ -214,7 +254,9 @@ fn manifest() -> CatalogManifest {
         "deployments": [
             deployment("gpt-chat", "gpt-test", "openai-main", &["chat", "chat_stream"]),
             deployment("gemini-flash", "gemini-2.5-flash", "gemini-main", &["chat", "chat_stream"]),
-            deployment("gpt-embed", "text-embedding-test", "openai-main", &["embeddings"])
+            deployment("gpt-embed", "text-embedding-test", "openai-main", &["embeddings"]),
+            {"name": "gpt-image", "model": "gpt-image-1", "location": null,
+             "adapter_instance_key": "openai-main", "capabilities": [image_capability]}
         ],
         "prices": prices,
         "routes": routes
@@ -347,6 +389,7 @@ async fn gemini_api_requests_are_served_and_settled() {
         Router::new()
             .route("/v1/chat/completions", post(openai_chat))
             .route("/v1/embeddings", post(openai_embeddings))
+            .route("/v1/images/generations", post(openai_images))
             .with_state(openai_seen.clone()),
     )
     .await;
@@ -556,8 +599,55 @@ async fn gemini_api_requests_are_served_and_settled() {
             "required": ["name"]}}})
     );
 
+    // A thinking level reaches OpenAI as its reasoning_effort (D-041).
+    let thinking_request = json!({
+        "contents": [{"parts": [{"text": "Think it through"}]}],
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+    });
+    let (status, body) = stack
+        .json("models/gpt:generateContent", thinking_request.clone())
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, sent) = openai_seen.bodies().pop().unwrap();
+    assert_eq!(sent["reasoning_effort"], "high");
+
     // Refusals are Google's errors, and reach no provider.
     let before = openai_seen.bodies().len() + gemini_seen.bodies().len();
+    // An alias whose route does not take the level refuses it (D-041).
+    let (status, body) = stack
+        .json("models/flash:generateContent", thinking_request)
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "reasoning_effort_unsupported"
+    );
+    let (status, body) = stack
+        .json(
+            "models/gpt:generateContent",
+            json!({"contents": [{"parts": [{"text": "Hi"}]}],
+                   "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}}),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "reasoning_effort_unsupported"
+    );
+    let (status, body) = stack
+        .json(
+            "models/gpt:generateContent",
+            json!({"contents": [{"parts": [{"text": "Hi"}]}],
+                   "generationConfig": {"thinkingConfig": {"thinkingBudget": 512}}}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("thinkingBudget")
+    );
     // An alias whose route does not take structured output refuses it.
     let (status, body) = stack
         .json("models/flash:generateContent", schema_request)
@@ -601,22 +691,391 @@ async fn gemini_api_requests_are_served_and_settled() {
         "{body}"
     );
 
+    // countTokens counts as a request would be reserved (this route has
+    // no provider count, so its upper bound), and holds, charges and
+    // traces nothing.
+    let traced = outcomes(&pool, org).await.len();
+    let contents = json!([{"role": "user", "parts": [{"text": "How many tokens is this?"}]}]);
     let (status, body) = stack
-        .json("models/gpt:countTokens", json!({"contents": []}))
+        .json("models/gpt:countTokens", json!({"contents": contents}))
         .await;
-    assert_eq!(status, 501);
-    assert_eq!(body["error"]["status"], "UNIMPLEMENTED");
+    assert_eq!(status, 200, "{body}");
+    let total = body["totalTokens"].as_u64().unwrap();
+    assert!(total > 0, "{body}");
+    let (status, body) = stack
+        .json(
+            "models/gpt:countTokens",
+            json!({"generateContentRequest": {"model": "models/gpt", "contents": contents}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["totalTokens"].as_u64(), Some(total));
+    let (status, body) = stack
+        .json(
+            "models/gpt:countTokens",
+            json!({"contents": contents, "generateContentRequest": {"contents": contents}}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["status"], "INVALID_ARGUMENT");
+    // An alias that serves no chat has nothing to count against.
+    let (status, body) = stack
+        .json("models/embed:countTokens", json!({"contents": contents}))
+        .await;
+    assert_eq!(status, 404, "{body}");
+    // A prompt over the route's input cap is refused, as the request
+    // itself would be, not counted.
+    let (status, body) = stack
+        .json(
+            "models/gpt:countTokens",
+            json!({"contents": [{"role": "user", "parts": [{"text": "a".repeat(70_000)}]}]}),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "accounting_bound_exceeded"
+    );
+    assert_eq!(outcomes(&pool, org).await.len(), traced);
 
+    // The model listing: every alias the key may call through this API.
+    let get = |path: &str| {
+        stack
+            .client
+            .get(format!("{}/api/inference/gemini/v1beta/{path}", stack.base))
+            .header("x-goog-api-key", &stack.key)
+            .send()
+    };
+    let response = get("models").await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    let names: Vec<&str> = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "models/embed",
+            "models/flash",
+            "models/gpt",
+            "models/images",
+            "models/team:chat/v2"
+        ]
+    );
+    assert_eq!(
+        body["models"][3]["supportedGenerationMethods"],
+        json!(["generateContent", "streamGenerateContent"])
+    );
+    assert_eq!(
+        body["models"][2]["supportedGenerationMethods"],
+        json!(["generateContent", "streamGenerateContent", "countTokens"])
+    );
+    assert_eq!(body["models"][2]["outputTokenLimit"], 64);
+    assert_eq!(
+        body["models"][0]["supportedGenerationMethods"],
+        json!(["embedContent", "batchEmbedContents"])
+    );
+    let response = get("models/gpt").await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["name"], "models/gpt");
+    // Any alias the listing returns is found, `:` and `/` included.
+    let response = get("models/team:chat/v2").await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["name"], "models/team:chat/v2");
+    let response = get("models/nowhere").await.unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["status"], "NOT_FOUND");
+    let response = get("files").await.unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+
+    // The OpenAI-shaped listing names the same aliases, with operations.
     let response = stack
         .client
-        .get(format!("{}/api/inference/gemini/v1beta/models", stack.base))
-        .header("x-goog-api-key", &stack.key)
+        .get(format!("{}/api/inference/v1/models", stack.base))
+        .bearer_auth(&stack.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["data"][2]["id"], "gpt");
+    assert_eq!(body["data"][2]["object"], "model");
+    assert_eq!(body["data"][2]["operations"], json!(["chat"]));
+    assert_eq!(body["data"][0]["operations"], json!(["embeddings"]));
+    let response = stack
+        .client
+        .get(format!(
+            "{}/api/inference/v1/models/team:chat/v2",
+            stack.base
+        ))
+        .bearer_auth(&stack.key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let response = stack
+        .client
+        .get(format!("{}/api/inference/v1/models/nowhere", stack.base))
+        .bearer_auth(&stack.key)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 404);
+
+    // Asking for images is served by the alias's image generation route:
+    // the aspect ratio picks the option of that ratio, the images come back
+    // as inline data, settled like any request (D-037).
+    let traced = outcomes(&pool, org).await.len();
+    let images_request = json!({
+        "contents": [{"role": "user", "parts": [{"text": "A lighthouse at dusk"}]}],
+        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"],
+                             "imageConfig": {"aspectRatio": "3:2"}, "candidateCount": 2},
+    });
+    let (status, body) = stack
+        .json("models/images:generateContent", images_request.clone())
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["modelVersion"], "images");
+    assert_eq!(body["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        body["candidates"][1]["content"]["parts"],
+        json!([{"inlineData": {"mimeType": "image/png", "data": PIXEL}}])
+    );
+    assert_eq!(body["usageMetadata"]["promptTokenCount"], 5);
+    let (path, sent) = openai_seen.bodies().last().cloned().unwrap();
+    assert_eq!(path, "images");
+    assert_eq!(sent["prompt"], "A lighthouse at dusk");
+    assert_eq!(sent["size"], "1536x1024");
+    assert_eq!(sent["quality"], "high");
+    assert_eq!(sent["n"], 2);
+    // A stream carries the whole answer in one event.
+    let (status, text) = stack
+        .call(
+            "models/images:streamGenerateContent?alt=sse",
+            json!({"contents": [{"parts": [{"text": "A cat"}]}],
+                   "generationConfig": {"responseModalities": ["IMAGE"]}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(events.len(), 1, "{text}");
+    assert_eq!(
+        events[0]["candidates"][0]["content"]["parts"][0]["inlineData"]["data"],
+        PIXEL
+    );
+    assert_eq!(openai_seen.bodies().last().unwrap().1["size"], "1024x1024");
+    let settled = outcomes(&pool, org).await;
+    assert_eq!(settled.len(), traced + 2, "{settled:?}");
+    assert!(settled[traced..].iter().all(|outcome| outcome == "settled"));
+    // A ratio the route has no option of, and a conversation, are refused
+    // before anything is sent.
+    let sent = openai_seen.bodies().len();
+    let mut wide = images_request.clone();
+    wide["generationConfig"]["imageConfig"]["aspectRatio"] = "16:9".into();
+    let (status, body) = stack.json("models/images:generateContent", wide).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "image_options_unsupported"
+    );
+    let mut conversation = images_request;
+    conversation["contents"] = json!([
+        {"role": "user", "parts": [{"text": "a"}]},
+        {"role": "model", "parts": [{"text": "b"}]},
+        {"role": "user", "parts": [{"text": "c"}]}
+    ]);
+    let (status, body) = stack
+        .json("models/images:generateContent", conversation)
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["status"], "INVALID_ARGUMENT");
+    // Text from an image-only alias finds no chat route.
+    let (status, _) = stack
+        .json(
+            "models/images:generateContent",
+            json!({"contents": [{"parts": [{"text": "Hi"}]}]}),
+        )
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(openai_seen.bodies().len(), sent);
+
+    // A browser app (D-042): its server mints a client secret for one
+    // alias and the page's origin; the page calls with it, CORS allowing.
+    let page = "https://app.example.com";
+    let mint = |body: Value| {
+        stack
+            .client
+            .post(format!("{}/api/inference/v1/client_secrets", stack.base))
+            .bearer_auth(&stack.key)
+            .json(&body)
+    };
+    let response = mint(json!({"model": "gpt", "origin": page, "user": "page-user"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let minted: Value = response.json().await.unwrap();
+    let secret = minted["value"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("gwbs_"));
+    assert_eq!(minted["origin"], page);
+    // Minting refuses a bad origin, an unknown alias, and a page.
+    for (body, status) in [
+        (
+            json!({"model": "gpt", "origin": "https://app.example.com/"}),
+            400,
+        ),
+        (
+            json!({"model": "gpt", "origin": page, "expires_in": 30}),
+            400,
+        ),
+        (json!({"model": "nowhere", "origin": page}), 404),
+    ] {
+        let response = mint(body.clone()).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{body}");
+    }
+    let response = mint(json!({"model": "gpt", "origin": page}))
+        .header("origin", page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let from_page = |method: &str, credential: &str, origin: &str| {
+        stack
+            .client
+            .post(format!(
+                "{}/api/inference/gemini/v1beta/{method}",
+                stack.base
+            ))
+            .header("x-goog-api-key", credential)
+            .header("origin", origin)
+            .json(&json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}))
+    };
+    // The preflight.
+    let response = stack
+        .client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!(
+                "{}/api/inference/gemini/v1beta/models/gpt:generateContent",
+                stack.base
+            ),
+        )
+        .header("origin", page)
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "content-type,x-goog-api-key",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert_eq!(response.headers()["access-control-allow-origin"], page);
+    assert_eq!(
+        response.headers()["access-control-allow-headers"],
+        "content-type,x-goog-api-key"
+    );
+    // The page's call, settled for the secret's end user.
+    let sent = openai_seen.bodies().len();
+    let response = from_page("models/gpt:generateContent", &secret, page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], page);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["status"], "NOT_FOUND");
+    assert!(body["candidates"][0]["content"]["parts"][0]["text"].is_string());
+    let end_user: Option<Uuid> = sqlx::query_scalar(
+        "SELECT end_user_id FROM gateway.inference_trace WHERE organization_id = $1
+         ORDER BY recorded_at DESC LIMIT 1",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(end_user.is_some());
+    assert_eq!(openai_seen.bodies().len(), sent + 1);
+    // Refused, readable by the page, and sent nowhere: another origin,
+    // another alias, the gateway's key from a page, an end user header,
+    // and the listing.
+    let refusals = [
+        from_page(
+            "models/gpt:generateContent",
+            &secret,
+            "https://evil.example",
+        ),
+        from_page("models/flash:generateContent", &secret, page),
+        from_page("models/gpt:generateContent", &stack.key, page),
+        from_page("models/gpt:generateContent", &secret, page).header("gateway-end-user", "other"),
+    ];
+    for request in refusals {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+        assert!(
+            response
+                .headers()
+                .contains_key("access-control-allow-origin")
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["error"]["details"][0]["reason"], "browser_credential_refused",
+            "{body}"
+        );
+    }
+    let response = stack
+        .client
+        .get(format!("{}/api/inference/gemini/v1beta/models", stack.base))
+        .header("x-goog-api-key", &secret)
+        .header("origin", page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    assert_eq!(openai_seen.bodies().len(), sent + 1);
+
+    // A secret minted without an origin is a server's: taken from a
+    // request with no Origin, refused from any page.
+    let response = mint(json!({"model": "gpt"})).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let minted: Value = response.json().await.unwrap();
+    assert_eq!(minted["origin"], Value::Null);
+    let server_secret = minted["value"].as_str().unwrap().to_owned();
+    let response = stack
+        .client
+        .post(format!(
+            "{}/api/inference/gemini/v1beta/models/gpt:generateContent",
+            stack.base
+        ))
+        .header("x-goog-api-key", &server_secret)
+        .json(&json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(openai_seen.bodies().len(), sent + 2);
+    let response = from_page("models/gpt:generateContent", &server_secret, page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"]["details"][0]["reason"], "browser_credential_refused",
+        "{body}"
+    );
+    assert_eq!(openai_seen.bodies().len(), sent + 2);
 
     let wrong = Stack {
         base: stack.base.clone(),
@@ -632,8 +1091,25 @@ async fn gemini_api_requests_are_served_and_settled() {
     assert_eq!(status, 401);
     assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
     assert_eq!(body["error"]["details"][0]["reason"], "invalid_api_key");
+    // Only the two image requests and the page's and the server's calls
+    // that were served reached a provider.
     assert_eq!(
         openai_seen.bodies().len() + gemini_seen.bodies().len(),
-        before
+        before + 4
     );
+
+    // Revoking the key ends every secret it minted at once.
+    sqlx::query(
+        "UPDATE gateway.api_key SET status = 'revoked', revoked_at = now()
+         WHERE organization_id = $1",
+    )
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = from_page("models/gpt:generateContent", &secret, page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
 }

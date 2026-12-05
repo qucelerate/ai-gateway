@@ -504,6 +504,25 @@ impl AccountingService {
         Ok(())
     }
 
+    /// How many input tokens `request` is on this route, as a request would
+    /// be reserved (`countTokens`, Phase 18): the provider's exact count
+    /// where the route counts with the provider, otherwise the route's upper
+    /// bound. Nothing is held or charged.
+    pub(crate) async fn count_chat_input(
+        &self,
+        context: &InferenceContext,
+        request: &ChatRequest,
+    ) -> Result<u64, AccountingServiceError> {
+        self.ensure_supported(context)?;
+        // The route's input cap, as a request is held to it: a prompt the
+        // route could not take is neither counted nor sent to be counted.
+        if request_bytes(request)? > self.policy.max_input_bytes {
+            return Err(AccountingServiceError::InputBoundExceeded);
+        }
+        self.provider.validate_chat_request(context, request)?;
+        Ok(self.count_chat_input_tokens(context, request).await?.0)
+    }
+
     fn ensure_supported(&self, context: &InferenceContext) -> Result<(), AccountingServiceError> {
         if !self.provider.supports(context) {
             return Err(AccountingServiceError::Provider(ProviderError::new(
@@ -1895,6 +1914,7 @@ impl AccountingService {
         }
         frame_tools(&mut mac, request);
         frame_response_format(&mut mac, request);
+        frame_reasoning_effort(&mut mac, request);
         Ok(mac.finalize().into_bytes().into())
     }
 
@@ -2719,6 +2739,15 @@ fn frame_response_format(mac: &mut HmacSha256, request: &ChatRequest) {
     }
 }
 
+/// Frames a chat request's reasoning effort into a fingerprint, only where
+/// present, so requests without it keep their fingerprints (D-041).
+fn frame_reasoning_effort(mac: &mut HmacSha256, request: &ChatRequest) {
+    if let Some(effort) = request.reasoning_effort {
+        frame(mac, b"reasoning-effort");
+        frame(mac, effort.as_str().as_bytes());
+    }
+}
+
 /// The bytes a chat request carries: its messages, with their tool calls,
 /// its tool definitions (D-032) and its response schema (D-040). Never
 /// framing or allowances.
@@ -3182,6 +3211,32 @@ mod tests {
         assert_ne!(digest(&structured), empty);
         assert_ne!(digest(&structured), digest(&other_schema));
         assert_ne!(digest(&structured), digest(&strict));
+    }
+
+    #[test]
+    fn fingerprints_change_with_the_reasoning_effort_and_stay_put_without_it() {
+        use crate::domain::inference::ReasoningEffort;
+        let policy = AccountingPolicy::for_tests();
+        let with = |effort: Option<ReasoningEffort>| ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hello")],
+            reasoning_effort: effort,
+            ..Default::default()
+        };
+        let digest = |request: &ChatRequest| {
+            let mut mac = HmacSha256::new_from_slice(&policy.fingerprint_key).unwrap();
+            frame_reasoning_effort(&mut mac, request);
+            mac.finalize().into_bytes()
+        };
+        let empty = HmacSha256::new_from_slice(&policy.fingerprint_key)
+            .unwrap()
+            .finalize()
+            .into_bytes();
+        assert_eq!(digest(&with(None)), empty);
+        assert_ne!(digest(&with(Some(ReasoningEffort::Low))), empty);
+        assert_ne!(
+            digest(&with(Some(ReasoningEffort::Low))),
+            digest(&with(Some(ReasoningEffort::High)))
+        );
     }
 
     #[test]

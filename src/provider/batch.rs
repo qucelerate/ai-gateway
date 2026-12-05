@@ -196,24 +196,27 @@ pub(crate) fn min_job_lines(family: crate::domain::catalog::ProviderFamily) -> u
     }
 }
 
-/// Whether `family`'s batch API takes `request` as a line. Checked when a
-/// batch is created, so a line no job could send refuses the batch rather
-/// than holding up its job: Anthropic takes text conversations only, as its
-/// single endpoint does.
+/// Whether `family`'s batch API takes `request` as a line for `model`.
+/// Checked when a batch is created, so a line no job could send refuses the
+/// batch rather than holding up its job: Anthropic takes text conversations
+/// only, as its single endpoint does, and each family only the reasoning
+/// efforts it has a form for (D-041), whatever the catalog lists.
 pub(crate) fn line_supported(
     family: crate::domain::catalog::ProviderFamily,
+    model: &str,
     request: &LineRequest,
 ) -> bool {
     use crate::domain::catalog::ProviderFamily;
     match (family, request) {
         (ProviderFamily::Anthropic, LineRequest::Chat(request)) => {
             super::anthropic::validate_text_request(request).is_ok()
+                && super::tools::claude_effort(request).is_ok()
         }
         (ProviderFamily::Anthropic, LineRequest::Embeddings(_)) => false,
         // Bedrock's batch jobs run Converse, which takes text turns only;
         // its embedding models take one text per record, not a line's list.
         (ProviderFamily::Bedrock, LineRequest::Chat(request)) => {
-            super::bedrock::validate_batch_line(request).is_ok()
+            super::bedrock::validate_batch_line(model, request).is_ok()
         }
         (ProviderFamily::Gemini, LineRequest::Chat(request)) => {
             super::gemini::validate_batch_line(request).is_ok()
@@ -452,5 +455,62 @@ pub(super) mod openai_format {
             }
         }
         outcomes
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::line_supported;
+    use crate::domain::{
+        batch::LineRequest,
+        catalog::ProviderFamily,
+        inference::{ChatMessage, ChatRequest, ChatRole, ReasoningEffort},
+    };
+
+    fn chat(effort: Option<ReasoningEffort>) -> LineRequest {
+        LineRequest::Chat(ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Think")],
+            reasoning_effort: effort,
+            ..Default::default()
+        })
+    }
+
+    /// A native batch line asking for an effort its family has no form for
+    /// is refused when the batch is created, not when its job is built
+    /// (D-041), whatever the catalog lists.
+    #[test]
+    fn a_line_takes_only_an_effort_its_family_can_send() {
+        use ReasoningEffort::{High, Low, Max, Minimal, None as NoEffort};
+        let claude = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+        let nova = "us.amazon.nova-2-lite-v1:0";
+        for (family, model, effort, supported) in [
+            (ProviderFamily::Anthropic, "claude-x", Some(High), true),
+            (ProviderFamily::Anthropic, "claude-x", Some(Minimal), false),
+            (ProviderFamily::Bedrock, claude, Some(Max), true),
+            (ProviderFamily::Bedrock, claude, Some(NoEffort), false),
+            (ProviderFamily::Bedrock, nova, Some(Low), true),
+            (ProviderFamily::Bedrock, nova, Some(High), false),
+            (
+                ProviderFamily::Bedrock,
+                "meta.llama4-maverick-17b-instruct-v1:0",
+                Some(Low),
+                false,
+            ),
+            (
+                ProviderFamily::Bedrock,
+                "meta.llama4-maverick-17b-instruct-v1:0",
+                None,
+                true,
+            ),
+            (ProviderFamily::Gemini, "gemini-x", Some(High), true),
+            (ProviderFamily::Gemini, "gemini-x", Some(Max), false),
+            (ProviderFamily::OpenAi, "gpt-x", Some(Minimal), true),
+        ] {
+            assert_eq!(
+                line_supported(family, model, &chat(effort)),
+                supported,
+                "{family:?} {model} {effort:?}"
+            );
+        }
     }
 }

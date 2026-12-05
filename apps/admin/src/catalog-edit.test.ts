@@ -9,6 +9,7 @@ import {
   observedUnits,
   operationForms,
   operationProblem,
+  orderedEfforts,
   removeDeployment,
   removeProvider,
   takesToolsFlag,
@@ -108,6 +109,7 @@ describe('catalog edits', () => {
       tools: false,
       images: false,
       structuredOutput: false,
+      reasoningEfforts: [],
       audioInput: false,
       audio: { audioInput: '', audioOutput: '', perMinute: '', perMillionCharacters: '' },
     });
@@ -139,6 +141,28 @@ describe('catalog edits', () => {
     back[0].structuredOutput = false;
     const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
     expect('structured_output' in off.deployments[0].capabilities[0]).toBe(false);
+  });
+
+  it('sets reasoning efforts for chat in order, leaving the list out when empty', () => {
+    const original = operationForms(manifest(), 'gpt');
+    const forms = structuredClone(original);
+    forms[0].reasoningEfforts = ['high', 'low', 'high'];
+    const on = applied(editDeployment('gpt', original, forms, now));
+    expect(on.deployments[0].capabilities[0]).toEqual({ ...capability('chat'), reasoning_efforts: ['low', 'high'] });
+    expect(operationForms(on, 'gpt')[0].reasoningEfforts).toEqual(['low', 'high']);
+    // The same levels in another order are no change.
+    const same = structuredClone(operationForms(on, 'gpt'));
+    same[0].reasoningEfforts = ['high', 'low'];
+    expect(editDeployment('gpt', operationForms(on, 'gpt'), same, now)(on)).toEqual({ problem: 'Nothing was changed.' });
+    const back = structuredClone(operationForms(on, 'gpt'));
+    back[0].reasoningEfforts = [];
+    const off = applied(editDeployment('gpt', operationForms(on, 'gpt'), back, now));
+    expect('reasoning_efforts' in off.deployments[0].capabilities[0]).toBe(false);
+  });
+
+  it('orders reasoning efforts as requests name them', () => {
+    expect(orderedEfforts(['max', 'none', 'medium', 'none'])).toEqual(['none', 'medium', 'max']);
+    expect(orderedEfforts([])).toEqual([]);
   });
 
   it('turns tool calling on and off for chat, leaving the flag out when off', () => {

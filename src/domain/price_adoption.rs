@@ -539,6 +539,7 @@ mod tests {
 
     fn manifest(prices: Vec<PriceManifest>) -> CatalogManifest {
         CatalogManifest {
+            mcp_servers: Vec::new(),
             release: ReleaseManifest {
                 version: "before".into(),
             },
