@@ -445,7 +445,7 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
     let stack = stack(&app_url, key.clone()).await;
 
     // A server's secret (no origin), a page's, and one for another alias.
-    let server_secret = stack
+    let server_grant = stack
         .mint(json!({"model": "voice", "user": "caller"}))
         .await;
     let page_secret = stack.mint(json!({"model": "voice", "origin": PAGE})).await;
@@ -455,7 +455,7 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
     // GET is told it takes an upgrade, in Google's error shape.
     let plain = stack
         .client
-        .get(format!("{}{LIVE_PATH}?key={server_secret}", stack.base))
+        .get(format!("{}{LIVE_PATH}?key={server_grant}", stack.base))
         .send()
         .await
         .unwrap();
@@ -485,7 +485,7 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
             "browser_credential_refused",
         ),
         (
-            Some(server_secret.as_str()),
+            Some(server_grant.as_str()),
             Some(PAGE),
             403,
             "browser_credential_refused",
@@ -531,7 +531,7 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
     assert_eq!(code, 1008);
     assert!(reason.starts_with("browser_credential_refused"), "{reason}");
     // A setup field with no equivalent is refused by name.
-    let mut socket = open(&stack, LIVE_PATH, Some(&server_secret), None, None)
+    let mut socket = open(&stack, LIVE_PATH, Some(&server_grant), None, None)
         .await
         .unwrap();
     send(
@@ -565,7 +565,7 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
 
     // A server's session, with the secret in the URL as the SDK sends it.
     let before = stack.upstream.events().len();
-    let mut socket = open(&stack, LIVE_PATH, Some(&server_secret), None, None)
+    let mut socket = open(&stack, LIVE_PATH, Some(&server_grant), None, None)
         .await
         .unwrap();
     send(

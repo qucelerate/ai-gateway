@@ -760,7 +760,8 @@ pub async fn post_message(
             &id,
         );
     }
-    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+    // Parsed by the framework's JSON extractor, as every other handler's body is.
+    let Ok(axum::Json(message)) = axum::Json::<Value>::from_bytes(&body) else {
         return json_rpc(
             StatusCode::BAD_REQUEST,
             &error_response(

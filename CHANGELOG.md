@@ -17,6 +17,12 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.4] - 2026-12-06
+
+### Security
+
+- Cleared code scanning alerts 61 and 62: the MCP gateway's POST body is parsed by the framework's JSON extractor (`rust/unsafe-deserialization`), and a test no longer formats a secret-named variable into a URL (`rust/cleartext-transmission`). No behavior change.
+
 ## [2026.12.3] - 2026-12-05
 
 ### Added
@@ -510,7 +516,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...main
+[2026.12.4]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...v2026.12.4
 [2026.12.3]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.2
 [2026.12.1]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.1
