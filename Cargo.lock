@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "aes-gcm",
  "argon2",

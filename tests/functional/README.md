@@ -65,11 +65,14 @@ the published images of every version in `clients/release/gateways.txt`
 
 `readme-media.sh` retakes the console recording and screenshot at the top of
 the README: `specs/readme-media.spec.ts` sets up a tenant through the admin
-UI, sends some traffic, records the Playground and photographs the usage
-dashboard, and the script turns the captures into
-`apps/docs/public/images/console-playground.gif` and `console-usage.png`
-(it needs ffmpeg). The spec runs only when `README_MEDIA` is set, so CI's
-runs skip it. Retake them when the Playground or the dashboard changes:
+UI with an organization budget and one for its app's service account, sends
+some traffic, records a tour of the budgets, the usage dashboard and the
+traces as Chromium's own frames (a CDP screencast, so text stays sharp), and photographs the dashboard. The script turns the frames into
+`apps/docs/public/images/console-tour.gif` (1280x800) and copies
+`console-usage.png`; with `TOUR_VIDEO_DIR` set it also writes the tour there
+as `tour.mp4` and `tour.webm`, the product page's hero (it
+needs ffmpeg). The spec runs only when `README_MEDIA` is set, so CI's runs
+skip it. Retake them when those pages change:
 
 ```sh
 tests/functional/readme-media.sh               # builds the images first

@@ -32,13 +32,14 @@ Gemini or your own model servers: every team, app and API key gets one API,
 its own budget and rate limits, and a record of every request. Open source
 (MIT), written in Rust, and run on your own infrastructure.
 
-![The gateway's admin console: in the Playground, a message is sent to the model alias "haiku"; the reply shows its tokens, cost and latency, and "Continue in code" opens the same request as Python code.](apps/docs/public/images/console-playground.gif)
+![A 30-second tour of the gateway's admin console. Budgets: a $25 monthly budget for the whole organization and a $0.05 one for the app's service account, each with what it has used. The usage dashboard: 12 requests, their tokens, spend, failure rate and latency, then spend by day split by service account. Traces: the list of requests, then one request, which reserved $0.0021 before the call and settled at $0.0000376 after it.](apps/docs/public/images/console-tour.gif)
 
-<sub>The admin console's Playground: send a message, see the reply's tokens,
-cost and latency, then get the same request as code. Recorded from the real
-console by [`tests/functional/readme-media.sh`](tests/functional/readme-media.sh),
-with the test suite's stand-in Bedrock answering, so the reply just echoes
-the prompt.</sub>
+<sub>The admin console: budgets for the organization and for one app, the
+usage dashboard with spend by service account, then the trace list and one
+request, which reserved its largest possible cost before the call and
+settled at its actual cost after it. Recorded from the real console by
+[`tests/functional/readme-media.sh`](tests/functional/readme-media.sh);
+click it for full size.</sub>
 
 ## Why use it
 

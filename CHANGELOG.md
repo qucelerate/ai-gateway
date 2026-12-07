@@ -17,6 +17,19 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.7] - 2026-12-07
+
+### Changed
+
+- The README's recording tours the budgets, the usage dashboard (totals,
+  then spend by service account) and the traces (the list, then one request,
+  reserved before the call and settled after it) instead of the Playground:
+  `apps/docs/public/images/console-tour.gif`, 1280x800 and about 30 seconds,
+  retaken by `tests/functional/readme-media.sh`. The script now records
+  Chromium's own frames, so text stays sharp, sets up a budget for the app's
+  service account, and with `TOUR_VIDEO_DIR` also writes the tour as MP4
+  and WebM.
+
 ## [2026.12.6] - 2026-12-07
 
 ### Changed
@@ -588,7 +601,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...main
+[2026.12.7]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...v2026.12.7
 [2026.12.6]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...v2026.12.6
 [2026.12.5]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...v2026.12.5
 [2026.12.4]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...v2026.12.4
