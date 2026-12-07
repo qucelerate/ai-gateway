@@ -21,6 +21,21 @@
 //!   every exchange has a deadline (`GATEWAY_MCP_*`).
 //! - Every `tools/call` is recorded (without arguments or results),
 //!   counted, and traced in a span.
+//! - The server's policy (D-044), when it has one: a key whose service
+//!   account (or its team) the access does not name is refused from
+//!   `initialize` on (`403 mcp_server_not_permitted`); listings keep only the
+//!   tools it permits, and a call of any other is `tool_not_permitted`. A
+//!   call over its tool's limits per service account is refused
+//!   (`rate_limited`, `concurrency_limited`, with `retry_after_seconds`).
+//!   Every admitted call is then reserved as one request (the gateway's own
+//!   rate limits and the end user's plan count it) at its tool's price,
+//!   refused (`budget_exceeded`) when no budget can pay it; it is settled at
+//!   the price once sent, whatever came back (but a server's 404 for a
+//!   session it lost, a refusal), and released at nothing when it never was,
+//!   by the worker if not here. Its record is finished before the answer
+//!   goes back, so its place under the limits frees as it ends. Stored
+//!   limits or prices that do not read refuse every call. Its trace keeps its arguments and result where the
+//!   organization's trace policy keeps content. Nothing refused is sent.
 //!
 //! Errors before a session exists are `application/problem+json`; within one
 //! a request's failure is a JSON-RPC error to it.
@@ -44,17 +59,25 @@ use uuid::Uuid;
 use crate::{
     application::{
         AppState,
-        mcp::{Upstream, UpstreamError},
+        accounting::AccountingServiceError,
+        mcp::{CALL_GRACE, Upstream, UpstreamError},
+        trace_capture::Capture,
     },
     domain::{
+        accounting::Reservation,
         identity::{ApiKeyScope, OrganizationId, VerifiedIdentity},
+        inference::{ProviderError, ProviderErrorCategory},
         mcp::{
             Message, PROTOCOL_VERSION_HEADER, SESSION_HEADER, SseParser, ToolPolicy, codes,
             error_response,
         },
+        mcp_policy::{CallLimitKind, McpServerPolicy},
+        rate_limit::RateLimitKind,
     },
-    persistence::mcp::{
-        CallOutcome, CallRecord, McpStore, NewSession, ServerRow, SessionEnd, SessionRow,
+    persistence::{
+        AccountingStoreError,
+        mcp::{CallOutcome, CallRecord, McpStore, NewSession, ServerRow, SessionEnd, SessionRow},
+        mcp_policy::{CallFinish, breach_reason},
     },
     transport::inference::{
         ProblemCode, authenticate, end_user, problem, problem_with_detail, request_id,
@@ -285,9 +308,21 @@ fn upstream_problem(error: UpstreamError, path: &str, id: &str) -> Response {
 
 /// A `tools/call` on its way: recorded, counted and traced once, when it
 /// ends; dropped unfinished (the client left), as an upstream failure.
+///
+/// Once admitted (D-044) it has a record in flight, which the limits
+/// count, and a reservation of its price, which is settled at the price
+/// once the call was sent to its server, whatever came back, and released
+/// at nothing when it never was.
 struct ToolCall {
     store: McpStore,
+    accounting: crate::application::accounting::AccountingService,
     record: Option<CallRecord>,
+    /// The call's record, written in flight when it was admitted.
+    call_id: Option<Uuid>,
+    reservation: Option<Reservation>,
+    capture: Option<Capture>,
+    /// Whether the request may have reached the server.
+    sent: bool,
     started: Instant,
     tool_label: String,
     span: tracing::Span,
@@ -295,6 +330,7 @@ struct ToolCall {
 
 impl ToolCall {
     fn start(
+        state: &AppState,
         store: McpStore,
         identity: &VerifiedIdentity,
         session_id: Option<Uuid>,
@@ -314,6 +350,7 @@ impl ToolCall {
         );
         Self {
             store,
+            accounting: state.accounting().clone(),
             record: Some(CallRecord {
                 organization_id: identity.organization_id,
                 service_account_id: identity.service_account_id.0,
@@ -322,13 +359,16 @@ impl ToolCall {
                 end_user: identity.end_user.clone(),
                 session_id,
                 server: server.to_owned(),
-                tool: tool.chars().take(256).collect(),
+                tool: clip(tool, 256).to_owned(),
                 request_id: request_id.to_owned(),
-                started_at: Utc::now(),
                 latency_ms: 0,
                 outcome: CallOutcome::Ok,
                 error_code: None,
             }),
+            call_id: None,
+            reservation: None,
+            capture: None,
+            sent: false,
             started: Instant::now(),
             // Unapproved names are the caller's to choose: they share one
             // label, so they cannot grow the metric's series.
@@ -372,36 +412,187 @@ impl ToolCall {
         Some(record)
     }
 
-    /// Records the call in a task of its own, so neither the answer waits
-    /// on the insert nor a client that goes away mid-insert loses the row.
-    #[allow(clippy::unused_async)]
-    async fn finish(&mut self, outcome: CallOutcome, error_code: Option<String>) {
-        if let Some(record) = self.take(outcome, error_code) {
-            let store = self.store.clone();
-            tokio::spawn(async move {
-                if let Err(error) = store.record_call(&record).await {
-                    tracing::warn!(%error, "recording an MCP tool call failed");
-                }
+    /// Counts a call whose record the store already wrote as it ended (a
+    /// limit refused it).
+    fn counted(&mut self, outcome: CallOutcome, error_code: Option<String>) {
+        self.call_id = None;
+        let _ = self.take(outcome, error_code);
+    }
+
+    /// What is left to do once the call ended, taken from it once.
+    fn ending(&mut self, outcome: CallOutcome, error_code: Option<String>) -> Option<Ending> {
+        let record = self.take(outcome, error_code)?;
+        Some(Ending {
+            store: self.store.clone(),
+            accounting: self.accounting.clone(),
+            record,
+            call_id: self.call_id.take(),
+            reservation: self.reservation.take(),
+            capture: self.capture.take(),
+            sent: self.sent,
+        })
+    }
+
+    /// Ends the call: its record says how before this returns, so its place
+    /// under the limits is free by the time the client has the answer; its
+    /// reservation is settled (or released), its trace written and its
+    /// charge recorded after, in a task of its own that a client going away
+    /// cannot cut short. `response` is the server's answer, for the trace.
+    async fn finish(
+        &mut self,
+        outcome: CallOutcome,
+        error_code: Option<String>,
+        response: Option<Value>,
+    ) {
+        let Some(ending) = self.ending(outcome, error_code) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (recorded, wait) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let written = ending.record().await;
+            let _ = recorded.send(());
+            ending.settle(response, written).await;
+        });
+        let _ = wait.await;
+    }
+}
+
+impl Drop for ToolCall {
+    /// A call dropped unfinished: the client left. Without a runtime (the
+    /// process is stopping) the worker finishes it, and releases its
+    /// reservation when it was never sent.
+    fn drop(&mut self) {
+        let Some(ending) = self.ending(
+            CallOutcome::UpstreamFailure,
+            Some("client_disconnected".into()),
+        ) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let written = ending.record().await;
+                ending.settle(None, written).await;
             });
         }
     }
 }
 
-impl Drop for ToolCall {
-    fn drop(&mut self) {
-        if let Some(record) = self.take(
-            CallOutcome::UpstreamFailure,
-            Some("client_disconnected".into()),
-        ) {
-            let store = self.store.clone();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    if let Err(error) = store.record_call(&record).await {
-                        tracing::warn!(%error, "recording an MCP tool call failed");
-                    }
-                });
+/// A call that ended, still to be recorded and settled.
+struct Ending {
+    store: McpStore,
+    accounting: crate::application::accounting::AccountingService,
+    record: CallRecord,
+    call_id: Option<Uuid>,
+    reservation: Option<Reservation>,
+    capture: Option<Capture>,
+    /// Whether the call is charged: it was sent, and the server did not
+    /// refuse it.
+    sent: bool,
+}
+
+impl Ending {
+    fn finish(&self, charge: Option<(i64, String)>) -> CallFinish {
+        CallFinish {
+            outcome: self.record.outcome,
+            latency_ms: self.record.latency_ms,
+            error_code: self.record.error_code.clone(),
+            trace_id: self.reservation.as_ref().map(|r| r.trace_id.0),
+            charge,
+            // Written before the release, so a call ruled unsent after it
+            // was marked sent is released by the worker if not here.
+            sent: self.sent,
+        }
+    }
+
+    /// Writes how the call ended: an admitted call's record finished, which
+    /// frees its place under the limits, or a refused one's written whole.
+    /// Returns whether it was written.
+    async fn record(&self) -> bool {
+        let written = match self.call_id {
+            Some(id) => self.store.finish_call(id, &self.finish(None)).await.map(|matched| {
+                if !matched {
+                    tracing::warn!(call = %id, "an MCP tool call's record was not in flight when it ended");
+                }
+            }),
+            None => self.store.record_call(&self.record).await,
+        };
+        match written {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "recording an MCP tool call failed");
+                false
             }
         }
+    }
+
+    /// Settles the reservation at the call's price when it was sent, or
+    /// releases it at nothing when it was not, closes its trace, and
+    /// writes the charge to the record (the whole record, when `recorded`
+    /// is false). A release that fails is left to the worker, which
+    /// releases every unsent call's reservation still held; a settlement
+    /// that fails is recovered as every expired reservation is.
+    async fn settle(mut self, response: Option<Value>, recorded: bool) {
+        let mut charge = None;
+        if let Some(reservation) = &self.reservation {
+            let settled = if self.sent {
+                self.accounting
+                    .settle_mcp_call(
+                        reservation,
+                        failure(self.record.outcome),
+                        crate::domain::model_card::RequestTimings::default(),
+                    )
+                    .await
+                    .map(|()| reservation.price.minor_per_call)
+            } else {
+                self.accounting
+                    .release_mcp_call(
+                        reservation,
+                        ProviderError::not_sent(ProviderErrorCategory::Unavailable),
+                    )
+                    .await
+                    .map(|()| 0)
+            };
+            match settled {
+                Ok(amount) => {
+                    charge = Some((amount, reservation.currency.as_str().to_owned()));
+                }
+                Err(error) => tracing::warn!(?error, "settling an MCP tool call failed"),
+            }
+            if let Some(capture) = self.capture.take() {
+                capture.finish_mcp_call(reservation.trace_id.0, response);
+            }
+        }
+        let Some(id) = self.call_id else {
+            return;
+        };
+        let written = match (&charge, recorded) {
+            (_, false) => {
+                self.store
+                    .finish_call(id, &self.finish(charge.clone()))
+                    .await
+            }
+            (Some((amount, currency)), true) => self.store.charge_call(id, *amount, currency).await,
+            (None, true) => return,
+        };
+        match written {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(call = %id, "an MCP tool call's record took no charge"),
+            Err(error) => tracing::warn!(%error, "recording an MCP tool call's charge failed"),
+        }
+    }
+}
+
+/// Why a call that reached its server failed, for its trace.
+fn failure(outcome: CallOutcome) -> Option<ProviderError> {
+    match outcome {
+        CallOutcome::Ok | CallOutcome::ToolError | CallOutcome::Refused => None,
+        CallOutcome::UpstreamFailure => {
+            Some(ProviderError::new(ProviderErrorCategory::Unavailable))
+        }
+        CallOutcome::Timeout => Some(ProviderError::new(ProviderErrorCategory::Timeout)),
     }
 }
 
@@ -469,7 +660,11 @@ impl Exchange {
         }
         if let Some(call) = &mut self.call {
             let (outcome, code) = call_outcome(&message);
-            call.finish(outcome, code).await;
+            let answer = message
+                .get("result")
+                .or_else(|| message.get("error"))
+                .cloned();
+            call.finish(outcome, code, answer).await;
         }
         changed.then_some(message)
     }
@@ -484,7 +679,7 @@ impl Exchange {
         outcome: CallOutcome,
     ) -> Option<Value> {
         if let Some(call) = &mut self.call {
-            call.finish(outcome, Some(reason.to_owned())).await;
+            call.finish(outcome, Some(reason.to_owned()), None).await;
         }
         self.request
             .as_ref()
@@ -718,6 +913,195 @@ fn stream(response: reqwest::Response, mut exchange: Exchange) -> Response {
     response
 }
 
+/// Why the gateway refused a call it would otherwise send (D-044).
+struct CallRefusal {
+    code: i64,
+    message: String,
+    reason: &'static str,
+    retry_after_seconds: Option<u32>,
+}
+
+impl CallRefusal {
+    fn response(&self, id: &Value) -> Value {
+        let mut error = error_response(id, self.code, &self.message, self.reason);
+        if let Some(seconds) = self.retry_after_seconds {
+            error["error"]["data"]["retry_after_seconds"] = Value::from(seconds);
+        }
+        error
+    }
+
+    fn limited(kind: CallLimitKind, retry_after_seconds: u32, whose: &str) -> Self {
+        Self {
+            code: codes::LIMITED,
+            message: format!(
+                "{whose} {} limit is reached; try again in {retry_after_seconds} s",
+                kind.as_str()
+            ),
+            reason: breach_reason(kind),
+            retry_after_seconds: Some(retry_after_seconds),
+        }
+    }
+}
+
+/// Admits `call` (D-044): under its tool's limits, then reserved at its
+/// price against every budget that covers it, as the gateway's own rate
+/// limits and the end user's plan allow, and its trace begun. A call
+/// refused here is recorded refused and never sent.
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    state: &AppState,
+    identity: &VerifiedIdentity,
+    policy: &McpServerPolicy,
+    server: &str,
+    tool: &str,
+    message: &Value,
+    settings: &crate::application::mcp::McpSettings,
+    call: &mut ToolCall,
+) -> Result<(), CallRefusal> {
+    let unavailable = || CallRefusal {
+        code: codes::UPSTREAM_FAILED,
+        message: "the gateway cannot admit tool calls now".into(),
+        reason: "gateway_unavailable",
+        retry_after_seconds: None,
+    };
+    if policy.unreadable {
+        // Limits or prices that do not read are not taken as none.
+        call.finish(CallOutcome::Refused, Some("policy_unreadable".into()), None)
+            .await;
+        return Err(CallRefusal {
+            code: codes::NOT_ADMITTED,
+            message: "the MCP server's policy cannot be read; an administrator must set it again"
+                .into(),
+            reason: "policy_unreadable",
+            retry_after_seconds: None,
+        });
+    }
+    let Some(record) = call.record.clone() else {
+        return Err(unavailable());
+    };
+    // A call in flight longer than its deadline and a grace was abandoned.
+    let stale = settings.call_timeout + CALL_GRACE;
+    let call_id = Uuid::new_v4();
+    match call
+        .store
+        .admit_call(call_id, &record, policy.limit(tool), stale)
+        .await
+    {
+        Ok(Ok(())) => call.call_id = Some(call_id),
+        Ok(Err(breach)) => {
+            call.counted(
+                CallOutcome::Refused,
+                Some(breach_reason(breach.kind).to_owned()),
+            );
+            return Err(CallRefusal::limited(
+                breach.kind,
+                breach.retry_after_seconds,
+                "this tool's",
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "admitting an MCP tool call failed");
+            call.finish(
+                CallOutcome::Refused,
+                Some("gateway_unavailable".into()),
+                None,
+            )
+            .await;
+            return Err(unavailable());
+        }
+    }
+    let price = policy.price(tool);
+    let accounting = state.accounting();
+    let reserved = accounting
+        .hold_mcp_call(
+            identity,
+            call_id,
+            server,
+            tool,
+            &price,
+            &policy.price_version,
+            // Outlives the call's record in flight by a grace, so the worker
+            // releases an unsent call's reservation before it expires.
+            stale + CALL_GRACE,
+        )
+        .await;
+    let refusal = match reserved {
+        Ok(reservation) => {
+            call.reservation = Some(reservation);
+            None
+        }
+        Err(AccountingServiceError::Store(error)) => Some(match error {
+            AccountingStoreError::RateLimited(breach) => {
+                let kind = match breach.kind {
+                    RateLimitKind::Concurrency => CallLimitKind::Concurrency,
+                    _ => CallLimitKind::CallsPerMinute,
+                };
+                let mut refusal =
+                    CallRefusal::limited(kind, breach.retry_after_seconds, "the gateway's");
+                refusal.message = format!(
+                    "the {} rate limit policy's {} limit is reached; try again in {} s",
+                    breach.scope,
+                    breach.kind.as_str(),
+                    breach.retry_after_seconds
+                );
+                refusal
+            }
+            AccountingStoreError::EndUserRateLimited(refusal) => {
+                let kind = match refusal.limit {
+                    crate::domain::end_user::EndUserRateLimitKind::Concurrency => {
+                        CallLimitKind::Concurrency
+                    }
+                    _ => CallLimitKind::CallsPerMinute,
+                };
+                CallRefusal::limited(kind, refusal.retry_after_seconds, "the end user's")
+            }
+            AccountingStoreError::QuotaExceeded
+            | AccountingStoreError::ApiKeyBudgetExceeded
+            | AccountingStoreError::NoBudget
+            | AccountingStoreError::EndUserQuotaExceeded(_) => CallRefusal {
+                code: codes::NOT_ADMITTED,
+                message: format!(
+                    "no budget covering this call can pay its price ({} minor units of {})",
+                    price.minor, price.currency
+                ),
+                reason: "budget_exceeded",
+                retry_after_seconds: None,
+            },
+            AccountingStoreError::EndUserNotRegistered => CallRefusal {
+                code: codes::NOT_ADMITTED,
+                message: "the end user is not registered".into(),
+                reason: "end_user_not_registered",
+                retry_after_seconds: None,
+            },
+            other => {
+                tracing::warn!(error = ?other, "reserving an MCP tool call failed");
+                unavailable()
+            }
+        }),
+        Err(error) => {
+            tracing::warn!(?error, "reserving an MCP tool call failed");
+            Some(unavailable())
+        }
+    };
+    if let Some(refusal) = refusal {
+        call.finish(CallOutcome::Refused, Some(refusal.reason.to_owned()), None)
+            .await;
+        return Err(refusal);
+    }
+    if let Some(capture) = accounting.capture() {
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        call.capture = capture
+            .begin_mcp_call(identity, || {
+                serde_json::json!({
+                    "name": tool,
+                    "arguments": params.get("arguments").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .await;
+    }
+    Ok(())
+}
+
 fn with_session(mut response: Response, token: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(token) {
         response.headers_mut().insert(SESSION_HEADER, value);
@@ -824,6 +1208,34 @@ pub async fn post_message(
         Ok(row) => row,
         Err(response) => return response,
     };
+    // The server's policy (D-044): a key its access does not name may not
+    // use the server at all, from `initialize` on.
+    let server_policy = match store
+        .server_policy(identity.organization_id, &server_row.name)
+        .await
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            tracing::warn!(%error, "reading an MCP server's policy failed");
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ProblemCode::InferenceUnavailable,
+                &path,
+                &id,
+            );
+        }
+    };
+    if !server_policy.admits(
+        identity.team_id.map(|team| team.0),
+        identity.service_account_id.0,
+    ) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            ProblemCode::McpServerNotPermitted,
+            &path,
+            &id,
+        );
+    }
     let settings = mcp.settings().clone();
     let deadline = tokio::time::Instant::now() + settings.call_timeout;
     let version = protocol_version(&headers);
@@ -894,7 +1306,10 @@ pub async fn post_message(
             )
             .await
         {
-            Ok(policy) => policy,
+            Ok(policy) => ToolPolicy {
+                permitted: server_policy.permitted_tools(),
+                ..policy
+            },
             Err(error) => {
                 tracing::warn!(%error, "reading MCP tool approvals failed");
                 return json_rpc(
@@ -921,6 +1336,7 @@ pub async fn post_message(
             };
             let tool = tool.unwrap_or_default();
             let mut call = ToolCall::start(
+                &state,
                 store.clone(),
                 &identity,
                 exchange.session_id,
@@ -937,12 +1353,26 @@ pub async fn post_message(
                         "invalid_params",
                     ),
                 };
-                call.finish(CallOutcome::Refused, Some(reason.to_owned()))
+                call.finish(CallOutcome::Refused, Some(reason.to_owned()), None)
                     .await;
                 return json_rpc(
                     StatusCode::OK,
                     &error_response(rpc_id, codes::INVALID_PARAMS, &text, reason),
                 );
+            }
+            if let Err(error) = admit(
+                &state,
+                &identity,
+                &server_policy,
+                &server_row.name,
+                tool,
+                &message,
+                &settings,
+                &mut call,
+            )
+            .await
+            {
+                return json_rpc(StatusCode::OK, &error.response(rpc_id));
             }
             exchange.call = Some(call);
         }
@@ -970,6 +1400,40 @@ pub async fn post_message(
     let upstream_session = session
         .as_ref()
         .and_then(|session| session.upstream_session_id.clone());
+    if let Some(call) = &mut exchange.call {
+        // Recorded as sent before it is: a call without the mark was never
+        // sent, and the worker releases its reservation if it must.
+        let marked = match call.call_id {
+            Some(call_id) => call.store.mark_sent(call_id).await,
+            None => Ok(true),
+        };
+        if !matches!(marked, Ok(true)) {
+            if let Err(error) = &marked {
+                tracing::warn!(%error, "recording an MCP tool call as sent failed");
+            }
+            return match exchange
+                .fail(
+                    codes::UPSTREAM_FAILED,
+                    "the gateway cannot send tool calls now",
+                    "gateway_unavailable",
+                    CallOutcome::Refused,
+                )
+                .await
+            {
+                Some(error) => json_rpc(StatusCode::OK, &error),
+                None => problem(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ProblemCode::InferenceUnavailable,
+                    &path,
+                    &id,
+                ),
+            };
+        }
+        call.sent = true;
+        if let Some(capture) = &mut call.capture {
+            capture.provider_started();
+        }
+    }
     let sent = tokio::time::timeout_at(
         deadline,
         upstream
@@ -987,6 +1451,13 @@ pub async fn post_message(
     let response = match sent {
         Ok(Ok(response)) => response,
         Ok(Err(_)) | Err(_) => {
+            // A connection never opened sent nothing: the call costs
+            // nothing (D-044).
+            if matches!(&sent, Ok(Err(error)) if error.is_connect())
+                && let Some(call) = &mut exchange.call
+            {
+                call.sent = false;
+            }
             // The call's deadline, or the client's own connect or read
             // timeout: either way the server did not answer in time.
             let timed_out = sent.is_err() || matches!(&sent, Ok(Err(error)) if error.is_timeout());
@@ -1043,6 +1514,11 @@ pub async fn post_message(
                 let _ = store
                     .end_session(session.id, SessionEnd::UpstreamEnded)
                     .await;
+                // The server refused the call without running it: it costs
+                // nothing (D-044).
+                if let Some(call) = &mut exchange.call {
+                    call.sent = false;
+                }
                 exchange
                     .fail(
                         codes::UPSTREAM_FAILED,
@@ -1283,5 +1759,35 @@ mod tests {
     fn refusal_reasons_are_stable() {
         assert_eq!(ToolRefusal::NotApproved.code(), "tool_not_approved");
         assert_eq!(ToolRefusal::SchemaChanged.code(), "tool_schema_changed");
+        assert_eq!(ToolRefusal::NotPermitted.code(), "tool_not_permitted");
+        assert_eq!(breach_reason(CallLimitKind::CallsPerMinute), "rate_limited");
+        assert_eq!(
+            breach_reason(CallLimitKind::Concurrency),
+            "concurrency_limited"
+        );
+    }
+
+    #[test]
+    fn limit_refusals_carry_a_retry_hint() {
+        let refusal = CallRefusal::limited(CallLimitKind::CallsPerMinute, 12, "this tool's");
+        let response = refusal.response(&serde_json::json!(3));
+        assert_eq!(response["id"], 3);
+        assert_eq!(response["error"]["code"], codes::LIMITED);
+        assert_eq!(response["error"]["data"]["reason"], "rate_limited");
+        assert_eq!(response["error"]["data"]["retry_after_seconds"], 12);
+    }
+
+    #[test]
+    fn only_calls_that_failed_at_the_server_carry_an_error_to_their_trace() {
+        assert!(failure(CallOutcome::Ok).is_none());
+        assert!(failure(CallOutcome::ToolError).is_none());
+        assert_eq!(
+            failure(CallOutcome::Timeout).map(|error| error.category()),
+            Some(ProviderErrorCategory::Timeout)
+        );
+        assert_eq!(
+            failure(CallOutcome::UpstreamFailure).map(|error| error.category()),
+            Some(ProviderErrorCategory::Unavailable)
+        );
     }
 }

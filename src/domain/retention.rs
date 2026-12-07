@@ -81,6 +81,21 @@ pub struct PurgedCounts {
     /// Reservations, each with its usage and accounting records.
     pub reservations: u64,
     pub audit_events: u64,
+    /// MCP tool call records, removed with usage (D-044).
+    pub mcp_tool_calls: u64,
+    /// Ended MCP sessions, removed with usage.
+    pub mcp_sessions: u64,
+}
+
+impl PurgedCounts {
+    /// Rows removed, of every kind.
+    pub const fn total(&self) -> u64 {
+        self.traces
+            + self.reservations
+            + self.audit_events
+            + self.mcp_tool_calls
+            + self.mcp_sessions
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

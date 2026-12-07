@@ -13,6 +13,7 @@ Every inference request leaves a request record of metadata: who made it, where 
 | Request record | Organization, team, service account, API key, end user, alias, deployment, provider family, location, operation, status, outcome, error category, provider request id, token counts and their confidence, amount and currency, reservation, catalog provenance, timings. Never content. | PostgreSQL | Until the organization's usage or trace retention removes it |
 | Usage and settlement | Immutable usage rows, allocations per budget, the price snapshot, the settlement record, reconciliation items | PostgreSQL | With its request record |
 | Trace content | What was sent and what came back | Object store, encrypted | The trace policy's content retention (30 days by default) |
+| MCP tool calls and sessions | Each `tools/call`: who made it, server, tool, outcome, latency, trace and charge; each session's key, server and end. Never arguments or results (D-044). | PostgreSQL | The organization's usage retention |
 | Audit events | Admin access and every mutation, without secrets or content | PostgreSQL, append-only | The organization's audit retention |
 | Outbox events | Fixed-shape events of identifiers and amounts | PostgreSQL | Until dispatched |
 | Analytics copy | One row per request, never content | ClickHouse, if configured | Follows PostgreSQL's deletes |
@@ -63,6 +64,7 @@ Owners and admins set retention per organization:
 A period that is not set keeps data indefinitely, which is the default. Every hour the worker deletes what is older than the organization's periods, in bounded batches per kind and organization, so a large backlog drains over later runs. Each purge batch is audited by the system in the same transaction (`retention.traces_purged`, `retention.usage_purged`, `retention.audit_events_purged`).
 
 - Removing usage removes a request whole: its reservation with its usage rows, allocations, price snapshot, settlement record, resolved reconciliation item and trace. A reservation that is not final, or whose reconciliation item is still open, is kept until it is.
+- Removing usage also removes MCP tool call records started before the period, refused calls included, and MCP sessions that ended before it, counted in the policy's totals (`mcp_tool_calls`, `mcp_sessions`) and audited with the batch. A call's reservation, usage and trace go with the other requests.
 - Budget balances live in their budget buckets, so purging old usage never changes what a budget has consumed; it does remove those requests from usage reports.
 - Before the purge, the worker deletes trace content older than its content retention, or whose request record is due to go, and marks it `expired`.
 - Usage, trace and audit records are append-only to the application: only the purge deletes them.

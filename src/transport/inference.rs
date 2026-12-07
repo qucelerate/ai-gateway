@@ -259,6 +259,7 @@ mod tests {
                 ProblemCode::McpRequestInvalid => 63,
                 ProblemCode::McpServerUnavailable => 64,
                 ProblemCode::McpServerTimeout => 65,
+                ProblemCode::McpServerNotPermitted => 66,
             }
         }
         let all = [
@@ -328,6 +329,7 @@ mod tests {
             ProblemCode::McpRequestInvalid,
             ProblemCode::McpServerUnavailable,
             ProblemCode::McpServerTimeout,
+            ProblemCode::McpServerNotPermitted,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -795,6 +797,9 @@ pub(crate) enum ProblemCode {
     McpServerUnavailable,
     /// The MCP server did not answer within the gateway's timeout.
     McpServerTimeout,
+    /// The server's access policy does not name the key's service account
+    /// or its team (D-044).
+    McpServerNotPermitted,
 }
 
 impl ProblemCode {
@@ -866,6 +871,7 @@ impl ProblemCode {
             Self::McpRequestInvalid => "mcp_request_invalid",
             Self::McpServerUnavailable => "mcp_server_unavailable",
             Self::McpServerTimeout => "mcp_server_timeout",
+            Self::McpServerNotPermitted => "mcp_server_not_permitted",
         }
     }
 
@@ -973,6 +979,9 @@ impl ProblemCode {
             Self::McpRequestInvalid => "the MCP request must be one JSON-RPC 2.0 message",
             Self::McpServerUnavailable => "the MCP server could not be reached",
             Self::McpServerTimeout => "the MCP server did not answer in time",
+            Self::McpServerNotPermitted => {
+                "this MCP server's access policy does not let this API key's service account use it"
+            }
         }
     }
 }

@@ -4228,6 +4228,480 @@
           }
         }
       }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/policy": {
+      "get": {
+        "operationId": "getMcpServerPolicy",
+        "summary": "Read an MCP server's policy",
+        "description": "Permission `catalog_read`. Who may use the server and which of its tools, the limits on each service account's calls, and what a call costs (D-044). A server without a policy is shown open, unlimited and unpriced: at version 0 without an `ETag` when it never had one (`If-Match: \"v0\"` then sets a first one only if nobody did meanwhile), or at the version its removal left, with that `ETag`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the catalog. A policy is kept by name, across releases, as approvals are.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Resource version, `\"v{version}\"`.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "`not_found`: the name is not a server name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "operationId": "setMcpServerPolicy",
+        "summary": "Set an MCP server's policy",
+        "description": "Permission `catalog_write`. Replaces the server's whole policy (D-044); each process applies it to the next call it admits. `access` absent leaves the server open to every `mcp` key of the organization; once set, only the service accounts it names and those of the teams it names may use the server (anyone else's `initialize`, and any request in a session they hold, is `403 mcp_server_not_permitted`), and only the tools it lists, or every approved tool when it lists none (others are filtered from `tools/list` and refused with `tool_not_permitted`). `limits` bound each service account's calls of a tool per minute and in flight, by default and per tool (a tool's own replaces the default); a call over one is refused with `rate_limited` or `concurrency_limited` and a retry hint, never sent. `prices` set what one call of a tool costs, in money units as every price: a priced call is reserved against every budget that covers it before it is sent and settled at the price once sent, whatever comes back (a server's `404` for a session it no longer knows excepted); a policy whose stored limits or prices no longer read refuses every call (`policy_unreadable`); an unpriced call costs nothing and needs no budget. Every listed team and service account must be the organization's. Audited `mcp_server.policy_set`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the catalog. A policy is kept by name, across releases, as approvals are.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "`*` for any state, or the `ETag` of the policy's current version.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpPolicyInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replaced, or idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Resource version, `\"v{version}\"`.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPolicy"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Set where the server had no policy in force.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Resource version, `\"v{version}\"`.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "`not_found`: the name is not a server name.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "description": "`request_body_invalid`: body is not `application/json`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_mcp_policy` (a list or map too long, a tool name, limit, currency or price out of range, or a team or service account the organization does not have; the detail names it) or `request_body_unprocessable` (unknown or mistyped fields).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteMcpServerPolicy",
+        "summary": "Remove an MCP server's policy",
+        "description": "Permission `catalog_write`. Marks the policy deleted (it is kept) so the server is open to every `mcp` key, unlimited and unpriced again. A later `PUT` sets a new one. Audited `mcp_server.policy_deleted`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "path",
+            "required": true,
+            "description": "The MCP server's name in the catalog. A policy is kept by name, across releases, as approvals are.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 63,
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "`*` for any state, or the `ETag` of the policy's current version.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed, or idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "`not_found`: the server has no policy in force.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/mcp-calls": {
+      "get": {
+        "operationId": "listMcpCalls",
+        "summary": "List MCP tool calls",
+        "description": "Permission `catalog_read`. The organization's recorded `tools/call` requests, newest first (D-044): each with its outcome (`in_flight` until it ends), why it failed or was refused, who made it, how long it took, its trace and what it cost. Arguments and results are never here; where the organization's trace policy keeps content they are in the call's trace. Records follow the usage retention period.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "server",
+            "in": "query",
+            "required": false,
+            "description": "Only this server's calls.",
+            "schema": {
+              "type": "string",
+              "maxLength": 63
+            }
+          },
+          {
+            "name": "tool",
+            "in": "query",
+            "required": false,
+            "description": "Only this tool's calls.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "description": "Only calls that ended so, or `in_flight`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "tool_error",
+                "refused",
+                "upstream_failure",
+                "timeout",
+                "in_flight"
+              ]
+            }
+          },
+          {
+            "name": "service_account_id",
+            "in": "query",
+            "required": false,
+            "description": "Only this service account's calls.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Calls started at or after.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Calls started before.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "description": "Calls per page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "description": "`next_page_token` of the previous page, with the same filters.",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of calls.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpCalls"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_query` (an unknown parameter, outcome, server or tool name, or `from` not before `to`) or `invalid_page_token` (not issued by this list for these filters).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8032,6 +8506,300 @@
           "snapshot_id": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "McpAccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "service_account_ids",
+          "team_ids",
+          "tools"
+        ],
+        "description": "Who may use the server: the service accounts named and those of the teams named, and nobody else.",
+        "properties": {
+          "service_account_ids": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "team_ids": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "tools": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 1024,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "description": "The tools they may see and call; `null` for every approved tool."
+          }
+        }
+      },
+      "McpCallLimit": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "description": "Limits on one service account's calls of one tool.",
+        "properties": {
+          "calls_per_minute": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "Calls admitted in any 60 seconds."
+          },
+          "max_concurrent": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "Calls in flight at once."
+          }
+        },
+        "required": []
+      },
+      "McpLimits": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "default": {
+            "$ref": "#/components/schemas/McpCallLimit"
+          },
+          "tools": {
+            "type": "object",
+            "maxProperties": 1024,
+            "additionalProperties": {
+              "$ref": "#/components/schemas/McpCallLimit"
+            },
+            "description": "A tool's own limits, which replace the default for it."
+          }
+        },
+        "required": []
+      },
+      "McpPrices": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "currency",
+          "tools"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "tools": {
+            "type": "object",
+            "maxProperties": 1024,
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000000
+            },
+            "description": "Price of one call, by tool, in money units of `currency` (10⁻⁶ of the currency's smallest unit, as every price and budget: one US cent a call is `1000000`). A tool not listed costs nothing."
+          }
+        }
+      },
+      "McpPolicyInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpAccess"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent or null: the server is open to every `mcp` key of the organization."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/McpLimits"
+          },
+          "prices": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpPrices"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent or null: every call costs nothing."
+          }
+        }
+      },
+      "McpPolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "server",
+          "access",
+          "limits",
+          "prices",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "server": {
+            "type": "string"
+          },
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpAccess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limits": {
+            "$ref": "#/components/schemas/McpLimits"
+          },
+          "prices": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/McpPrices"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 while the server never had a policy; then the `ETag` version. A removed policy is shown open at the version its removal left, with `updated_at` null: the next `PUT` names it."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the policy in force was last set; null when there is none."
+          }
+        }
+      },
+      "McpCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "server",
+          "tool",
+          "outcome",
+          "service_account_id",
+          "request_id",
+          "started_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "server": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "tool_error",
+              "refused",
+              "upstream_failure",
+              "timeout",
+              "in_flight"
+            ]
+          },
+          "error_code": {
+            "type": "string",
+            "description": "Why it failed or was refused: the gateway's reason (`tool_not_permitted`, `rate_limited`, `concurrency_limited`, `budget_exceeded`, `timeout`, `abandoned`...) or the server's JSON-RPC error code."
+          },
+          "service_account_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "team_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "api_key_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "end_user": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "trace_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The call's trace, for a call that was admitted and reserved."
+          },
+          "amount_minor": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "What the call cost, in money units of `currency`: its price once sent, 0 when it never was."
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "McpCalls": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "data",
+          "next_page_token"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpCall"
+            }
+          },
+          "next_page_token": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

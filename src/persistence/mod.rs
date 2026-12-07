@@ -28,6 +28,7 @@ pub mod invitations;
 pub mod leases;
 pub mod local_accounts;
 pub mod mcp;
+pub mod mcp_policy;
 pub mod migrations;
 pub mod model_agreement;
 pub mod model_cards;

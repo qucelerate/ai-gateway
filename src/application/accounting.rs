@@ -674,6 +674,8 @@ impl AccountingService {
             audio_seconds: 0,
             characters: 0,
             realtime: None,
+            calls: 0,
+            free_without_budget: false,
         })
     }
 
@@ -776,6 +778,8 @@ impl AccountingService {
             audio_seconds: 0,
             characters: 0,
             realtime: None,
+            calls: 0,
+            free_without_budget: false,
         })
     }
 
@@ -924,6 +928,8 @@ impl AccountingService {
             audio_seconds: 0,
             characters: 0,
             realtime: None,
+            calls: 0,
+            free_without_budget: false,
         })
     }
 
@@ -1207,6 +1213,8 @@ impl AccountingService {
             audio_seconds,
             characters,
             realtime: None,
+            calls: 0,
+            free_without_budget: false,
         })
     }
 
@@ -1384,6 +1392,125 @@ impl AccountingService {
             RequestTimings::default(),
         )
         .await?;
+        Ok(())
+    }
+
+    /// The reservation of one MCP tool call (D-044): `price` per call, no
+    /// tokens, held for `ttl` (the call's deadline and a grace). It is
+    /// admitted as one request (the organization's, team's, service
+    /// account's and key's rate and concurrency limits, and the end user's
+    /// plan count it), and appears in usage and traces under deployment
+    /// `mcp:<server>` and model `<tool>`. An unpriced call holds nothing
+    /// and needs no budget.
+    pub(crate) fn plan_mcp_call(
+        &self,
+        identity: &VerifiedIdentity,
+        call_id: Uuid,
+        server: &str,
+        tool: &str,
+        price: &crate::domain::mcp_policy::CallPrice,
+        price_version: &str,
+        ttl: Duration,
+    ) -> Result<ReservationRequest, AccountingServiceError> {
+        let currency = Currency::new(price.currency.clone())?;
+        let price_snapshot = PriceSnapshot::per_call(price.minor, price_version)?;
+        // The call's id names it: a call is reserved once.
+        let fingerprint = {
+            use sha2::Digest as _;
+            let mut digest = Sha256::new();
+            digest.update(b"gateway-accounting-mcp-call-v1");
+            digest.update(call_id.as_bytes());
+            digest.finalize().into()
+        };
+        Ok(ReservationRequest {
+            scope: QuotaScope::from_identity(identity)?,
+            idempotency_key: format!("mcp-call:{call_id}"),
+            fingerprint,
+            price: price_snapshot,
+            currency: currency.clone(),
+            deployment: clip_chars(&format!("mcp:{server}"), 255),
+            model: clip_chars(tool, 255),
+            input_bound: 0,
+            output_token_cap: None,
+            reserve_output: false,
+            reasoning_allowance: 0,
+            ttl,
+            trace_id: TraceId::new(),
+            correlation_id: call_id,
+            trace_metadata: TraceMetadata::new(0, None, currency),
+            catalog_provenance: None,
+            api_key_id: identity.api_key_id.map(|id| id.0),
+            end_user: identity.end_user.clone(),
+            hold_price: None,
+            hold_input_bound: None,
+            images: 0,
+            image_size: None,
+            image_quality: None,
+            fixed_output: false,
+            audio_seconds: 0,
+            characters: 0,
+            realtime: None,
+            calls: 1,
+            free_without_budget: true,
+        })
+    }
+
+    /// Admits and holds an MCP tool call, claimed: it is sent next.
+    pub(crate) async fn reserve_mcp_call(
+        &self,
+        plan: ReservationRequest,
+    ) -> Result<Reservation, AccountingServiceError> {
+        self.reserve_claim(plan).await
+    }
+
+    /// Plans and holds an MCP tool call (D-044), as the proxy does, claimed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hold_mcp_call(
+        &self,
+        identity: &VerifiedIdentity,
+        call_id: Uuid,
+        server: &str,
+        tool: &str,
+        price: &crate::domain::mcp_policy::CallPrice,
+        price_version: &str,
+        ttl: Duration,
+    ) -> Result<Reservation, AccountingServiceError> {
+        let plan =
+            self.plan_mcp_call(identity, call_id, server, tool, price, price_version, ttl)?;
+        self.reserve_mcp_call(plan).await
+    }
+
+    /// Settles a tool call the gateway sent to its server at the call's
+    /// price, whatever came back (D-044): the server did the work, or may
+    /// have. `error` says why a call that did not succeed failed, for its
+    /// trace.
+    pub(crate) async fn settle_mcp_call(
+        &self,
+        reservation: &Reservation,
+        error: Option<ProviderError>,
+        timings: RequestTimings,
+    ) -> Result<(), AccountingServiceError> {
+        settle(
+            &self.store,
+            reservation,
+            Some(Usage::tool_calls(1)),
+            None,
+            error,
+            timings,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Releases a tool call the gateway never sent (its server could not
+    /// be reached, or refused it): it costs nothing, even once expiry made
+    /// its reservation unknown.
+    pub(crate) async fn release_mcp_call(
+        &self,
+        reservation: &Reservation,
+        error: ProviderError,
+    ) -> Result<(), AccountingServiceError> {
+        release_unsent(&self.store, reservation, error).await?;
         Ok(())
     }
 
@@ -2504,6 +2631,15 @@ fn record_timings(store: &AccountingStore, reservation: &Reservation, timings: R
     });
 }
 
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 /// Settles `reservation`, retrying transient failures under one
 /// finalization id; see [`settlement_retry`].
 async fn settle(
@@ -2552,6 +2688,64 @@ async fn settle(
 
 /// Releases `reservation`, which its provider refused before any work,
 /// retrying transient failures under one finalization id.
+/// Releases at nothing the reservation of an MCP tool call the gateway
+/// never sent (D-044), which the gateway itself could not release: the
+/// worker's part of the rule that an unsent call costs nothing. A
+/// reservation expiry already made unknown is released too, and its
+/// reconciliation item resolved. One attempt: the worker tries again on
+/// its next sweep.
+pub async fn release_unsent_mcp_call(
+    store: &AccountingStore,
+    reservation: &Reservation,
+) -> Result<(), AccountingStoreError> {
+    store
+        .release_unsent_mcp_call(
+            reservation.scope.organization_id,
+            reservation.id,
+            Settlement {
+                finalization_id: Uuid::new_v4(),
+                usage: None,
+                trace_id: reservation.trace_id,
+                provider_request_id: None,
+                provider_error: Some(ProviderError::not_sent(ProviderErrorCategory::Unavailable)),
+                timings: RequestTimings::default(),
+            },
+        )
+        .await?;
+    crate::metrics::global().inc(&crate::metrics::SETTLEMENTS, &["refused"]);
+    Ok(())
+}
+
+async fn release_unsent(
+    store: &AccountingStore,
+    reservation: &Reservation,
+    error: ProviderError,
+) -> Result<(), AccountingStoreError> {
+    let store = store.clone();
+    let (organization_id, reservation_id) = (reservation.scope.organization_id, reservation.id);
+    let settlement = Settlement {
+        finalization_id: Uuid::new_v4(),
+        usage: None,
+        trace_id: reservation.trace_id,
+        provider_request_id: None,
+        provider_error: Some(error),
+        timings: RequestTimings::default(),
+    };
+    settlement_retry::finalize(reservation_id, move || {
+        let (store, settlement) = (store.clone(), settlement.clone());
+        async move {
+            let result = store
+                .release_unsent_mcp_call(organization_id, reservation_id, settlement)
+                .await;
+            if result.is_ok() {
+                crate::metrics::global().inc(&crate::metrics::SETTLEMENTS, &["refused"]);
+            }
+            result.map(|_| ())
+        }
+    })
+    .await
+}
+
 async fn release_refused(
     store: &AccountingStore,
     reservation: &Reservation,

@@ -201,6 +201,17 @@ impl TraceCapture {
         self.begin_traced(identity, false, request).await
     }
 
+    /// The capture of one MCP tool call (D-044) when its organization
+    /// traces it: `request` (the tool's name and arguments) is made only
+    /// when content is kept.
+    pub async fn begin_mcp_call(
+        &self,
+        identity: &VerifiedIdentity,
+        request: impl FnOnce() -> Value,
+    ) -> Option<Capture> {
+        self.begin_traced(identity, false, request).await
+    }
+
     /// The capture of a request, its traced form made by `request` only when
     /// content is kept. `streams` says its response may arrive as events.
     async fn begin_traced(
@@ -442,6 +453,12 @@ impl Capture {
         first_event: Option<DateTime<Utc>>,
     ) {
         self.first_event_at = first_event.or(self.first_event_at);
+        self.record(trace_id, response, false, Utc::now());
+    }
+
+    /// Records a finished MCP tool call (D-044) with the server's answer,
+    /// if any: the JSON-RPC result or error, bounded as all content is.
+    pub fn finish_mcp_call(self, trace_id: Uuid, response: Option<Value>) {
         self.record(trace_id, response, false, Utc::now());
     }
 

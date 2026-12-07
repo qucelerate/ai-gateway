@@ -694,7 +694,7 @@ function Retention({ organizationId, ...signIn }: Props) {
       </form>
       <p className="meta">
         {policy.last_purged_at
-          ? <>Last purge {formatDate(policy.last_purged_at)}. Removed so far: {formatCount(policy.purged.traces)} traces, {formatCount(policy.purged.reservations)} requests’ accounting, {formatCount(policy.purged.audit_events)} audit events.</>
+          ? <>Last purge {formatDate(policy.last_purged_at)}. Removed so far: {formatCount(policy.purged.traces)} traces, {formatCount(policy.purged.reservations)} requests’ accounting, {formatCount(policy.purged.audit_events)} audit events{policy.purged.mcp_tool_calls ? <>, {formatCount(policy.purged.mcp_tool_calls)} MCP tool calls</> : null}.</>
           : 'No purge has run yet.'}
       </p>
       {confirming && (

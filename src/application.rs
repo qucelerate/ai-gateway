@@ -1889,6 +1889,12 @@ pub async fn connect_worker(config: &AppConfig) -> Result<crate::jobs::Worker, A
             crate::jobs::webhooks::DeliveryPolicy::public_only(),
         ),
         webhooks,
+        mcp: crate::jobs::McpSweep {
+            store: crate::persistence::mcp::McpStore::new(pool.clone()),
+            accounting: AccountingStore::new(pool.clone()),
+            session_idle: config.mcp.session_idle,
+            call_stale: config.mcp.call_timeout + mcp::CALL_GRACE,
+        },
     })
 }
 

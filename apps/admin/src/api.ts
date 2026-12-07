@@ -936,7 +936,7 @@ export type RetentionPolicy = RetentionPeriods & {
   version: number;
   updated_at: string | null;
   last_purged_at: string | null;
-  purged: { traces: number; reservations: number; audit_events: number };
+  purged: { traces: number; reservations: number; audit_events: number; mcp_tool_calls?: number; mcp_sessions?: number };
 };
 export type TraceMode = 'off' | 'organization' | 'selected';
 export type TracePolicyInput = {
@@ -1954,6 +1954,79 @@ export type RouteProposal = {
   problem: string | null;
 };
 
+/** An MCP server the active release names (D-043). */
+export type McpServer = {
+  name: string;
+  url: string;
+  auth: 'none' | 'bearer' | 'header';
+  header_name?: string;
+  credential?: string;
+  /** When the approval in force for this URL was made; null while agents see no tools. */
+  approved_at: string | null;
+};
+export type McpTool = { name: string; description?: string; input_schema_digest: string };
+/** What one discovery found; never changed. */
+export type McpToolSnapshot = {
+  id: string;
+  server: string;
+  url: string;
+  release_id: string;
+  protocol_version: string | null;
+  server_info: { name?: string; version?: string } & Record<string, unknown>;
+  tools: McpTool[];
+  tool_count: number;
+  digest: string;
+  discovered_by: string | null;
+  discovered_at: string;
+};
+export type McpApproval = { id: string; snapshot_id: string; approved_by: string | null; approved_at: string };
+export type McpDrift = { added: string[]; removed: string[]; changed: string[] };
+export type McpTools = {
+  server: string;
+  url: string;
+  latest: McpToolSnapshot | null;
+  approved: (McpToolSnapshot & { approval: McpApproval }) | null;
+  /** From the approved snapshot (or none) to the latest; null before any discovery. */
+  drift: McpDrift | null;
+};
+export type McpCallLimit = { calls_per_minute?: number; max_concurrent?: number };
+/** Who may use a server: the service accounts named and those of the teams
+ * named; `tools` null for every approved tool. */
+export type McpAccess = { service_account_ids: string[]; team_ids: string[]; tools: string[] | null };
+export type McpLimits = { default?: McpCallLimit; tools?: Record<string, McpCallLimit> };
+/** Price of one call by tool, in money units of `currency`. */
+export type McpPrices = { currency: string; tools: Record<string, number> };
+export type McpPolicyInput = { access?: McpAccess | null; limits?: McpLimits; prices?: McpPrices | null };
+export type McpPolicy = {
+  server: string;
+  access: McpAccess | null;
+  limits: McpLimits;
+  prices: McpPrices | null;
+  /** 0 while the server never had a policy; a removed one keeps its version, with no update time. */
+  version: number;
+  updated_at: string | null;
+};
+export type McpCallOutcome = 'ok' | 'tool_error' | 'refused' | 'upstream_failure' | 'timeout' | 'in_flight';
+export type McpCall = {
+  id: string;
+  server: string;
+  tool: string;
+  outcome: McpCallOutcome;
+  error_code?: string;
+  service_account_id: string;
+  team_id?: string;
+  api_key_id?: string;
+  end_user?: string;
+  session_id?: string;
+  request_id: string;
+  started_at: string;
+  latency_ms?: number;
+  trace_id?: string;
+  amount_minor?: number;
+  currency?: string;
+};
+export type McpCallFilters = { server?: string; tool?: string; outcome?: McpCallOutcome | ''; service_account_id?: string; from?: string; to?: string };
+
 export const api = {
   /** A page of the organization's batches, newest first. */
   listBatches: async (organizationId: string, status: BatchStatus | '', params?: PageParams) =>
@@ -2178,6 +2251,40 @@ export const api = {
       idempotencyKey,
       ifMatch: etag(version),
     }),
+  listMcpServers: async (organizationId: string) =>
+    (await adminRequest<{ data: McpServer[] }>(`/organizations/${organizationId}/catalog/mcp-servers`)).data.data,
+  mcpTools: async (organizationId: string, server: string) =>
+    (await adminRequest<McpTools>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/tools`)).data,
+  /** Lists the server's tools now; a retry reuses `idempotencyKey`. */
+  discoverMcpTools: async (organizationId: string, server: string, idempotencyKey: string) =>
+    (await adminRequest<McpToolSnapshot>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/discover`, { method: 'POST', idempotencyKey })).data,
+  approveMcpTools: async (organizationId: string, server: string, snapshotId: string, idempotencyKey: string) =>
+    (await adminRequest<McpApproval>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ snapshot_id: snapshotId }),
+      idempotencyKey,
+    })).data,
+  /** The server's policy with its `ETag` (none while it has no policy). */
+  mcpPolicy: (organizationId: string, server: string) =>
+    adminRequest<McpPolicy>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/policy`),
+  /** `ifMatch` is the policy's `ETag`, or `*` for a server without one. */
+  setMcpPolicy: (organizationId: string, server: string, input: McpPolicyInput, ifMatch: string, idempotencyKey: string) =>
+    adminRequest<McpPolicy>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+      idempotencyKey,
+      ifMatch,
+    }),
+  /** Removes the policy (kept in history): the server is open to every `mcp` key again. */
+  deleteMcpPolicy: (organizationId: string, server: string, ifMatch: string, idempotencyKey: string) =>
+    adminRequest<void>(`/organizations/${organizationId}/catalog/mcp-servers/${encodeURIComponent(server)}/policy`, { method: 'DELETE', idempotencyKey, ifMatch }),
+  /** A page of MCP tool calls, newest first. */
+  listMcpCalls: async (organizationId: string, params: PageParams & McpCallFilters = {}): Promise<Page<McpCall>> => {
+    const { data } = await adminRequest<{ data: McpCall[]; next_page_token: string | null }>(
+      withQuery(`/organizations/${organizationId}/catalog/mcp-calls`, { ...params }),
+    );
+    return { items: data.data, next_page_token: data.next_page_token };
+  },
   onboarding: async (organizationId: string) =>
     (await adminRequest<OnboardingSummary>(`/organizations/${organizationId}/onboarding`)).data,
   awsOnboarding: async (organizationId: string, accountId: string, region: string, acceptAgreements = false, batch?: AwsBatchSetup) =>

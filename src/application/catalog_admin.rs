@@ -735,6 +735,8 @@ mod tests {
             crate::application::mcp::ROUTE_MCP_TOOLS,
             crate::application::mcp::ROUTE_MCP_DISCOVER,
             crate::application::mcp::ROUTE_MCP_APPROVE,
+            crate::application::mcp::ROUTE_MCP_POLICY,
+            crate::application::mcp::ROUTE_MCP_CALLS,
         ];
         routes.sort_unstable();
         assert_eq!(documented, routes);

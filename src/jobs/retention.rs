@@ -59,6 +59,8 @@ fn add(total: &mut PurgedCounts, batch: PurgedCounts) {
     total.traces += batch.traces;
     total.reservations += batch.reservations;
     total.audit_events += batch.audit_events;
+    total.mcp_tool_calls += batch.mcp_tool_calls;
+    total.mcp_sessions += batch.mcp_sessions;
 }
 
 /// Purges `kind` until a short batch, an error, or [`MAX_BATCHES`].
@@ -81,14 +83,21 @@ async fn drain(
                     ("inference_trace", batch.traces),
                     ("accounting_reservation", batch.reservations),
                     ("audit_event", batch.audit_events),
+                    ("mcp_tool_call", batch.mcp_tool_calls),
+                    ("mcp_session", batch.mcp_sessions),
                 ] {
                     if count > 0 {
                         metrics().add(&SWEPT_ROWS, &[table], count);
                     }
                 }
+                // Usage goes on while any of its tables filled a batch:
+                // refused MCP calls have no reservation.
                 let primary = match kind {
                     RetentionKind::Traces => batch.traces,
-                    RetentionKind::Usage => batch.reservations,
+                    RetentionKind::Usage => batch
+                        .reservations
+                        .max(batch.mcp_tool_calls)
+                        .max(batch.mcp_sessions),
                     RetentionKind::AuditEvents => batch.audit_events,
                 };
                 if primary < BATCH as u64 {

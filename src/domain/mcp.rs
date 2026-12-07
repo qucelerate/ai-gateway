@@ -370,13 +370,17 @@ pub fn diff(approved: &[SnapshotTool], current: &[SnapshotTool]) -> Drift {
 }
 
 /// Which tools agents may see and call on one server: the approved
-/// snapshot's, less those the latest discovery or the session saw change.
+/// snapshot's, less those the latest discovery or the session saw change,
+/// and, under the server's access policy (D-044), those it permits.
 #[derive(Clone, Debug, Default)]
 pub struct ToolPolicy {
     /// Approved tools by name, with their schema digests.
     pub approved: HashMap<String, String>,
     /// Approved tools whose schema has since changed.
     pub drifted: HashSet<String>,
+    /// The tools the caller may use under the server's access policy;
+    /// `None` for every approved tool.
+    pub permitted: Option<HashSet<String>>,
 }
 
 /// Why a tool call is refused before it reaches the server.
@@ -386,6 +390,9 @@ pub enum ToolRefusal {
     NotApproved,
     /// The tool's input schema changed after it was approved.
     SchemaChanged,
+    /// The server's access policy does not let the caller use the tool
+    /// (D-044).
+    NotPermitted,
 }
 
 impl ToolRefusal {
@@ -393,6 +400,7 @@ impl ToolRefusal {
         match self {
             Self::NotApproved => "tool_not_approved",
             Self::SchemaChanged => "tool_schema_changed",
+            Self::NotPermitted => "tool_not_permitted",
         }
     }
 
@@ -406,19 +414,32 @@ impl ToolRefusal {
                 "tool `{tool}`'s input schema changed after it was approved; an administrator \
                  approves a new discovery of the server before it can be called"
             ),
+            Self::NotPermitted => format!(
+                "tool `{tool}` is not one this service account may use on this server; an \
+                 administrator grants it in the server's access policy"
+            ),
         }
     }
 }
 
 impl ToolPolicy {
     pub fn check(&self, tool: &str) -> Result<(), ToolRefusal> {
-        if !self.approved.contains_key(tool) {
+        if !self.permits(tool) {
+            Err(ToolRefusal::NotPermitted)
+        } else if !self.approved.contains_key(tool) {
             Err(ToolRefusal::NotApproved)
         } else if self.drifted.contains(tool) {
             Err(ToolRefusal::SchemaChanged)
         } else {
             Ok(())
         }
+    }
+
+    /// Whether the access policy lets the caller use `tool`.
+    pub fn permits(&self, tool: &str) -> bool {
+        self.permitted
+            .as_ref()
+            .is_none_or(|permitted| permitted.contains(tool))
     }
 
     /// A session's record that its listing showed `name` with another
@@ -455,7 +476,7 @@ impl ToolPolicy {
             let Some(approved) = self.approved.get(name) else {
                 return false;
             };
-            if self.drifted.contains(name) {
+            if self.drifted.contains(name) || !self.permits(name) {
                 return false;
             }
             let digest = schema_digest(tool.get("inputSchema").unwrap_or(&Value::Null));
@@ -523,6 +544,13 @@ pub mod codes {
     pub const TIMEOUT: i64 = -32051;
     /// A message or the whole response outgrew the gateway's bounds.
     pub const TOO_LARGE: i64 = -32052;
+    /// The call is over a limit (`rate_limited`, `concurrency_limited`):
+    /// the server's policy's, or the gateway's own rate limits (D-044).
+    /// `data.retry_after_seconds` says when to try again.
+    pub const LIMITED: i64 = -32053;
+    /// No budget can cover the call's price, or the end user may not make
+    /// it (`budget_exceeded`, `end_user_not_registered`; D-044).
+    pub const NOT_ADMITTED: i64 = -32054;
 }
 
 /// The client requests the gateway passes on: the lifecycle and the tools
@@ -888,6 +916,7 @@ mod tests {
                 ("stale".into(), schema_digest(&json!({"type": "object"}))),
             ]),
             drifted: HashSet::from(["stale".into()]),
+            permitted: None,
         }
     }
 
@@ -897,6 +926,22 @@ mod tests {
         assert_eq!(policy.check("search"), Ok(()));
         assert_eq!(policy.check("unknown"), Err(ToolRefusal::NotApproved));
         assert_eq!(policy.check("stale"), Err(ToolRefusal::SchemaChanged));
+        // Under an access policy (D-044), only what it permits, whether
+        // approved or not.
+        let limited = ToolPolicy {
+            permitted: Some(HashSet::from(["search".to_owned(), "unknown".to_owned()])),
+            ..policy.clone()
+        };
+        assert_eq!(limited.check("search"), Ok(()));
+        assert_eq!(limited.check("fetch"), Err(ToolRefusal::NotPermitted));
+        assert_eq!(limited.check("unknown"), Err(ToolRefusal::NotApproved));
+        let mut listed = json!({"tools": [
+            {"name": "search", "inputSchema": {"type": "object"}},
+            {"name": "fetch", "inputSchema": {"type": "object"}}
+        ]});
+        assert!(limited.filter_tools(&mut listed).is_empty());
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["tools"][0]["name"], "search");
         assert!(
             ToolRefusal::NotApproved
                 .message("x")

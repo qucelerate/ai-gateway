@@ -263,6 +263,10 @@
     "mcp_server_timeout": {
       "causes": "The server took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS` (or went silent for `GATEWAY_MCP_READ_TIMEOUT_SECONDS`) to answer `initialize`.",
       "action": "Retry later. If the server is slow by design, ask the operator to raise the timeouts."
+    },
+    "mcp_server_not_permitted": {
+      "causes": "The MCP server has an access policy (D-044), and it names neither the API key's service account nor that account's team. Once a server has a policy that sets access, everyone it does not name is refused, from `initialize` on, including requests in a session opened before the policy was set.",
+      "action": "Use a key of a service account the policy names, or ask an administrator to add the account or its team to the server's policy (`PUT .../catalog/mcp-servers/{server}/policy`, or the console's MCP servers page)."
     }
   },
   "admin": {
@@ -1863,6 +1867,15 @@
       "meaning": "The MCP server was reached, but its answers to `initialize` or `tools/list` were errors or out of bounds; no snapshot was stored.",
       "causes": "The server refused the credential, answered with a JSON-RPC error or an HTTP error status, listed more than 1024 tools or 100 pages, sent a response larger than `GATEWAY_MCP_MAX_MESSAGE_BYTES`, or took longer than `GATEWAY_MCP_CALL_TIMEOUT_SECONDS`.",
       "action": "Read the detail, fix the server or its credential, and discover again."
+    },
+    "invalid_mcp_policy": {
+      "status": [
+        422
+      ],
+      "retry": "fix",
+      "meaning": "The MCP server policy is not valid; nothing was changed.",
+      "causes": "More than 200 service accounts or teams, more than 1024 tools in a list or map, an empty or over-long tool name, a limit with neither `calls_per_minute` nor `max_concurrent` or one outside 1 to 1000000, a currency that is not three capital letters, a price below 0 or above 1000000000000, or a team or service account the organization does not have.",
+      "action": "Fix the field `detail` names and send the policy again."
     }
   }
 }

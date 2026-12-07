@@ -81,6 +81,7 @@ pub(crate) async fn admit(
     scope: &QuotaScope,
     end_user: Option<&str>,
     currency: &str,
+    free: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<EndUserAdmission>, AccountingStoreError> {
     let Some(service_account_id) = scope.service_account_id.map(|id| id.0) else {
@@ -131,6 +132,17 @@ pub(crate) async fn admit(
     .fetch_one(&mut *conn)
     .await?;
     let period = PlanPeriod::from_row(&plan.period, plan.period_days);
+    // A request that costs nothing draws nothing, so its currency does not
+    // matter: the user must still be registered and within the plan's rate
+    // limits.
+    if free {
+        return Ok(Some(EndUserAdmission {
+            end_user_id,
+            external_id: external_id.to_owned(),
+            draw: None,
+            limits: plan.limits(),
+        }));
+    }
     if setting.currency != currency {
         let (allowance_remaining, credit_balance) =
             balances(conn, end_user_id, &setting.currency, period, now).await?;

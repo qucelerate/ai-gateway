@@ -164,6 +164,9 @@ pub struct UsageCounters {
     pub audio_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub characters: Option<u64>,
+    /// MCP tool calls (D-044); absent for other operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<u64>,
 }
 impl UsageCounters {
     pub fn from_usage(usage: &Usage) -> Self {
@@ -179,6 +182,7 @@ impl UsageCounters {
             audio_output: value(usage.audio_output_tokens()),
             audio_seconds: value(usage.audio_seconds()),
             characters: value(usage.characters()),
+            calls: value(usage.calls()),
         }
     }
     pub fn confidence(usage: &Usage) -> UsageConfidence {
@@ -217,6 +221,11 @@ pub struct PriceSnapshot {
     pub minor_per_second: i64,
     #[serde(default, skip_serializing_if = "is_zero_price")]
     pub minor_per_character: i64,
+    /// What one MCP tool call costs (D-044): the price an administrator set
+    /// for the tool, zero for an unpriced tool and every other operation.
+    /// Left out of the serialized form when zero.
+    #[serde(default, skip_serializing_if = "is_zero_price")]
+    pub minor_per_call: i64,
 }
 
 /// A price's audio dimensions (D-038), in the order the catalog lists them.
@@ -283,7 +292,32 @@ impl PriceSnapshot {
             audio_output_minor_per_token: 0,
             minor_per_second: 0,
             minor_per_character: 0,
+            minor_per_call: 0,
         })
+    }
+
+    /// A price charging `minor_per_call` for each MCP tool call and nothing
+    /// else (D-044).
+    pub fn per_call(
+        minor_per_call: i64,
+        version: impl Into<String>,
+    ) -> Result<Self, AccountingError> {
+        if minor_per_call < 0 {
+            return Err(AccountingError::NegativePrice);
+        }
+        let mut price = Self::configured(0, 0, 0, version, PricingConfidence::Known)?;
+        price.minor_per_call = minor_per_call;
+        Ok(price)
+    }
+
+    /// The same price, charging `minor_per_call` for each tool call
+    /// (D-044).
+    pub fn with_call_price(mut self, minor_per_call: i64) -> Result<Self, AccountingError> {
+        if minor_per_call < 0 {
+            return Err(AccountingError::NegativePrice);
+        }
+        self.minor_per_call = minor_per_call;
+        Ok(self)
     }
 
     /// The same price, charging `minor_per_image` for each generated image
@@ -349,7 +383,18 @@ impl PriceSnapshot {
     /// Whether the price charges a unit other than tokens (D-037, D-038):
     /// images, seconds or characters. Such a call may report no tokens.
     pub fn priced_by_unit(&self) -> bool {
-        self.image_minor_per_image > 0 || self.minor_per_second > 0 || self.minor_per_character > 0
+        self.image_minor_per_image > 0
+            || self.minor_per_second > 0
+            || self.minor_per_character > 0
+            || self.minor_per_call > 0
+    }
+
+    /// What `calls` MCP tool calls cost at the per-call price (D-044).
+    pub fn reserve_calls(&self, calls: u64) -> Result<BudgetAmount, AccountingError> {
+        let total = (calls as i128)
+            .checked_mul(self.minor_per_call as i128)
+            .ok_or(AccountingError::Overflow)?;
+        BudgetAmount::new(i64::try_from(total).map_err(|_| AccountingError::Overflow)?)
     }
 
     /// What `seconds` of audio and `characters` of text cost at the
@@ -425,6 +470,7 @@ impl PriceSnapshot {
                         minor_per_character: ceiling
                             .minor_per_character
                             .max(price.minor_per_character),
+                        minor_per_call: ceiling.minor_per_call.max(price.minor_per_call),
                         version: ceiling.version,
                         confidence: ceiling.confidence,
                     },
@@ -571,7 +617,8 @@ impl PriceSnapshot {
             optional_billable_counter(c.audio_seconds, self.minor_per_second)?,
             optional_billable_counter(c.characters, self.minor_per_character)?,
         )?;
-        let amount = [audio, images.value(), units.value()]
+        let calls = self.reserve_calls(optional_billable_counter(c.calls, self.minor_per_call)?)?;
+        let amount = [audio, images.value(), units.value(), calls.value()]
             .into_iter()
             .try_fold(tokens.value(), i64::checked_add)
             .ok_or(AccountingError::Overflow)
@@ -1091,6 +1138,49 @@ mod audio_tests {
 
     fn exact(value: u64) -> Option<TokenCounter> {
         Some(TokenCounter::exact(value))
+    }
+
+    #[test]
+    fn tool_calls_are_charged_per_call_and_nothing_else() {
+        let price = PriceSnapshot::per_call(25, "mcp-policy:1").unwrap();
+        assert!(price.priced_by_unit());
+        let usage = Usage::tool_calls(1);
+        let charged = price.charge(&usage).unwrap();
+        assert_eq!(charged.amount.value(), 25);
+        assert_eq!(charged.counters.calls, Some(1));
+        assert_eq!(charged.counters.input, Some(0));
+        assert_eq!(price.reserve_calls(3).unwrap().value(), 75);
+        // Unpriced: free, and still settles.
+        let free = PriceSnapshot::per_call(0, "unpriced").unwrap();
+        assert_eq!(free.charge(&usage).unwrap().amount.value(), 0);
+        assert!(PriceSnapshot::per_call(-1, "x").is_err());
+        // A price without calls leaves them out of its serialized form, so
+        // other prices keep theirs; the ceiling keeps the dearest.
+        let tokens = PriceSnapshot::new(1, 2, 0).unwrap();
+        assert!(
+            !serde_json::to_string(&tokens)
+                .unwrap()
+                .contains("minor_per_call")
+        );
+        let ceiling = PriceSnapshot::ceiling([&tokens, &price]).unwrap();
+        assert_eq!(ceiling.minor_per_call, 25);
+        // Usage without calls serializes as before; with them it round-trips.
+        assert!(
+            !serde_json::to_string(
+                &Usage::complete(
+                    TokenCounter::exact(1),
+                    TokenCounter::exact(1),
+                    None,
+                    None,
+                    None
+                )
+                .unwrap()
+            )
+            .unwrap()
+            .contains("calls")
+        );
+        let round: Usage = serde_json::from_str(&serde_json::to_string(&usage).unwrap()).unwrap();
+        assert_eq!(round, usage);
     }
 
     fn priced(audio: AudioPrices) -> PriceSnapshot {

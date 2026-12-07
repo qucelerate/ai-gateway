@@ -1701,7 +1701,13 @@ fn permission_can_create(
         }
         AuditTargetResource::McpServer => {
             matches!(permission, AdminPermission::CatalogWrite)
-                && matches!(operation, "mcp_server.discover" | "mcp_server.approve")
+                && matches!(
+                    operation,
+                    "mcp_server.discover"
+                        | "mcp_server.approve"
+                        | "mcp_server.policy_set"
+                        | "mcp_server.policy_delete"
+                )
         }
         AuditTargetResource::ModelMasterLink => {
             matches!(permission, AdminPermission::CatalogWrite)

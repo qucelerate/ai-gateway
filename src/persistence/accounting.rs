@@ -357,6 +357,14 @@ pub(crate) struct ReservationRequest {
     /// response 0 opens the session and is admitted as one request; each
     /// later one is not admitted again, and only its tokens are counted.
     pub realtime: Option<RealtimeLink>,
+    /// MCP tool calls (D-044): the calls the reservation holds, at the
+    /// price's per-call rate; zero for every other request.
+    pub calls: u32,
+    /// Whether a request whose hold is zero (an unpriced MCP tool call,
+    /// D-044) is admitted where no budget covers it, as a request with a
+    /// price never is. Its admission, rate limits and trace are as any
+    /// request's.
+    pub free_without_budget: bool,
 }
 
 /// A realtime session's response a reservation holds (D-039).
@@ -447,6 +455,7 @@ struct ReservationRow {
     audio_output_price_minor: i64,
     second_price_minor: i64,
     character_price_minor: i64,
+    call_price_minor: i64,
 }
 impl ReservationRow {
     fn price(&self) -> Result<PriceSnapshot, AccountingStoreError> {
@@ -465,7 +474,8 @@ impl ReservationRow {
             confidence,
         )?
         .with_image_price(self.image_price_minor)?
-        .with_audio_prices(self.audio_prices())?)
+        .with_audio_prices(self.audio_prices())?
+        .with_call_price(self.call_price_minor)?)
     }
 
     fn audio_prices(&self) -> crate::domain::accounting::AudioPrices {
@@ -525,7 +535,8 @@ impl ReservationRow {
                 pricing_confidence,
             )?
             .with_image_price(self.image_price_minor)?
-            .with_audio_prices(audio_prices)?,
+            .with_audio_prices(audio_prices)?
+            .with_call_price(self.call_price_minor)?,
             currency: Currency::new(self.currency)?,
             output_token_cap: cap,
             deployment: self.deployment,
@@ -577,7 +588,7 @@ impl ReservationRow {
     }
 }
 
-const RESERVATION_COLUMNS: &str = "id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,created_at AS _created_at,settlement_fingerprint,api_key_id,image_price_minor,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor";
+const RESERVATION_COLUMNS: &str = "id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,created_at AS _created_at,settlement_fingerprint,api_key_id,image_price_minor,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor,call_price_minor";
 fn scope_sql(time: &str) -> String {
     format!(
         "organization_id=$1 AND currency=$4 AND ((scope_kind='organization' AND team_id IS NULL AND service_account_id IS NULL) OR (scope_kind='team' AND team_id=$2 AND service_account_id IS NULL) OR (scope_kind='service-account' AND service_account_id=$3 AND ((team_id=$2) OR (team_id IS NULL AND $2 IS NULL))) OR (scope_kind='api-key' AND api_key_id=$6)) AND period_start <= {time} AND period_end > {time} AND retired_at IS NULL"
@@ -665,12 +676,22 @@ impl AccountingStore {
             chrono::Duration::from_std(request.ttl).map_err(|_| AccountingError::InvalidTtl)?;
         now.checked_add_signed(ttl)
             .ok_or(AccountingError::Overflow)?;
+        // A free request that says so (an unpriced MCP tool call, D-044)
+        // holds nothing on any budget: no budget is locked, read or needed,
+        // and no end user's allowance is drawn. It is admitted, limited and
+        // traced as any request.
+        let free = request.free_without_budget
+            && admit(&request, i128::MAX, None).is_ok_and(|(_, amount)| amount.value() == 0);
         // With budget leases on: the most this request can hold, which a
         // lease must have room for to admit it without the budget's row, and
         // leases taken (in their own transactions) where they are worth it.
         // A realtime session's reservations take none: a response's hold
         // grows in place (D-039), on its buckets' rows.
-        let leasing = match self.leases.as_ref().filter(|_| request.realtime.is_none()) {
+        let leasing = match self
+            .leases
+            .as_ref()
+            .filter(|_| request.realtime.is_none() && !free)
+        {
             Some(leases) => match admit(&request, i128::from(i64::MAX), None) {
                 Ok((_, most)) => {
                     let buckets = self
@@ -803,6 +824,7 @@ impl AccountingStore {
             &request.scope,
             request.end_user.as_deref(),
             request.currency.as_str(),
+            free,
             now,
         )
         .await?;
@@ -831,6 +853,7 @@ impl AccountingStore {
         let token_room = min_room(policy_token_room, user_token_room);
         let draw = end_user
             .as_ref()
+            .filter(|_| !free)
             .and_then(|admission| admission.draw.clone());
         let draw_ids = draw.as_ref().map(|d| d.bucket_ids()).unwrap_or_default();
         let sql = format!(
@@ -838,16 +861,20 @@ impl AccountingStore {
             scope_sql("$5"),
             if leasing.is_some() { "" } else { " FOR UPDATE" }
         );
-        let mut locked = sqlx::query_as::<_, LockedBucketRow>(&sql)
-            .bind(request.scope.organization_id.0)
-            .bind(request.scope.team_id.map(|v| v.0))
-            .bind(request.scope.service_account_id.map(|v| v.0))
-            .bind(request.currency.as_str())
-            .bind(now)
-            .bind(request.scope.api_key_id.map(|v| v.0))
-            .bind(&draw_ids)
-            .fetch_all(&mut *tx)
-            .await?;
+        let mut locked = if free {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, LockedBucketRow>(&sql)
+                .bind(request.scope.organization_id.0)
+                .bind(request.scope.team_id.map(|v| v.0))
+                .bind(request.scope.service_account_id.map(|v| v.0))
+                .bind(request.currency.as_str())
+                .bind(now)
+                .bind(request.scope.api_key_id.map(|v| v.0))
+                .bind(&draw_ids)
+                .fetch_all(&mut *tx)
+                .await?
+        };
         if let Some((leases, most)) = leasing {
             // Read unlocked above: a budget a lease covers is never locked.
             // Its row stands in for the lease, with exactly the lease's hold
@@ -888,7 +915,7 @@ impl AccountingStore {
             .into_iter()
             .partition(|bucket| bucket.end_user_id.is_none());
         let buckets: Vec<BucketRow> = buckets.into_iter().map(LockedBucketRow::budget).collect();
-        if buckets.is_empty() {
+        if buckets.is_empty() && !free {
             return Err(AccountingStoreError::NoBudget);
         }
         let end_user_draw = match (&end_user, &draw) {
@@ -1093,6 +1120,7 @@ impl AccountingStore {
                 scope,
                 end_user_name.as_deref(),
                 currency,
+                false,
                 now,
             )
             .await?;
@@ -1779,6 +1807,7 @@ impl AccountingStore {
                     &request.scope,
                     request.end_user.as_deref(),
                     request.currency.as_str(),
+                    false,
                     now,
                 )
                 .await?
@@ -1968,7 +1997,23 @@ impl AccountingStore {
         id: ReservationId,
         settlement: Settlement,
     ) -> Result<ReservationState, AccountingStoreError> {
-        self.release_claimed(organization_id, id, settlement, "refused")
+        self.release_claimed(organization_id, id, settlement, "refused", false)
+            .await
+    }
+
+    /// Releases at nothing the reservation of an MCP tool call that was
+    /// never sent (D-044), as [`Self::release_refused`]; and, unlike it,
+    /// one that expiry already made unknown, whose holds return to every
+    /// budget and whose reconciliation item is resolved (`settlement`):
+    /// the call's record proves it did no work. A reservation already
+    /// released is a replay (`Released`).
+    pub async fn release_unsent_mcp_call(
+        &self,
+        organization_id: OrganizationId,
+        id: ReservationId,
+        settlement: Settlement,
+    ) -> Result<ReservationState, AccountingStoreError> {
+        self.release_claimed(organization_id, id, settlement, "refused", true)
             .await
     }
 
@@ -1982,7 +2027,7 @@ impl AccountingStore {
         id: ReservationId,
         settlement: Settlement,
     ) -> Result<ReservationState, AccountingStoreError> {
-        self.release_claimed(organization_id, id, settlement, "released")
+        self.release_claimed(organization_id, id, settlement, "released", false)
             .await
     }
 
@@ -1992,20 +2037,21 @@ impl AccountingStore {
         id: ReservationId,
         settlement: Settlement,
         trace_outcome: &str,
+        unsent_mcp_call: bool,
     ) -> Result<ReservationState, AccountingStoreError> {
         if settlement.usage.is_some() {
             return Err(AccountingStoreError::NotSettleable);
         }
         let mut tx = self.pool.begin().await?;
-        let row: Option<(String, Uuid)> = sqlx::query_as(
-            "SELECT state,trace_id FROM gateway.accounting_reservation
+        let row: Option<(String, Uuid, i32)> = sqlx::query_as(
+            "SELECT state,trace_id,calls FROM gateway.accounting_reservation
              WHERE organization_id=$1 AND id=$2 FOR UPDATE",
         )
         .bind(organization_id.0)
         .bind(id.0)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((state, trace_id)) = row else {
+        let Some((state, trace_id, calls)) = row else {
             return Err(AccountingStoreError::NotSettleable);
         };
         if trace_id != settlement.trace_id.0 {
@@ -2026,11 +2072,18 @@ impl AccountingStore {
             &settlement.timings,
         )
         .await?;
+        // Only an MCP call's reservation is released out of unknown.
+        let unsent_mcp_call = unsent_mcp_call && calls == 1;
         match state.as_str() {
             "claimed" => {}
+            "unknown" if unsent_mcp_call => {}
             "unknown" => {
                 tx.commit().await?;
                 return Ok(ReservationState::Unknown);
+            }
+            "released" if unsent_mcp_call => {
+                tx.commit().await?;
+                return Ok(ReservationState::Released);
             }
             _ => return Err(AccountingStoreError::NotSettleable),
         }
@@ -2069,12 +2122,15 @@ impl AccountingStore {
         }
         sqlx::query(
             "UPDATE gateway.accounting_reservation SET state='released'
-             WHERE organization_id=$1 AND id=$2 AND state='claimed'",
+             WHERE organization_id=$1 AND id=$2 AND state IN ('claimed','unknown')",
         )
         .bind(organization_id.0)
         .bind(id.0)
         .execute(&mut *tx)
         .await?;
+        if state == "unknown" {
+            resolve_reconciliation(&mut tx, id).await?;
+        }
         finalize_trace(
             &mut tx,
             settlement.trace_id,
@@ -2365,7 +2421,9 @@ impl AccountingStore {
         )
         .await?;
         let allocations = sqlx::query_as::<_, AllocationRow>("SELECT id,quota_bucket_id,reserved_minor,draw_rank,lease_id FROM gateway.accounting_allocation WHERE reservation_id=$1 AND state='held' ORDER BY quota_bucket_id FOR UPDATE").bind(id.0).fetch_all(&mut *tx).await?;
-        if allocations.is_empty() {
+        // Only a free request no budget covered holds nothing (D-044); it
+        // settles at zero.
+        if allocations.is_empty() && calculation.amount.value() > 0 {
             return Err(AccountingStoreError::NotSettleable);
         }
         let charges = allocation_charges(&allocations, calculation.amount.value());
@@ -2935,9 +2993,12 @@ fn admit(
             .reserve_units(request.audio_seconds, request.characters)?
             .value(),
     );
+    // Tool calls (D-044) too.
+    let call_amount = i128::from(price.reserve_calls(u64::from(request.calls))?.value());
     let fixed_amount = allowance_amount
         .checked_add(image_amount)
         .and_then(|value| value.checked_add(unit_amount))
+        .and_then(|value| value.checked_add(call_amount))
         .ok_or(AccountingError::Overflow)?;
     let available_output = available
         .checked_sub(input_amount.value() as i128)
@@ -3222,7 +3283,7 @@ async fn insert_usage(
             .transpose()
             .map_err(|_| AccountingError::Overflow)
     };
-    sqlx::query("INSERT INTO gateway.accounting_usage (id,reservation_id,organization_id,currency,confidence,input_tokens,output_tokens,cached_input_tokens,reasoning_tokens,other_tokens,amount_minor,completeness,finality,images,audio_input_tokens,audio_output_tokens,audio_seconds,characters) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)").bind(id).bind(reservation_id.0).bind(organization_id.0).bind(currency).bind(confidence).bind(i(c.input)?).bind(i(c.output)?).bind(i(c.cached_input)?).bind(i(c.reasoning)?).bind(i(c.other)?).bind(calculation.map(|value| value.amount.value())).bind(completeness).bind(finality).bind(i(c.images)?).bind(i(c.audio_input)?).bind(i(c.audio_output)?).bind(i(c.audio_seconds)?).bind(i(c.characters)?).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO gateway.accounting_usage (id,reservation_id,organization_id,currency,confidence,input_tokens,output_tokens,cached_input_tokens,reasoning_tokens,other_tokens,amount_minor,completeness,finality,images,audio_input_tokens,audio_output_tokens,audio_seconds,characters,calls) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)").bind(id).bind(reservation_id.0).bind(organization_id.0).bind(currency).bind(confidence).bind(i(c.input)?).bind(i(c.output)?).bind(i(c.cached_input)?).bind(i(c.reasoning)?).bind(i(c.other)?).bind(calculation.map(|value| value.amount.value())).bind(completeness).bind(finality).bind(i(c.images)?).bind(i(c.audio_input)?).bind(i(c.audio_output)?).bind(i(c.audio_seconds)?).bind(i(c.characters)?).bind(i(c.calls)?).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -3434,7 +3495,7 @@ async fn insert_reservation(
         PricingConfidence::Known => "known",
         PricingConfidence::Conservative => "conservative",
     };
-    sqlx::query("INSERT INTO gateway.accounting_reservation (id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,claimed_at,failover_of,attempt,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,end_user_id,token_bound,rate_lease_id,rate_admitted_at,rate_lease_ticket,api_key_id,tokens_counted_at,created_at,images,image_price_minor,image_size,image_quality,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor,realtime_session_id,realtime_response) VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $35 THEN 'claimed' ELSE 'reserved' END,CASE WHEN $35 THEN CURRENT_TIMESTAMP END,$31,$32,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$33,$34,$36,$37,$38,$39,(SELECT COALESCE(f.tokens_counted_at,f.created_at) FROM gateway.accounting_reservation f WHERE f.organization_id=$2 AND f.id=$31),clock_timestamp(),$40,$41,$42,$43,$44,$45,$46,$47,$48,$49)")
+    sqlx::query("INSERT INTO gateway.accounting_reservation (id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,state,claimed_at,failover_of,attempt,reserved_minor,expires_at,output_token_cap,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency,deployment,model,trace_id,catalog_release_id,catalog_route_id,catalog_deployment_id,catalog_price_id,catalog_digest,catalog_operation,catalog_family,catalog_price_source,catalog_chat_input_count_mode,catalog_price_override_id,end_user_id,token_bound,rate_lease_id,rate_admitted_at,rate_lease_ticket,api_key_id,tokens_counted_at,created_at,images,image_price_minor,image_size,image_quality,audio_input_price_minor,audio_output_price_minor,second_price_minor,character_price_minor,realtime_session_id,realtime_response,calls,call_price_minor) VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $35 THEN 'claimed' ELSE 'reserved' END,CASE WHEN $35 THEN CURRENT_TIMESTAMP END,$31,$32,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$33,$34,$36,$37,$38,$39,(SELECT COALESCE(f.tokens_counted_at,f.created_at) FROM gateway.accounting_reservation f WHERE f.organization_id=$2 AND f.id=$31),clock_timestamp(),$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51)")
             .bind(id.0)
             .bind(request.scope.organization_id.0)
             .bind(request.scope.team_id.map(|v| v.0))
@@ -3484,6 +3545,8 @@ async fn insert_reservation(
             .bind(request.price.minor_per_character)
             .bind(request.realtime.map(|link| link.session_id))
             .bind(request.realtime.map(|link| i32::try_from(link.response)).transpose().map_err(|_| AccountingError::Overflow)?)
+            .bind(i32::try_from(request.calls).map_err(|_| AccountingError::Overflow)?)
+            .bind(request.price.minor_per_call)
             .execute(&mut **tx)
             .await?;
     sqlx::query("INSERT INTO gateway.accounting_price_snapshot (organization_id,reservation_id,input_price_minor,output_price_minor,cached_input_price_minor,reasoning_price_minor,other_price_minor,price_version,pricing_confidence,currency) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")

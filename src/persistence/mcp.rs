@@ -178,7 +178,7 @@ pub enum SessionEnd {
 }
 
 impl SessionEnd {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Deleted => "deleted",
             Self::Expired => "expired",
@@ -227,7 +227,8 @@ pub struct CallRecord {
     pub server: String,
     pub tool: String,
     pub request_id: String,
-    pub started_at: DateTime<Utc>,
+    /// How long it ran; the record's start is the database's clock less
+    /// this.
     pub latency_ms: i64,
     pub outcome: CallOutcome,
     pub error_code: Option<String>,
@@ -513,6 +514,7 @@ impl McpStore {
         Ok(ToolPolicy {
             approved: approved_tools,
             drifted,
+            permitted: None,
         })
     }
 
@@ -590,30 +592,9 @@ impl McpStore {
         Ok(())
     }
 
+    /// Records a call as it ended, refused before it was admitted.
     pub async fn record_call(&self, call: &CallRecord) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO gateway.mcp_tool_call
-                 (id, organization_id, service_account_id, team_id, api_key_id, end_user,
-                  session_id, server, tool, request_id, started_at, latency_ms, outcome,
-                  error_code)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(call.organization_id.0)
-        .bind(call.service_account_id)
-        .bind(call.team_id)
-        .bind(call.api_key_id)
-        .bind(&call.end_user)
-        .bind(call.session_id)
-        .bind(&call.server)
-        .bind(&call.tool)
-        .bind(&call.request_id)
-        .bind(call.started_at)
-        .bind(call.latency_ms)
-        .bind(call.outcome.as_str())
-        .bind(&call.error_code)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        super::mcp_policy::insert_call(&mut conn, Uuid::new_v4(), call, true).await
     }
 }

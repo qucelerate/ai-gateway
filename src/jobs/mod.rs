@@ -300,6 +300,117 @@ pub struct Worker {
     /// copies history when `GATEWAY_CLICKHOUSE_URL` is set; otherwise only
     /// turns an abandoned sink off.
     pub analytics_sink: analytics_sink::AnalyticsSinkRunner,
+    /// The MCP gateway's sessions and calls (D-044): idle sessions are
+    /// marked expired and calls a process never finished are finished.
+    pub mcp: McpSweep,
+}
+
+/// What the MCP sweep needs: the store and how long sessions and calls
+/// last.
+#[derive(Clone)]
+pub struct McpSweep {
+    pub store: crate::persistence::mcp::McpStore,
+    /// Releases the reservations of calls never sent.
+    pub accounting: AccountingStore,
+    /// How long a session may sit unused.
+    pub session_idle: Duration,
+    /// How long a call may be in flight before it is taken as abandoned:
+    /// the call timeout and a grace.
+    pub call_stale: Duration,
+}
+
+/// What one MCP sweep did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct McpSwept {
+    /// Idle sessions marked expired.
+    pub sessions: u64,
+    /// Calls in flight past their deadline, finished as abandoned.
+    pub calls: u64,
+    /// Reservations of calls never sent, released at nothing.
+    pub released: u64,
+}
+
+/// One MCP sweep (D-044): ends idle sessions (`expired`), finishes
+/// abandoned calls (`upstream_failure`, `abandoned`), then releases at
+/// nothing every reservation still held for a call that ended unsent,
+/// and records the call's charge as 0. Nothing is deleted. A release that
+/// fails is logged and tried again next time.
+pub async fn sweep_mcp_once(sweep: &McpSweep) -> Result<McpSwept, sqlx::Error> {
+    let (sessions, calls) = sweep
+        .store
+        .sweep(sweep.session_idle, sweep.call_stale)
+        .await?;
+    // Batches until none is left, up to a cap a run cannot outgrow; what
+    // a failed release leaves is tried again next time.
+    let mut released = 0;
+    let mut failed = std::collections::HashSet::new();
+    for _ in 0..MCP_RELEASE_BATCHES {
+        let batch = sweep.store.unsent_reservations(MCP_RELEASE_BATCH).await?;
+        let full = batch.len() as i64 == MCP_RELEASE_BATCH;
+        let mut progressed = false;
+        for (organization, reservation_id) in batch {
+            if failed.contains(&reservation_id) {
+                continue;
+            }
+            match release_unsent(sweep, organization, reservation_id).await {
+                Ok(()) => {
+                    released += 1;
+                    progressed = true;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "releasing an unsent MCP call's reservation failed");
+                    failed.insert(reservation_id);
+                }
+            }
+        }
+        if !full || !progressed {
+            break;
+        }
+    }
+    Ok(McpSwept {
+        sessions,
+        calls,
+        released,
+    })
+}
+
+/// Unsent MCP calls' reservations released per batch, and batches per
+/// sweep.
+const MCP_RELEASE_BATCH: i64 = 100;
+const MCP_RELEASE_BATCHES: usize = 50;
+
+/// Releases one unsent MCP call's reservation and records the call's
+/// charge as 0.
+async fn release_unsent(
+    sweep: &McpSweep,
+    organization: uuid::Uuid,
+    reservation_id: uuid::Uuid,
+) -> Result<(), String> {
+    let reservation = sweep
+        .accounting
+        .find_reservation(
+            OrganizationId(organization),
+            crate::domain::accounting::ReservationId(reservation_id),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or_else(|| "the reservation is gone".to_owned())?;
+    crate::application::accounting::release_unsent_mcp_call(&sweep.accounting, &reservation)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let call = reservation
+        .idempotency_key
+        .strip_prefix("mcp-call:")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok());
+    if let Some(call) = call
+        && let Err(error) = sweep
+            .store
+            .charge_call(call, 0, reservation.currency.as_str())
+            .await
+    {
+        tracing::warn!(%error, "recording an unsent MCP call's charge failed");
+    }
+    Ok(())
 }
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -366,6 +477,7 @@ pub async fn run_worker(worker: Worker) -> Result<(), WorkerError> {
         () = batch_loop(&worker.batches) => Ok(()),
         () = conditions_loop(&worker.conditions) => Ok(()),
         () = analytics_sink_loop(&worker.analytics_sink) => Ok(()),
+        () = mcp_loop(&worker.mcp) => Ok(()),
     }
 }
 
@@ -456,6 +568,29 @@ async fn batch_loop(runner: &batches::BatchRunner) {
 /// Counts one run of a worker task.
 fn ran(task: &'static str, ok: bool) {
     metrics().inc(&WORKER_RUNS, &[task, if ok { "ok" } else { "error" }]);
+}
+
+/// Sweeps the MCP gateway's sessions and calls as often as reservations
+/// are recovered; a failure is logged and retried next tick.
+async fn mcp_loop(sweep: &McpSweep) {
+    let mut tick = ticker(RECOVERY_INTERVAL);
+    loop {
+        tick.tick().await;
+        let swept = sweep_mcp_once(sweep).await;
+        ran("mcp_sweep", swept.is_ok());
+        match swept {
+            Ok(swept) if swept == McpSwept::default() => {}
+            Ok(swept) => {
+                tracing::info!(
+                    sessions = swept.sessions,
+                    calls = swept.calls,
+                    released = swept.released,
+                    "idle MCP sessions and abandoned calls ended, unsent calls released"
+                );
+            }
+            Err(error) => tracing::warn!(%error, "MCP sweep failed"),
+        }
+    }
 }
 
 async fn recovery_loop(accounting: &AccountingStore) -> Result<(), WorkerError> {

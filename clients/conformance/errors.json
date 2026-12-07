@@ -463,6 +463,13 @@
       "reserved": false,
       "retry": "none",
       "description": "The MCP server did not answer within the gateway's timeout. It may have done the work."
+    },
+    {
+      "code": "mcp_server_not_permitted",
+      "status": 403,
+      "reserved": false,
+      "retry": "none",
+      "description": "The MCP server's access policy names neither the API key's service account nor its team, so the key may not use the server. An administrator grants it in the server's policy."
     }
   ]
 }

@@ -29,19 +29,21 @@ use crate::domain::{
     admin::{
         AdminIdempotencyKey, AdminOperation, AdminPermission, AdminScope, IdempotencyResultMetadata,
     },
-    audit::{AuditAction, AuditTargetResource},
+    audit::{AuditAction, AuditSnapshot, AuditTargetResource},
     credentials::{CredentialCipher, MCP_CREDENTIAL_FAMILY},
     identity::{OrganizationId, UserAccountId},
     mcp::{
         Drift, MAX_SNAPSHOT_TOOLS, McpAuth, Message, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
         SESSION_HEADER, SnapshotTool, SseParser, diff, snapshot_digest,
     },
-    version::{IfMatch, VersionConflict},
+    mcp_policy::{McpPolicyError, McpPolicyInput, McpPolicyView},
+    version::{IfMatch, ResourceVersion, VersionConflict},
 };
 use crate::jobs::egress::{DeliveryPolicy, EgressError, pinned_client};
 use crate::persistence::{
     admin::{AdminMutationRequest, AdminStore, AdminStoreError, HoldStart, MutationStart},
     mcp::{Approval, ApprovedSnapshot, McpStore, NewSnapshot, ServerRow, ServerView, Snapshot},
+    mcp_policy::{CALL_OUTCOMES, CallQuery, CallView},
     provider_credentials::ProviderCredentialStore,
 };
 
@@ -52,6 +54,14 @@ pub const ROUTE_MCP_DISCOVER: &str =
     "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/discover";
 pub const ROUTE_MCP_APPROVE: &str =
     "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/approve";
+pub const ROUTE_MCP_POLICY: &str =
+    "/api/admin/v1/organizations/{org}/catalog/mcp-servers/{server}/policy";
+pub const ROUTE_MCP_CALLS: &str = "/api/admin/v1/organizations/{org}/catalog/mcp-calls";
+
+/// How long past its deadline an unfinished tool call is taken as abandoned
+/// (D-044): its record no longer counts in flight, the worker finishes it,
+/// and its reservation outlives the deadline by as much.
+pub const CALL_GRACE: Duration = Duration::from_secs(60);
 
 /// How long discovery holds its idempotency key while it calls the server.
 const DISCOVERY_HOLD: Duration = Duration::from_secs(300);
@@ -578,6 +588,10 @@ pub enum McpAdminError {
     NotFound,
     /// Discovery could not reach or use the server.
     Discovery(DiscoveryError),
+    /// The policy is not one the gateway takes (D-044).
+    InvalidPolicy(McpPolicyError),
+    /// A calls list's filter is not one it takes; the text says which.
+    InvalidQuery(&'static str),
     VersionConflict(VersionConflict),
     IdempotencyConflict,
     IdempotencyInProgress,
@@ -604,6 +618,13 @@ pub struct ToolsView {
     /// From the approved snapshot (or none) to the latest; absent until a
     /// discovery has run.
     pub drift: Option<Drift>,
+}
+
+/// A policy written: as stored, and whether the server had none in force.
+#[derive(Clone, Debug)]
+pub struct PolicyWrite {
+    pub policy: McpPolicyView,
+    pub created: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -912,6 +933,254 @@ impl McpAdminService {
             }
         }
     }
+
+    /// The server's policy (D-044); one never set (or removed) is shown
+    /// open, unlimited and unpriced, at version 0. The server need not be
+    /// in the active release: a policy outlives releases, as approvals do.
+    pub async fn policy(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        name: &str,
+    ) -> Result<McpPolicyView, McpAdminError> {
+        self.authorize(actor, organization_id, AdminPermission::CatalogRead)
+            .await?;
+        if !crate::domain::mcp::valid_server_name(name) {
+            return Err(McpAdminError::NotFound);
+        }
+        let mut conn = self.gateway.store().pool().acquire().await?;
+        if let Some(view) = McpStore::policy_view(&mut conn, organization_id, name).await? {
+            return Ok(view);
+        }
+        // None in force: open, at version 0, or at the version its removal
+        // left, which the next write must name.
+        let version = McpStore::removed_policy_version(&mut conn, organization_id, name).await?;
+        Ok(McpPolicyView {
+            version: version.unwrap_or(0),
+            ..McpPolicyView::unset(name)
+        })
+    }
+
+    /// Replaces the server's policy (D-044): who may use it and which of its
+    /// tools, their limits and their prices. It applies to the next call
+    /// each process admits. Audited `mcp_server.policy_set`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_policy(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        name: &str,
+        input: McpPolicyInput,
+        if_match: IfMatch,
+        idempotency_key: AdminIdempotencyKey,
+        request_id: Uuid,
+    ) -> Result<MutationOutcome<PolicyWrite>, McpAdminError> {
+        if !crate::domain::mcp::valid_server_name(name) {
+            return Err(McpAdminError::NotFound);
+        }
+        let input = input.validate().map_err(McpAdminError::InvalidPolicy)?;
+        let target_id = policy_id(organization_id, name);
+        let request = AdminMutationRequest {
+            actor_id: actor,
+            organization_id,
+            scope: AdminScope::Organization(organization_id),
+            permission: AdminPermission::CatalogWrite,
+            route: ROUTE_MCP_POLICY.into(),
+            method: "PUT".into(),
+            operation: operation("mcp_server.policy_set"),
+            idempotency_key,
+            target_id,
+            parent_id: None,
+            target: AuditTargetResource::McpServer,
+            audit_action: audit_action("mcp_server.policy_set"),
+            if_match,
+            request_id,
+            body: json!({ "server": name, "policy": input }),
+        };
+        match self
+            .admin
+            .coordinator()
+            .begin(request)
+            .await
+            .map_err(map_admin_error)?
+        {
+            MutationStart::Replay(record) => {
+                let snapshot = record
+                    .response_metadata
+                    .and_then(|metadata| metadata.snapshot)
+                    .ok_or(McpAdminError::NotFound)?;
+                Ok(MutationOutcome {
+                    item: PolicyWrite {
+                        policy: serde_json::from_value(snapshot).map_err(|_| {
+                            McpAdminError::Store("recorded response snapshot is invalid".into())
+                        })?,
+                        created: false,
+                    },
+                    replayed: true,
+                })
+            }
+            MutationStart::New(mut mutation) => {
+                let tx = mutation.transaction();
+                McpStore::check_principals(tx, organization_id, &input)
+                    .await?
+                    .map_err(McpAdminError::InvalidPolicy)?;
+                let created =
+                    McpStore::upsert_policy(tx, organization_id, target_id, name, &input, actor)
+                        .await?;
+                let stored = McpStore::policy_view(tx, organization_id, name)
+                    .await?
+                    .ok_or(McpAdminError::NotFound)?;
+                let next = mutation.next_version();
+                let policy = McpPolicyView {
+                    version: next.get(),
+                    ..stored
+                };
+                let snapshot = serde_json::to_value(&policy)
+                    .map_err(|_| McpAdminError::Store("policy is not serializable".into()))?;
+                mutation
+                    .commit(
+                        previous(next).map(|version| AuditSnapshot {
+                            version: Some(version),
+                            ..Default::default()
+                        }),
+                        Some(AuditSnapshot {
+                            version: Some(next.get()),
+                            ..Default::default()
+                        }),
+                        Some(IdempotencyResultMetadata {
+                            resource_id: target_id,
+                            version: Some(next.get()),
+                            secret_unavailable_on_replay: false,
+                            snapshot: Some(snapshot),
+                        }),
+                    )
+                    .await
+                    .map_err(map_admin_error)?;
+                Ok(MutationOutcome {
+                    item: PolicyWrite { policy, created },
+                    replayed: false,
+                })
+            }
+        }
+    }
+
+    /// Removes the server's policy: it is marked deleted, kept, and the
+    /// server is open to every `mcp` key, unlimited and unpriced again.
+    /// Audited `mcp_server.policy_deleted`.
+    pub async fn delete_policy(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        name: &str,
+        if_match: IfMatch,
+        idempotency_key: AdminIdempotencyKey,
+        request_id: Uuid,
+    ) -> Result<MutationOutcome<()>, McpAdminError> {
+        if !crate::domain::mcp::valid_server_name(name) {
+            return Err(McpAdminError::NotFound);
+        }
+        let target_id = policy_id(organization_id, name);
+        let request = AdminMutationRequest {
+            actor_id: actor,
+            organization_id,
+            scope: AdminScope::Organization(organization_id),
+            permission: AdminPermission::CatalogWrite,
+            route: ROUTE_MCP_POLICY.into(),
+            method: "DELETE".into(),
+            operation: operation("mcp_server.policy_delete"),
+            idempotency_key,
+            target_id,
+            parent_id: None,
+            target: AuditTargetResource::McpServer,
+            audit_action: audit_action("mcp_server.policy_deleted"),
+            if_match,
+            request_id,
+            body: json!({ "server": name }),
+        };
+        match self
+            .admin
+            .coordinator()
+            .begin(request)
+            .await
+            .map_err(map_admin_error)?
+        {
+            MutationStart::Replay(_) => Ok(MutationOutcome {
+                item: (),
+                replayed: true,
+            }),
+            MutationStart::New(mut mutation) => {
+                let tx = mutation.transaction();
+                if !McpStore::remove_policy(tx, organization_id, name, actor).await? {
+                    return Err(McpAdminError::NotFound);
+                }
+                let next = mutation.next_version();
+                mutation
+                    .commit(
+                        previous(next).map(|version| AuditSnapshot {
+                            version: Some(version),
+                            ..Default::default()
+                        }),
+                        None,
+                        Some(IdempotencyResultMetadata {
+                            resource_id: target_id,
+                            version: Some(next.get()),
+                            secret_unavailable_on_replay: false,
+                            snapshot: None,
+                        }),
+                    )
+                    .await
+                    .map_err(map_admin_error)?;
+                Ok(MutationOutcome {
+                    item: (),
+                    replayed: false,
+                })
+            }
+        }
+    }
+
+    /// The organization's recorded tool calls (D-044), newest first.
+    pub async fn calls(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        query: &CallQuery,
+        page_size: u32,
+        before: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+    ) -> Result<(Vec<CallView>, bool), McpAdminError> {
+        self.authorize(actor, organization_id, AdminPermission::CatalogRead)
+            .await?;
+        if let Some(outcome) = &query.outcome
+            && !CALL_OUTCOMES.contains(&outcome.as_str())
+        {
+            return Err(McpAdminError::InvalidQuery(
+                "outcome must be ok, tool_error, refused, upstream_failure, timeout or in_flight",
+            ));
+        }
+        if query
+            .server
+            .as_deref()
+            .is_some_and(|server| !crate::domain::mcp::valid_server_name(server))
+        {
+            return Err(McpAdminError::InvalidQuery("server is not a server name"));
+        }
+        if query
+            .tool
+            .as_deref()
+            .is_some_and(|tool| tool.is_empty() || tool.len() > 256)
+        {
+            return Err(McpAdminError::InvalidQuery("tool must be 1 to 256 bytes"));
+        }
+        if let (Some(from), Some(to)) = (query.from, query.to)
+            && from >= to
+        {
+            return Err(McpAdminError::InvalidQuery("from must be before to"));
+        }
+        Ok(self
+            .gateway
+            .store()
+            .list_calls(organization_id, query, page_size, before)
+            .await?)
+    }
 }
 
 impl<'de> Deserialize<'de> for Approval {
@@ -936,6 +1205,17 @@ impl<'de> Deserialize<'de> for Approval {
 /// The version resource every discovery and approval of a server advances.
 fn server_id(organization_id: OrganizationId, name: &str) -> Uuid {
     deterministic_target_id(&["mcp_server", &organization_id.0.to_string(), name])
+}
+
+/// The version resource of the server's policy (D-044), apart from its
+/// discoveries and approvals', so an approval never conflicts with an edit
+/// of the policy.
+fn policy_id(organization_id: OrganizationId, name: &str) -> Uuid {
+    deterministic_target_id(&["mcp_server_policy", &organization_id.0.to_string(), name])
+}
+
+fn previous(next: ResourceVersion) -> Option<u64> {
+    next.get().checked_sub(1).filter(|version| *version > 0)
 }
 
 fn operation(value: &str) -> AdminOperation {
@@ -1062,6 +1342,65 @@ mod tests {
             "McpServerView",
             &serde_json::to_value(&server).unwrap(),
             &["header_name", "credential"],
+        );
+        // The policy (D-044), every part set.
+        let policy: McpPolicyInput = serde_json::from_value(json!({
+            "access": {"service_account_ids": [Uuid::nil()], "team_ids": [], "tools": ["search"]},
+            "limits": {"default": {"calls_per_minute": 60, "max_concurrent": 2},
+                       "tools": {"search": {"calls_per_minute": 10}}},
+            "prices": {"currency": "USD", "tools": {"search": 10000}},
+        }))
+        .unwrap();
+        let view = McpPolicyView {
+            server: "github".into(),
+            access: policy.access,
+            limits: policy.limits,
+            prices: policy.prices,
+            version: 1,
+            updated_at: Some(now),
+        };
+        let view = serde_json::to_value(&view).unwrap();
+        check("McpPolicy", &view, &[]);
+        check("McpAccess", &view["access"], &[]);
+        check("McpLimits", &view["limits"], &["default", "tools"]);
+        check(
+            "McpCallLimit",
+            &view["limits"]["default"],
+            &["calls_per_minute", "max_concurrent"],
+        );
+        check("McpPrices", &view["prices"], &[]);
+        let call = CallView {
+            id: Uuid::nil(),
+            server: "github".into(),
+            tool: "search".into(),
+            outcome: "ok".into(),
+            error_code: Some("x".into()),
+            service_account_id: Uuid::nil(),
+            team_id: Some(Uuid::nil()),
+            api_key_id: Some(Uuid::nil()),
+            end_user: Some("u".into()),
+            session_id: Some(Uuid::nil()),
+            request_id: "r".into(),
+            started_at: now,
+            latency_ms: Some(1),
+            trace_id: Some(Uuid::nil()),
+            amount_minor: Some(0),
+            currency: Some("USD".into()),
+        };
+        check(
+            "McpCall",
+            &serde_json::to_value(&call).unwrap(),
+            &[
+                "error_code",
+                "team_id",
+                "api_key_id",
+                "end_user",
+                "session_id",
+                "latency_ms",
+                "trace_id",
+                "amount_minor",
+                "currency",
+            ],
         );
     }
 }

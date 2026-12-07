@@ -5,7 +5,11 @@
 //! tools on both, one answering JSON and one event streams; unapproved and
 //! drifted tools are refused without reaching the server; sessions are the
 //! gateway's own, bound to the key, and expire; bounds and the timeout are
-//! enforced; and every call is recorded with its outcome.
+//! enforced; and every call is recorded with its outcome. Milestone 2
+//! (D-044): a server's policy limits who may use it and which tools, how
+//! often and how many at once, and what a call costs; priced calls are
+//! reserved and settled against budgets; content is traced as the
+//! organization's policy says; and the worker's sweep ends idle sessions.
 //!
 //! Needs `GATEWAY_TEST_DATABASE_URL`.
 
@@ -557,19 +561,22 @@ async fn session(pool: &PgPool, crypto: &AuthCrypto, user: UserAccountId) -> (St
     (session.token.clone(), browser)
 }
 
-/// Waits until the organization's call records stop arriving: each is
-/// written by a task of its own once the call ends.
+/// Waits until the organization's call records stop arriving, none is in
+/// flight, and every reserved one has its charge: a call's settlement and
+/// charge follow its answer in a task of its own.
 async fn settled(pool: &PgPool, org: OrganizationId) {
     let mut last = -1_i64;
-    for _ in 0..50 {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM gateway.mcp_tool_call WHERE organization_id = $1",
+    for _ in 0..100 {
+        let (count, open): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE outcome IS NULL
+                                                  OR (trace_id IS NOT NULL AND amount_minor IS NULL))
+             FROM gateway.mcp_tool_call WHERE organization_id = $1",
         )
         .bind(org.0)
         .fetch_one(pool)
         .await
         .unwrap();
-        if count == last {
+        if count == last && open == 0 {
             return;
         }
         last = count;
@@ -1612,5 +1619,1099 @@ async fn the_data_plane_serves_the_mcp_gateway_with_its_role() {
     assert_eq!(drifted.len(), 1, "{drifted:?}");
     assert!(drifted[0].ends_with(":echo"), "{drifted:?}");
     assert_eq!(end.as_deref(), Some("deleted"));
+    pool.close().await;
+}
+
+/// The server's policy (D-044) against one fake server: access by service
+/// account and team, tools filtered and refused, per-tool rate and
+/// concurrency limits, priced calls reserved and settled against a budget
+/// (and refused over it), traces with content only where the organization's
+/// policy keeps it, the calls list, and the sweep.
+#[tokio::test]
+async fn server_policies_govern_access_limits_prices_and_traces() {
+    let Some(app_url) = database_url() else {
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&app_url)
+        .await
+        .unwrap();
+    gateway::persistence::migrations::run(&pool).await.unwrap();
+    let alpha = Fake::new("alpha", "authorization", ALPHA_SECRET, false);
+    let alpha_base = fake_server(alpha.clone()).await;
+    let vars = [
+        ("DATABASE_URL", app_url.clone()),
+        ("GATEWAY_PROFILE", "api".to_owned()),
+        ("BIND_ADDR", "127.0.0.1:0".to_owned()),
+        ("API_KEY_PEPPER", PEPPER.to_owned()),
+        ("GATEWAY_CREDENTIAL_ENCRYPTION_KEY", "A".repeat(43)),
+        (
+            "GATEWAY_INSTANCE_ID",
+            format!("mcp-test-{}", Uuid::new_v4().simple()),
+        ),
+        ("GATEWAY_CONFIG_POLL_SECONDS", "1".to_owned()),
+        ("GATEWAY_MCP_PRIVATE_ENDPOINTS", alpha_base.clone()),
+        ("GATEWAY_MCP_CALL_TIMEOUT_SECONDS", "10".to_owned()),
+    ];
+    let config = AppConfig::from_lookup(GatewayCommand::Run, &|name: &str| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    })
+    .unwrap();
+    let state = gateway::application::connect(&config).await.unwrap();
+    let base = serve(gateway::transport::router(state.clone())).await;
+
+    // Three service accounts: one named by the policy, one in a team it
+    // names, one it names neither way.
+    let identity = IdentityStore::new(
+        pool.clone(),
+        ApiKeyPepper::from_bytes(PEPPER.as_bytes()).unwrap(),
+    );
+    let org = identity
+        .create_organization(
+            &format!("mcp-policy-{}", Uuid::new_v4().simple()),
+            "MCP policy test",
+        )
+        .await
+        .unwrap()
+        .id;
+    let owner = seed_admin(&pool, &identity, org).await;
+    let team = identity.create_team(org, "tooling").await.unwrap().id;
+    identity
+        .add_team_membership(org, team, owner, MembershipRole::Owner)
+        .await
+        .unwrap();
+    let named = identity
+        .create_service_account(org, owner, None, "named")
+        .await
+        .unwrap()
+        .id;
+    let teamed = identity
+        .create_service_account(org, owner, Some(team), "teamed")
+        .await
+        .unwrap()
+        .id;
+    let outsider = identity
+        .create_service_account(org, owner, None, "outsider")
+        .await
+        .unwrap()
+        .id;
+    // An account whose end users have a plan in another currency than an
+    // unpriced call's.
+    let euro = identity
+        .create_service_account(org, owner, None, "euro")
+        .await
+        .unwrap()
+        .id;
+    let agent_of = |account| {
+        let identity = identity.clone();
+        let base = base.clone();
+        async move {
+            Agent {
+                client: reqwest::Client::new(),
+                base,
+                key: identity
+                    .create_api_key(org, account, &[ApiKeyScope::Mcp], None, owner)
+                    .await
+                    .unwrap()
+                    .bearer,
+            }
+        }
+    };
+    let agent = agent_of(named).await;
+    let team_agent = agent_of(teamed).await;
+    let outsider_agent = agent_of(outsider).await;
+
+    let crypto = AuthCrypto::new(b"mcp-gateway-test-session-hmac-key-32", &[7_u8; 32]).unwrap();
+    let admin = Admin {
+        router: gateway::transport::catalog_admin::router_with_mcp(
+            AuthStore::new(pool.clone()),
+            AdminStore::new(pool.clone()),
+            Some(crypto.clone()),
+            CatalogAdminStore::new(pool.clone()),
+            ProviderCredentialStore::new(pool.clone()),
+            state.credential_cipher().cloned(),
+            Some(state.mcp()),
+        )
+        .merge(gateway::transport::mcp_admin::router(
+            AuthStore::new(pool.clone()),
+            Some(crypto.clone()),
+            McpAdminService::new(AdminStore::new(pool.clone()), state.mcp()),
+        )),
+        session: session(&pool, &crypto, owner).await,
+        org,
+    };
+    let server = json!({"name": "alpha", "url": format!("{alpha_base}/mcp"),
+                        "auth": "bearer", "credential": "mcp-alpha"});
+    let (status, release) = admin
+        .send(
+            Method::POST,
+            "releases",
+            Some("policy-create"),
+            None,
+            Some(&manifest("mcp-policy", json!([server]))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{release}");
+    let (status, body) = admin
+        .send(
+            Method::PUT,
+            "credentials/mcp-alpha",
+            Some("policy-credential"),
+            Some("*"),
+            Some(&json!({"api_key": ALPHA_SECRET})),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            &format!("releases/{}/activate", release["id"].as_str().unwrap()),
+            Some("policy-activate"),
+            Some("\"v0\""),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, discovery) = admin
+        .send(
+            Method::POST,
+            "mcp-servers/alpha/discover",
+            Some("policy-discover"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{discovery}");
+    let (status, _) = admin
+        .send(
+            Method::POST,
+            "mcp-servers/alpha/approve",
+            Some("policy-approve"),
+            None,
+            Some(&json!({"snapshot_id": discovery["id"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // The organization traces the named account's requests with content,
+    // and nobody else's.
+    sqlx::query(
+        "INSERT INTO gateway.organization_trace_policy
+             (organization_id, id, mode, service_account_ids, content)
+         VALUES ($1, gen_random_uuid(), 'selected', ARRAY[$2]::UUID[], true)",
+    )
+    .bind(org.0)
+    .bind(named.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // No policy: open to every mcp key, as in M1; shown at version 0.
+    let (status, unset) = admin
+        .send(Method::GET, "mcp-servers/alpha/policy", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unset}");
+    assert_eq!(unset["version"], 0);
+    assert!(unset["access"].is_null() && unset["prices"].is_null());
+    let outsider_session = outsider_agent.initialize("alpha").await;
+    assert_eq!(
+        outsider_agent.list("alpha", &outsider_session).await,
+        ["ask", "big", "broken", "echo", "slow"]
+    );
+
+    // A policy naming an account the organization does not have is refused.
+    let (status, body) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-bad"),
+            Some("*"),
+            Some(&json!({"access": {"service_account_ids": [Uuid::new_v4()]}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "invalid_mcp_policy");
+    let policy = json!({
+        "access": {"service_account_ids": [named.0], "team_ids": [team.0],
+                   "tools": ["echo", "broken", "slow"]},
+        "limits": {"default": {"calls_per_minute": 100},
+                   "tools": {"echo": {"calls_per_minute": 2}, "slow": {"max_concurrent": 1}}},
+        "prices": {"currency": "USD", "tools": {"broken": 25}},
+    });
+    let (status, set) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-set"),
+            Some("*"),
+            Some(&policy),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{set}");
+    assert_eq!(set["version"], 1);
+    assert_eq!(set["access"]["tools"], json!(["broken", "echo", "slow"]));
+    // A stale version is refused.
+    let (status, _) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-stale"),
+            Some("\"v0\""),
+            Some(&policy),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Access: the outsider is refused from initialize on, and its open
+    // session too; the named and teamed accounts are let in.
+    let refused = outsider_agent
+        .post(
+            "alpha",
+            None,
+            &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        )
+        .await;
+    assert_eq!(refused.status, 403, "{}", refused.raw);
+    assert_eq!(refused.messages[0]["code"], "mcp_server_not_permitted");
+    let in_session = outsider_agent
+        .post(
+            "alpha",
+            Some(&outsider_session),
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await;
+    assert_eq!(in_session.status, 403, "{}", in_session.raw);
+    let session_a = agent.initialize("alpha").await;
+    let session_t = team_agent.initialize("alpha").await;
+    // Listings keep only the tools the policy permits; others are refused
+    // without reaching the server.
+    assert_eq!(
+        agent.list("alpha", &session_a).await,
+        ["broken", "echo", "slow"]
+    );
+    let (response, _) = agent.call("alpha", &session_a, "ask").await;
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert_eq!(reason(&response), "tool_not_permitted");
+    assert!(alpha.calls().is_empty());
+
+    // Rate: two echo calls a minute per account; the third is refused with
+    // a retry hint, never sent. Another account has its own allowance.
+    for _ in 0..2 {
+        let (response, _) = agent.call("alpha", &session_a, "echo").await;
+        assert_eq!(response["result"]["content"][0]["text"], "called echo");
+    }
+    let (response, _) = agent.call("alpha", &session_a, "echo").await;
+    assert_eq!(response["error"]["code"], -32053, "{response}");
+    assert_eq!(reason(&response), "rate_limited");
+    let retry = response["error"]["data"]["retry_after_seconds"]
+        .as_u64()
+        .unwrap();
+    assert!((1..=60).contains(&retry), "{response}");
+    assert_eq!(alpha.calls(), ["echo", "echo"]);
+    let (response, _) = team_agent.call("alpha", &session_t, "echo").await;
+    assert_eq!(response["result"]["content"][0]["text"], "called echo");
+
+    // Concurrency: one slow call at a time per account.
+    let first = {
+        let client = agent.client.clone();
+        let url = format!("{}/api/mcp/v1/alpha", agent.base);
+        let key = agent.key.clone();
+        let session = session_a.clone();
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .bearer_auth(key)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-session-id", session)
+                .body(
+                    json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                           "params": {"name": "slow", "arguments": {}}})
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (response, _) = agent.call("alpha", &session_a, "slow").await;
+    assert_eq!(response["error"]["code"], -32053, "{response}");
+    assert_eq!(reason(&response), "concurrency_limited");
+    assert_eq!(response["error"]["data"]["retry_after_seconds"], 1);
+    let first = first.await.unwrap();
+    assert_eq!(first["result"]["content"][0]["text"], "late", "{first}");
+    // A call's place is free once its answer is back: the next one, sent at
+    // once, is admitted.
+    let (response, _) = agent.call("alpha", &session_a, "slow").await;
+    assert_eq!(
+        response["result"]["content"][0]["text"], "late",
+        "{response}"
+    );
+    assert_eq!(alpha.calls(), ["echo", "echo", "echo", "slow", "slow"]);
+
+    // Prices: no budget covers broken's price, so it is refused before it
+    // is sent; with a budget it is reserved and settled at the price; once
+    // the budget cannot pay it again it is refused. Unpriced calls cost
+    // nothing and need no budget.
+    let (response, _) = agent.call("alpha", &session_a, "broken").await;
+    assert_eq!(response["error"]["code"], -32054, "{response}");
+    assert_eq!(reason(&response), "budget_exceeded");
+    assert_eq!(alpha.calls().len(), 5);
+    let bucket = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.quota_bucket
+             (id, organization_id, scope_kind, period_start, period_end, currency, limit_minor)
+         VALUES ($1, $2, 'organization', now() - interval '1 day', now() + interval '1 day',
+                 'USD', 40)",
+    )
+    .bind(bucket)
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (response, _) = agent.call("alpha", &session_a, "broken").await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let (response, _) = agent.call("alpha", &session_a, "broken").await;
+    assert_eq!(reason(&response), "budget_exceeded", "{response}");
+    assert_eq!(alpha.calls().len(), 6);
+    settled(&pool, org).await;
+    let (reserved, consumed): (i64, i64) = sqlx::query_as(
+        "SELECT reserved_minor, consumed_minor FROM gateway.quota_bucket WHERE id = $1",
+    )
+    .bind(bucket)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((reserved, consumed), (0, 25));
+    let charged: Vec<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT r.deployment, r.model, u.amount_minor, u.calls
+         FROM gateway.accounting_reservation r
+         JOIN gateway.accounting_usage u ON u.reservation_id = r.id
+         WHERE r.organization_id = $1 ORDER BY u.recorded_at",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Every call sent is settled, at its price: the echo calls, the slow
+    // ones and broken at 25.
+    assert_eq!(charged.len(), 6, "{charged:?}");
+    assert!(
+        charged
+            .iter()
+            .all(|(deployment, _, _, calls)| deployment == "mcp:alpha" && *calls == Some(1)),
+        "{charged:?}"
+    );
+    let broken: Vec<_> = charged
+        .iter()
+        .filter(|(_, model, _, _)| model == "broken")
+        .collect();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0].2, Some(25));
+    assert!(
+        charged
+            .iter()
+            .filter(|(_, model, _, _)| model != "broken")
+            .all(|(_, _, amount, _)| *amount == Some(0)),
+        "{charged:?}"
+    );
+    // Refused calls were never reserved and cost nothing; a settled call's
+    // record names its trace and charge.
+    let records: Vec<(String, String, Option<String>, Option<Uuid>, Option<i64>)> = sqlx::query_as(
+        "SELECT tool, outcome, error_code, trace_id, amount_minor
+             FROM gateway.mcp_tool_call WHERE organization_id = $1 AND service_account_id = $2
+             ORDER BY started_at, id",
+    )
+    .bind(org.0)
+    .bind(named.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let summary: Vec<(&str, &str, Option<&str>, bool, Option<i64>)> = records
+        .iter()
+        .map(|(tool, outcome, code, trace, amount)| {
+            (
+                tool.as_str(),
+                outcome.as_str(),
+                code.as_deref(),
+                trace.is_some(),
+                *amount,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("ask", "refused", Some("tool_not_permitted"), false, None),
+            ("echo", "ok", None, true, Some(0)),
+            ("echo", "ok", None, true, Some(0)),
+            ("echo", "refused", Some("rate_limited"), false, None),
+            ("slow", "ok", None, true, Some(0)),
+            ("slow", "refused", Some("concurrency_limited"), false, None),
+            ("slow", "ok", None, true, Some(0)),
+            ("broken", "refused", Some("budget_exceeded"), false, None),
+            ("broken", "tool_error", Some("is_error"), true, Some(25)),
+            ("broken", "refused", Some("budget_exceeded"), false, None),
+        ]
+    );
+
+    // Traces: every settled call has one, under the tool's name; content
+    // is captured for the named account (the policy keeps it) and nothing
+    // is kept for the team's account, which the policy does not trace.
+    let traced: Vec<(Uuid, String, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT t.service_account_id, t.model, c.state, c.request_bytes, c.response_bytes
+         FROM gateway.inference_trace t
+         LEFT JOIN gateway.inference_trace_content c ON c.trace_id = t.id
+         WHERE t.organization_id = $1 ORDER BY t.recorded_at",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(traced.len(), 6, "{traced:?}");
+    for (account, model, state, request, response) in &traced {
+        if *account == named.0 {
+            // No trace store in this test: the content was captured and
+            // measured, and is marked unavailable rather than stored.
+            assert_eq!(state.as_deref(), Some("unavailable"), "{model}");
+            assert!(
+                request.unwrap_or(0) > 0 && response.unwrap_or(0) > 0,
+                "{model}"
+            );
+        } else {
+            assert_eq!(*account, teamed.0);
+            assert_eq!(state, &None, "{model}");
+        }
+    }
+
+    // The calls list, filtered and paged.
+    let (status, refused) = admin
+        .send(
+            Method::GET,
+            &format!(
+                "mcp-calls?server=alpha&outcome=refused&service_account_id={}&page_size=2",
+                named.0
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["data"].as_array().unwrap().len(), 2, "{refused}");
+    assert_eq!(refused["data"][0]["tool"], "broken");
+    let token = refused["next_page_token"].as_str().unwrap().to_owned();
+    let (status, rest) = admin
+        .send(
+            Method::GET,
+            &format!(
+                "mcp-calls?server=alpha&outcome=refused&service_account_id={}&page_size=2&page_token={token}",
+                named.0
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    assert_eq!(rest["data"].as_array().unwrap().len(), 2, "{rest}");
+    // A token is bound to its filters.
+    let (status, _) = admin
+        .send(
+            Method::GET,
+            &format!("mcp-calls?tool=echo&page_token={token}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, priced) = admin
+        .send(
+            Method::GET,
+            "mcp-calls?tool=broken&outcome=tool_error",
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{priced}");
+    assert_eq!(priced["data"][0]["amount_minor"], 25, "{priced}");
+    assert_eq!(priced["data"][0]["currency"], "USD", "{priced}");
+    let (status, _) = admin
+        .send(Method::GET, "mcp-calls?outcome=nope", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Limits that no longer read (a hand edit) refuse every call rather than
+    // admit it unlimited.
+    sqlx::query(
+        "UPDATE gateway.mcp_server_policy SET limits = '{\"default\": \"many\"}'
+         WHERE organization_id = $1",
+    )
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (response, _) = team_agent.call("alpha", &session_t, "slow").await;
+    assert_eq!(response["error"]["code"], -32054, "{response}");
+    assert_eq!(reason(&response), "policy_unreadable");
+    assert_eq!(alpha.calls().len(), 6);
+
+    // Removing the policy marks it deleted and opens the server again.
+    let (status, _) = admin
+        .send(
+            Method::DELETE,
+            "mcp-servers/alpha/policy",
+            Some("policy-delete"),
+            Some("\"v1\""),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let deleted: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT deleted_at FROM gateway.mcp_server_policy WHERE organization_id = $1",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(deleted.is_some());
+    // A removed policy shows the version its removal left, which the next
+    // write names; "v0" no longer matches it.
+    let (status, removed) = admin
+        .send(Method::GET, "mcp-servers/alpha/policy", None, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["version"], 2, "{removed}");
+    assert!(removed["access"].is_null() && removed["updated_at"].is_null());
+    let (status, _) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-after-removal"),
+            Some("\"v0\""),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    outsider_agent.initialize("alpha").await;
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM gateway.audit_event
+         WHERE organization_id = $1 AND action LIKE 'mcp_server.policy%' ORDER BY occurred_at",
+    )
+    .bind(org.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audited,
+        ["mcp_server.policy_set", "mcp_server.policy_deleted"]
+    );
+
+    // The sweep: a session idle past its limit is marked expired, and a
+    // call a process never finished is finished as abandoned. Nothing is
+    // deleted.
+    sqlx::query(
+        "UPDATE gateway.mcp_session SET last_used_at = now() - interval '2 hours'
+         WHERE organization_id = $1 AND ended_at IS NULL AND service_account_id = $2",
+    )
+    .bind(org.0)
+    .bind(teamed.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let abandoned = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.mcp_tool_call
+             (id, organization_id, service_account_id, server, tool, request_id, started_at)
+         VALUES ($1, $2, $3, 'alpha', 'echo', 'abandoned', now() - interval '1 hour')",
+    )
+    .bind(abandoned)
+    .bind(org.0)
+    .bind(named.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sessions_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gateway.mcp_session WHERE organization_id = $1")
+            .bind(org.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // A call that ended unsent while its reservation was still being made
+    // (the client left): the gateway had no reservation to release, so the
+    // worker releases it, at nothing, and records the charge as 0.
+    let unsent = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.mcp_tool_call
+             (id, organization_id, service_account_id, server, tool, request_id, started_at,
+              outcome, latency_ms, error_code)
+         VALUES ($1, $2, $3, 'alpha', 'broken', 'unsent', now(),
+                 'upstream_failure', 5, 'client_disconnected')",
+    )
+    .bind(unsent)
+    .bind(org.0)
+    .bind(named.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let held = state
+        .accounting()
+        .hold_mcp_call(
+            &gateway::domain::identity::VerifiedIdentity {
+                organization_id: org,
+                service_account_id: named,
+                team_id: None,
+                api_key_id: None,
+                scopes: vec![ApiKeyScope::Mcp],
+                end_user: None,
+            },
+            unsent,
+            "alpha",
+            "broken",
+            &gateway::domain::mcp_policy::CallPrice {
+                currency: "USD".into(),
+                minor: 10,
+            },
+            "test",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT reserved_minor FROM gateway.quota_bucket WHERE id = $1")
+            .bind(bucket)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reserved, 10);
+    let sweep = gateway::jobs::McpSweep {
+        store: gateway::persistence::mcp::McpStore::new(pool.clone()),
+        accounting: gateway::persistence::AccountingStore::new(pool.clone()),
+        session_idle: Duration::from_secs(30 * 60),
+        call_stale: Duration::from_secs(70),
+    };
+    let swept = gateway::jobs::sweep_mcp_once(&sweep).await.unwrap();
+    assert!(
+        swept.sessions >= 1 && swept.calls >= 1 && swept.released >= 1,
+        "{swept:?}"
+    );
+    let state_of: (String, i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT r.state, b.reserved_minor, b.consumed_minor, c.amount_minor
+         FROM gateway.accounting_reservation r, gateway.quota_bucket b, gateway.mcp_tool_call c
+         WHERE r.id = $1 AND b.id = $2 AND c.id = $3",
+    )
+    .bind(held.id.0)
+    .bind(bucket)
+    .bind(unsent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state_of, ("released".to_owned(), 0, 25, Some(0)));
+
+    // A call marked sent whose connection then never opened: its record is
+    // finished unsent (clearing `sent_at`) before the release, and when the
+    // process stops before releasing, the worker does.
+    let identity = gateway::domain::identity::VerifiedIdentity {
+        organization_id: org,
+        service_account_id: named,
+        team_id: None,
+        api_key_id: None,
+        scopes: vec![ApiKeyScope::Mcp],
+        end_user: None,
+    };
+    let price = gateway::domain::mcp_policy::CallPrice {
+        currency: "USD".into(),
+        minor: 5,
+    };
+
+    // A free call costs nothing, so the end user's plan currency does not
+    // matter: it is admitted once the user is registered. A priced call in
+    // another currency than the plan's is still refused.
+    let plan_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.end_user_setting
+             (service_account_id, organization_id, id, currency, requirement)
+         VALUES ($1, $2, $3, 'EUR', 'required')",
+    )
+    .bind(euro.0)
+    .bind(org.0)
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gateway.end_user_plan (id, organization_id, service_account_id, name, allowance_minor)
+         VALUES ($1, $2, $3, 'basic', 100)",
+    )
+    .bind(plan_id)
+    .bind(org.0)
+    .bind(euro.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE gateway.end_user_setting SET default_plan_id = $1 WHERE service_account_id = $2",
+    )
+    .bind(plan_id)
+    .bind(euro.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let euro_user = gateway::domain::identity::VerifiedIdentity {
+        organization_id: org,
+        service_account_id: euro,
+        team_id: None,
+        api_key_id: None,
+        scopes: vec![ApiKeyScope::Mcp],
+        end_user: Some("eu-user".into()),
+    };
+    let unpriced = gateway::domain::mcp_policy::CallPrice {
+        currency: gateway::domain::mcp_policy::UNPRICED_CURRENCY.into(),
+        minor: 0,
+    };
+    let free_hold = state
+        .accounting()
+        .hold_mcp_call(
+            &euro_user,
+            Uuid::new_v4(),
+            "alpha",
+            "echo",
+            &unpriced,
+            "test",
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(free_hold.is_ok(), "{free_hold:?}");
+    let priced_hold = state
+        .accounting()
+        .hold_mcp_call(
+            &euro_user,
+            Uuid::new_v4(),
+            "alpha",
+            "broken",
+            &price,
+            "test",
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(
+        matches!(
+            priced_hold,
+            Err(
+                gateway::application::accounting::AccountingServiceError::Store(
+                    gateway::persistence::AccountingStoreError::EndUserQuotaExceeded(_)
+                )
+            )
+        ),
+        "{priced_hold:?}"
+    );
+    // It holds nothing on any budget.
+    assert_eq!(free_hold.unwrap().price.minor_per_call, 0);
+    let in_flight = |id: Uuid, outcome: Option<&'static str>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO gateway.mcp_tool_call
+                     (id, organization_id, service_account_id, server, tool, request_id,
+                      started_at, outcome, latency_ms, error_code)
+                 VALUES ($1, $2, $3, 'alpha', 'broken', 'unsent', now(), $4,
+                         CASE WHEN $4 IS NULL THEN NULL ELSE 5 END,
+                         CASE WHEN $4 IS NULL THEN NULL ELSE 'client_disconnected' END)",
+            )
+            .bind(id)
+            .bind(org.0)
+            .bind(named.0)
+            .bind(outcome)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let store = gateway::persistence::mcp::McpStore::new(pool.clone());
+    let refused_late = Uuid::new_v4();
+    in_flight(refused_late, None).await;
+    let held_late = state
+        .accounting()
+        .hold_mcp_call(
+            &identity,
+            refused_late,
+            "alpha",
+            "broken",
+            &price,
+            "test",
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    assert!(store.mark_sent(refused_late).await.unwrap());
+    let unsent_finish = gateway::persistence::mcp_policy::CallFinish {
+        outcome: gateway::persistence::mcp::CallOutcome::UpstreamFailure,
+        latency_ms: 5,
+        error_code: Some("upstream_unreachable".into()),
+        trace_id: Some(held_late.trace_id.0),
+        charge: None,
+        sent: false,
+    };
+    assert!(
+        store
+            .finish_call(refused_late, &unsent_finish)
+            .await
+            .unwrap()
+    );
+    let sent_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT sent_at FROM gateway.mcp_tool_call WHERE id = $1")
+            .bind(refused_late)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(sent_at.is_none());
+    // A call ruled unsent whose reservation expired first: recovery made
+    // it unknown, with a reconciliation item, and its budget still held.
+    let expired_call = Uuid::new_v4();
+    in_flight(expired_call, Some("upstream_failure")).await;
+    let held_expired = state
+        .accounting()
+        .hold_mcp_call(
+            &identity,
+            expired_call,
+            "alpha",
+            "broken",
+            &price,
+            "test",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let accounting_store = gateway::persistence::AccountingStore::new(pool.clone());
+    accounting_store
+        .recover_expired(chrono::Utc::now(), 1_000)
+        .await
+        .unwrap();
+    let (expired_state, item): (String, String) = sqlx::query_as(
+        "SELECT r.state, i.status FROM gateway.accounting_reservation r
+         JOIN gateway.accounting_reconciliation i ON i.reservation_id = r.id
+         WHERE r.id = $1",
+    )
+    .bind(held_expired.id.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((expired_state.as_str(), item.as_str()), ("unknown", "open"));
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT reserved_minor FROM gateway.quota_bucket WHERE id = $1")
+            .bind(bucket)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reserved, 10);
+    let swept = gateway::jobs::sweep_mcp_once(&sweep).await.unwrap();
+    assert_eq!(swept.released, 2, "{swept:?}");
+    let ended: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT r.state, i.status || ':' || i.resolution, c.amount_minor
+         FROM gateway.accounting_reservation r
+         JOIN gateway.mcp_tool_call c ON 'mcp-call:' || c.id::text = r.idempotency_key
+         LEFT JOIN gateway.accounting_reconciliation i ON i.reservation_id = r.id
+         WHERE r.id = ANY($1) ORDER BY r.created_at",
+    )
+    .bind(vec![held_late.id.0, held_expired.id.0])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        ended,
+        [
+            ("released".to_owned(), None, Some(0)),
+            (
+                "released".to_owned(),
+                Some("resolved:settlement".to_owned()),
+                Some(0)
+            ),
+        ]
+    );
+    let (reserved, consumed): (i64, i64) = sqlx::query_as(
+        "SELECT reserved_minor, consumed_minor FROM gateway.quota_bucket WHERE id = $1",
+    )
+    .bind(bucket)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((reserved, consumed), (0, 25));
+    // Nothing is left to release.
+    assert_eq!(
+        gateway::jobs::sweep_mcp_once(&sweep)
+            .await
+            .unwrap()
+            .released,
+        0
+    );
+    let ended: (Option<String>, i64) = sqlx::query_as(
+        "SELECT end_reason, (SELECT count(*) FROM gateway.mcp_session WHERE organization_id = $1)
+         FROM gateway.mcp_session WHERE organization_id = $1 AND service_account_id = $2",
+    )
+    .bind(org.0)
+    .bind(teamed.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ended, (Some("expired".to_owned()), sessions_before));
+    let finished: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT outcome, error_code FROM gateway.mcp_tool_call WHERE id = $1")
+            .bind(abandoned)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        finished,
+        (
+            Some("upstream_failure".to_owned()),
+            Some("abandoned".to_owned())
+        )
+    );
+    // A call the worker took as abandoned while it still ran reads as it
+    // really ended once it does, and is then finished for good.
+    let store = gateway::persistence::mcp::McpStore::new(pool.clone());
+    let finish = gateway::persistence::mcp_policy::CallFinish {
+        outcome: gateway::persistence::mcp::CallOutcome::Ok,
+        latency_ms: 3_600_000,
+        error_code: None,
+        trace_id: None,
+        charge: Some((0, "USD".into())),
+        sent: true,
+    };
+    assert!(store.finish_call(abandoned, &finish).await.unwrap());
+    assert!(!store.finish_call(abandoned, &finish).await.unwrap());
+    // Who made a call never changes.
+    let changed = sqlx::query("UPDATE gateway.mcp_tool_call SET tool = 'x' WHERE id = $1")
+        .bind(abandoned)
+        .execute(&pool)
+        .await;
+    assert!(changed.is_err());
+
+    // Retention: usage older than the period takes MCP records with it,
+    // refused calls (which have no reservation) included, in full batches
+    // until none is left, each audited.
+    sqlx::query(
+        "INSERT INTO gateway.mcp_tool_call
+             (id, organization_id, service_account_id, server, tool, request_id, started_at,
+              outcome, latency_ms, error_code)
+         SELECT gen_random_uuid(), $1, $2, 'alpha', 'echo', 'old', now() - interval '40 days',
+                'refused', 0, 'rate_limited'
+         FROM generate_series(1, 1500)",
+    )
+    .bind(org.0)
+    .bind(named.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // An old call ruled unsent whose hold outlived a worker outage: its
+    // reservation expired to unknown, and the purge keeps its record until
+    // the worker has released it.
+    let old_unsent = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.mcp_tool_call
+             (id, organization_id, service_account_id, server, tool, request_id, started_at,
+              outcome, latency_ms, error_code)
+         VALUES ($1, $2, $3, 'alpha', 'broken', 'old-unsent', now() - interval '40 days',
+                 'upstream_failure', 5, 'client_disconnected')",
+    )
+    .bind(old_unsent)
+    .bind(org.0)
+    .bind(named.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let held_old = state
+        .accounting()
+        .hold_mcp_call(
+            &identity,
+            old_unsent,
+            "alpha",
+            "broken",
+            &price,
+            "test",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    gateway::persistence::AccountingStore::new(pool.clone())
+        .recover_expired(chrono::Utc::now(), 1_000)
+        .await
+        .unwrap();
+    let old_state: String =
+        sqlx::query_scalar("SELECT state FROM gateway.accounting_reservation WHERE id = $1")
+            .bind(held_old.id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(old_state, "unknown");
+    sqlx::query(
+        "INSERT INTO gateway.organization_retention_policy
+             (organization_id, id, trace_days, usage_days)
+         VALUES ($1, gen_random_uuid(), 30, 30)",
+    )
+    .bind(org.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let retention = gateway::persistence::retention::RetentionStore::new(pool.clone());
+    let report = gateway::jobs::retention::purge_expired(&retention, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(report.purged.mcp_tool_calls >= 1500, "{report:?}");
+    let (old, purged, audits): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM gateway.mcp_tool_call
+              WHERE organization_id = $1 AND started_at < now() - interval '30 days'),
+             (SELECT purged_mcp_tool_calls FROM gateway.organization_retention_policy
+              WHERE organization_id = $1),
+             (SELECT count(*) FROM gateway.audit_event
+              WHERE organization_id = $1 AND action = 'retention.usage_purged')",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Only the call whose hold is still unreleased is left.
+    assert_eq!(old, 1);
+    assert_eq!(purged, 1500);
+    assert_eq!(audits, 2);
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM gateway.mcp_tool_call WHERE id = $1)")
+            .bind(old_unsent)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(kept);
+    // The worker then finds it by its record and releases the hold, after
+    // which the next purge takes the record.
+    let swept = gateway::jobs::sweep_mcp_once(&sweep).await.unwrap();
+    assert_eq!(swept.released, 1, "{swept:?}");
+    let released: String =
+        sqlx::query_scalar("SELECT state FROM gateway.accounting_reservation WHERE id = $1")
+            .bind(held_old.id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(released, "released");
+    gateway::jobs::retention::purge_expired(&retention, chrono::Utc::now())
+        .await
+        .unwrap();
+    let gone: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM gateway.mcp_tool_call WHERE id = $1)")
+            .bind(old_unsent)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(gone);
     pool.close().await;
 }

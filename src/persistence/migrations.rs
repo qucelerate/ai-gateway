@@ -64,6 +64,8 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
     "catalog_mcp_server",
     "mcp_tool_snapshot",
     "mcp_tool_approval",
+    // Each server's access policy, limits and prices (D-044).
+    "mcp_server_policy",
 ];
 /// Functions that take locks on its behalf: rate-limit admission locks the
 /// organization and its policies, which needs the right to update them.

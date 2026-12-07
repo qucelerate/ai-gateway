@@ -17,6 +17,46 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.5] - 2026-12-07
+
+### Added
+
+- **MCP server policies, limits and prices** (Phase 15 M2, D-044). Each
+  MCP server may have a policy (`GET`/`PUT`/`DELETE
+  .../catalog/mcp-servers/{server}/policy`, versioned, idempotent, audited
+  `mcp_server.policy_set` and `mcp_server.policy_deleted`; removing one
+  marks it deleted). `access` names the service accounts and teams that may
+  use the server, and optionally its tools: anyone else gets the new
+  `403 mcp_server_not_permitted` from `initialize` on, listings keep only
+  permitted tools, and other calls get `tool_not_permitted`. `limits` set
+  calls per minute and calls in flight per service account, by default and
+  per tool; a call over one gets JSON-RPC `-32053` (`rate_limited` or
+  `concurrency_limited`, with `retry_after_seconds`). `prices` set what a
+  call of a tool costs: every admitted call is reserved like an inference
+  request (deployment `mcp:<server>`, model the tool) against the budgets,
+  end-user allowances and rate limits that cover it, refused with `-32054`
+  `budget_exceeded` before it is sent when no budget can pay it, and settled
+  at its price once sent whatever came back (except a server's `404` for a
+  session it no longer knows); unpriced calls cost nothing and need no
+  budget, and unsent calls are released at zero, by the worker when the
+  gateway could not, even after their reservation expired. Limits and the sweep use the database's clock, and a
+  policy whose stored limits or prices no longer read refuses every call
+  (`policy_unreadable`). Calls show in
+  usage, reports, exports and traces, with their arguments and results only
+  where the trace policy keeps content. `GET .../catalog/mcp-calls` lists
+  call records by server, tool, outcome and service account; the console
+  gains MCP servers (discovery, drift, approval, policy) and MCP calls pages.
+  The worker marks idle sessions expired and finishes calls a stopped
+  process left in flight (`abandoned`); call records and ended sessions are
+  purged with usage, counted in the retention policy's `purged` totals
+  (new `mcp_tool_calls` and `mcp_sessions`) and audited. New admin problem code `invalid_mcp_policy`.
+  Migrations 0176 and 0177.
+
+### Security
+
+- `serde_json` 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), in the
+  gateway and the Rust client.
+
 ## [2026.12.4] - 2026-12-06
 
 ### Security
@@ -516,7 +556,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...main
+[2026.12.5]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...v2026.12.5
 [2026.12.4]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...v2026.12.4
 [2026.12.3]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.3
 [2026.12.2]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.2

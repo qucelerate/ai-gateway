@@ -464,7 +464,7 @@ async fn tenant_admins_set_a_versioned_audited_policy() {
     );
     assert_eq!(
         policy["purged"],
-        json!({"traces": 0, "reservations": 0, "audit_events": 0})
+        json!({"traces": 0, "reservations": 0, "audit_events": 0, "mcp_tool_calls": 0, "mcp_sessions": 0})
     );
     let replayed = harness
         .put_policy(org, &admin, "set-1", "*", body.clone())
@@ -645,7 +645,7 @@ async fn the_purge_removes_only_expired_final_data() {
     let policy = response.json();
     assert_eq!(
         policy["purged"],
-        json!({"traces": 3, "reservations": 1, "audit_events": 1}),
+        json!({"traces": 3, "reservations": 1, "audit_events": 1, "mcp_tool_calls": 0, "mcp_sessions": 0}),
         "{policy}"
     );
     assert!(policy["last_purged_at"].is_string());
@@ -737,7 +737,7 @@ async fn the_purge_removes_only_expired_final_data() {
         PurgedCounts {
             traces: 1,
             reservations: 1,
-            audit_events: 0
+            ..PurgedCounts::default()
         }
     );
     let response = harness
@@ -745,7 +745,7 @@ async fn the_purge_removes_only_expired_final_data() {
         .await;
     assert_eq!(
         response.json()["purged"],
-        json!({"traces": 1, "reservations": 1, "audit_events": 0})
+        json!({"traces": 1, "reservations": 1, "audit_events": 0, "mcp_tool_calls": 0, "mcp_sessions": 0})
     );
 
     // An old export record stays while an audit event still names it.

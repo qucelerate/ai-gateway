@@ -639,7 +639,9 @@
             "required": [
               "traces",
               "reservations",
-              "audit_events"
+              "audit_events",
+              "mcp_tool_calls",
+              "mcp_sessions"
             ],
             "description": "Rows the purge has removed since the policy was first set.",
             "properties": {
@@ -655,6 +657,16 @@
               "audit_events": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "mcp_tool_calls": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "MCP tool call records, removed with usage (D-044)."
+              },
+              "mcp_sessions": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Ended MCP sessions, removed with usage."
               }
             }
           }

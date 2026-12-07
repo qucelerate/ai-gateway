@@ -706,6 +706,11 @@ pub struct Usage {
     audio_seconds: Option<TokenCounter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     characters: Option<TokenCounter>,
+    /// The MCP tool calls a call to an MCP server made (D-044); absent for
+    /// every other operation, and left out of the serialized form when
+    /// absent, so other usage keeps its fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<TokenCounter>,
 }
 
 /// A call's audio counters (D-038). Audio input and output tokens are the
@@ -745,6 +750,8 @@ impl<'de> Deserialize<'de> for Usage {
             audio_seconds: Option<TokenCounter>,
             #[serde(default)]
             characters: Option<TokenCounter>,
+            #[serde(default)]
+            calls: Option<TokenCounter>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let usage = Self::from_counters(
@@ -761,7 +768,8 @@ impl<'de> Deserialize<'de> for Usage {
             output_tokens: wire.audio_output_tokens,
             seconds: wire.audio_seconds,
             characters: wire.characters,
-        });
+        })
+        .with_calls(wire.calls);
         if usage.quality != wire.quality || usage.completeness != wire.completeness {
             return Err(serde::de::Error::custom(
                 "usage quality or completeness is inconsistent",
@@ -829,6 +837,7 @@ impl Usage {
             audio_output_tokens: None,
             audio_seconds: None,
             characters: None,
+            calls: None,
         }
     }
 
@@ -845,8 +854,29 @@ impl Usage {
             self.audio_output_tokens,
             self.audio_seconds,
             self.characters,
+            self.calls,
         ]);
         self
+    }
+
+    /// The same usage with `calls` counted (D-044), its quality taking
+    /// theirs.
+    fn with_calls(mut self, calls: Option<TokenCounter>) -> Self {
+        self.calls = calls;
+        self.requalify()
+    }
+
+    /// Usage of `calls` MCP tool calls (D-044): no tokens, each an exact
+    /// zero, so a price that charges none settles, and the calls.
+    pub fn tool_calls(calls: u64) -> Self {
+        let zero = Some(TokenCounter::exact(0));
+        Self::from_counters(zero, zero, zero, zero, zero, UsageCompleteness::Complete)
+            .with_calls(Some(TokenCounter::exact(calls)))
+    }
+
+    /// The MCP tool calls the usage counts (D-044).
+    pub fn calls(&self) -> Option<TokenCounter> {
+        self.calls
     }
 
     /// The same usage with `images` counted, its quality taking theirs.
@@ -878,7 +908,10 @@ impl Usage {
     /// Whether the usage counts units other than tokens (images, seconds or
     /// characters), which complete usage may count instead of tokens.
     fn counts_units(&self) -> bool {
-        self.images.is_some() || self.audio_seconds.is_some() || self.characters.is_some()
+        self.images.is_some()
+            || self.audio_seconds.is_some()
+            || self.characters.is_some()
+            || self.calls.is_some()
     }
 
     /// Usage of a transcription or speech call (D-038): the tokens the

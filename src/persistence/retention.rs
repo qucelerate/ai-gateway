@@ -39,6 +39,8 @@ struct PolicyRow {
     purged_traces: i64,
     purged_reservations: i64,
     purged_audit_events: i64,
+    purged_mcp_tool_calls: i64,
+    purged_mcp_sessions: i64,
 }
 
 impl From<PolicyRow> for RetentionPolicyView {
@@ -56,6 +58,8 @@ impl From<PolicyRow> for RetentionPolicyView {
                 traces: count(row.purged_traces),
                 reservations: count(row.purged_reservations),
                 audit_events: count(row.purged_audit_events),
+                mcp_tool_calls: count(row.purged_mcp_tool_calls),
+                mcp_sessions: count(row.purged_mcp_sessions),
             },
         }
     }
@@ -63,7 +67,7 @@ impl From<PolicyRow> for RetentionPolicyView {
 
 const POLICY_SELECT: &str = "SELECT p.trace_days, p.usage_days, p.audit_days, v.version,
         p.updated_at, p.last_purged_at, p.purged_traces, p.purged_reservations,
-        p.purged_audit_events
+        p.purged_audit_events, p.purged_mcp_tool_calls, p.purged_mcp_sessions
     FROM gateway.organization_retention_policy p
     LEFT JOIN gateway.admin_resource_version v
       ON v.organization_id = p.organization_id
@@ -183,7 +187,14 @@ impl RetentionStore {
                 ..PurgedCounts::default()
             },
             RetentionKind::Usage => {
-                purge_reservations(&mut tx, organization_id, before, limit).await?
+                let purged = purge_reservations(&mut tx, organization_id, before, limit).await?;
+                let (mcp_tool_calls, mcp_sessions) =
+                    purge_mcp_records(&mut tx, organization_id, before, limit).await?;
+                PurgedCounts {
+                    mcp_tool_calls,
+                    mcp_sessions,
+                    ..purged
+                }
             }
             RetentionKind::AuditEvents => PurgedCounts {
                 audit_events: purge_audit_events(&mut tx, organization_id, before, limit).await?,
@@ -195,7 +206,9 @@ impl RetentionStore {
             "UPDATE gateway.organization_retention_policy
              SET purged_traces = purged_traces + $2,
                  purged_reservations = purged_reservations + $3,
-                 purged_audit_events = purged_audit_events + $4
+                 purged_audit_events = purged_audit_events + $4,
+                 purged_mcp_tool_calls = purged_mcp_tool_calls + $5,
+                 purged_mcp_sessions = purged_mcp_sessions + $6
              WHERE organization_id = $1
              RETURNING id",
         )
@@ -203,9 +216,11 @@ impl RetentionStore {
         .bind(count(purged.traces))
         .bind(count(purged.reservations))
         .bind(count(purged.audit_events))
+        .bind(count(purged.mcp_tool_calls))
+        .bind(count(purged.mcp_sessions))
         .fetch_one(&mut *tx)
         .await?;
-        if purged.traces + purged.reservations + purged.audit_events > 0 {
+        if purged.total() > 0 {
             let action = match kind {
                 RetentionKind::Traces => "retention.traces_purged",
                 RetentionKind::Usage => "retention.usage_purged",
@@ -496,8 +511,63 @@ async fn purge_reservations(
     Ok(PurgedCounts {
         traces,
         reservations,
-        audit_events: 0,
+        ..PurgedCounts::default()
     })
+}
+
+/// The MCP gateway's request records (D-044) of the same age as the usage
+/// purged with them: finished tool calls started before `before` whose
+/// reservation is no longer held, and
+/// sessions that ended before it. A call's reservation, trace and usage go
+/// with the other reservations.
+async fn purge_mcp_records(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: Uuid,
+    before: DateTime<Utc>,
+    limit: i64,
+) -> Result<(u64, u64), sqlx::Error> {
+    let calls = sqlx::query(
+        "DELETE FROM gateway.mcp_tool_call WHERE id IN (
+             SELECT c.id FROM gateway.mcp_tool_call c
+             WHERE c.organization_id = $1 AND c.started_at < $2 AND c.outcome IS NOT NULL
+               -- A call whose reservation is still held stays: the worker
+               -- finds an unsent call's hold to release by its record.
+               AND NOT EXISTS (
+                   SELECT 1 FROM gateway.accounting_reservation r
+                   -- Every column of accounting_reservation_idempotency_uq,
+                   -- its expression included: a call's reservation is its
+                   -- service account's.
+                   WHERE r.organization_id = c.organization_id
+                     AND COALESCE(r.service_account_id,
+                                  '00000000-0000-0000-0000-000000000000'::uuid)
+                         = c.service_account_id
+                     AND r.idempotency_key = 'mcp-call:' || c.id::text
+                     AND r.state IN ('claimed', 'unknown'))
+             ORDER BY c.started_at
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(organization_id)
+    .bind(before)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let sessions = sqlx::query(
+        "DELETE FROM gateway.mcp_session WHERE id IN (
+             SELECT id FROM gateway.mcp_session
+             WHERE organization_id = $1 AND ended_at < $2
+             ORDER BY ended_at
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(organization_id)
+    .bind(before)
+    .bind(limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok((calls, sessions))
 }
 
 /// Audit events that occurred before `before`, and the export records of

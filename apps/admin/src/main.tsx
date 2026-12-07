@@ -25,6 +25,7 @@ import { TracesScreen } from './traces-screen';
 import { UsageScreen, usageTabs } from './usage-screen';
 import { ProvidersScreen, catalogTabs } from './providers-screen';
 import { PoliciesScreen, policyTabs } from './policies-screen';
+import { McpScreen, mcpTabs } from './mcp-servers-screen';
 import { OverviewScreen } from './overview-screen';
 import { PlaygroundScreen } from './playground-screen';
 import { NotificationBell, NotificationsScreen } from './notifications';
@@ -38,7 +39,7 @@ import { AccountMenu, HeaderOrganization, HelpLink } from './header';
 import './theme.scss';
 import './styles.css';
 
-type Page = 'overview' | 'models' | 'playground' | 'connections' | 'people' | 'identities' | 'policies' | 'usage' | 'traces' | 'audit' | 'settings' | 'organizations' | 'notifications';
+type Page = 'overview' | 'models' | 'playground' | 'connections' | 'mcp' | 'people' | 'identities' | 'policies' | 'usage' | 'traces' | 'audit' | 'settings' | 'organizations' | 'notifications';
 type LoadState = 'loading' | 'ready' | 'unauthenticated' | 'permission' | 'error';
 type PageCopy = { title: string; text: string };
 type LogoutState = 'idle' | 'pending' | 'error';
@@ -48,6 +49,7 @@ type LogoutState = 'idle' | 'pending' | 'error';
 // organization (its settings, rules, people and access).
 const navigation: [Page, string, string][] = [
   ['overview', 'Overview', '⌂'], ['models', 'Models', '✦'], ['playground', 'Playground', '▷'], ['connections', 'Connections', '⇄'],
+  ['mcp', 'MCP servers', '⌘'],
   ['usage', 'Usage', '▥'],
 ];
 /** The pages that administer the organization, in the side navigation after
@@ -74,6 +76,7 @@ const pageSections: Partial<Record<Page, NavSection[]>> = {
   // Traces keeps its own address (each request has one under it) but sits
   // under Usage: a slice charted, then the requests behind it.
   usage: [...asSections(usageTabs.slice(0, 1)), { key: 'traces', label: 'Traces', page: 'traces' }, ...asSections(usageTabs.slice(1))],
+  mcp: asSections(mcpTabs),
   policies: asSections(policyTabs),
   settings: asSections(sectionTabs.settings),
   people: asSections(sectionTabs.people),
@@ -106,6 +109,7 @@ const pageCopy: Record<Page, PageCopy> = {
   models: { title: 'Models', text: 'The models you can call, where they can run, and what they cost.' },
   playground: { title: 'Playground', text: 'Try a model with an API key, and get the code that sends the same request.' },
   connections: { title: 'Connections', text: 'The cloud accounts the gateway calls models in, their credentials, and what each one offers.' },
+  mcp: { title: 'MCP servers', text: 'The MCP servers agents reach through the gateway: their approved tools, who may call them, limits and prices, and every call.' },
   people: { title: 'People', text: 'Who belongs to this organization, its teams, and what each person can do.' },
   identities: { title: 'Identities', text: 'The apps (service accounts) that call the gateway, the end users they call for, and agents. A key’s secret is shown once.' },
   policies: { title: 'Policies', text: 'Budgets, limits, data retention, exports and webhooks.' },
@@ -748,6 +752,7 @@ function PageContent({
   if (page === 'playground') return <PlaygroundScreen key={organizationId} organizationId={organizationId} userId={userId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'notifications') return <NotificationsScreen key={organizationId} organizationId={organizationId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'usage') return <UsageScreen key={organizationId} organizationId={organizationId} role={context?.role} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
+  if (page === 'mcp') return <McpScreen key={organizationId} organizationId={organizationId} role={context?.role} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'traces') return <TracesScreen key={organizationId} organizationId={organizationId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   return <AuditScreen key={organizationId} organizationId={organizationId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
 }
