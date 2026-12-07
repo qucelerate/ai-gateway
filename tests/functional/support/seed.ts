@@ -30,7 +30,7 @@ function opaqueToken(): string {
   return randomBytes(32).toString('base64url');
 }
 
-export async function seedOwner(name: string): Promise<Owner> {
+export async function seedOwner(name: string, organizationName = `Functional ${name}`): Promise<Owner> {
   const env = stackEnv();
   const client = new pg.Client({
     host: '127.0.0.1',
@@ -44,7 +44,6 @@ export async function seedOwner(name: string): Promise<Owner> {
     const organizationId = randomUUID();
     const userId = randomUUID();
     const slug = `${name}-${organizationId.slice(0, 8)}`;
-    const organizationName = `Functional ${name}`;
     // run.sh writes the secret as base64url, which the gateway decodes.
     const key = Buffer.from(env.OIDC_SESSION_HMAC_SECRET, 'base64url');
     const digest = (value: string) => createHmac('sha256', key).update(value).digest();

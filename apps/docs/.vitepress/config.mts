@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitepress'
 import { writeLlmsFiles } from '../scripts/llms.mjs'
+import { APPLY_THEME_SCRIPT, COMPANY_SITE } from './theme/site-theme'
 
 // The public site: GitHub Pages at this host (public/CNAME), served from /.
 const SITE = 'https://gateway.qucelerate.com'
@@ -19,6 +20,12 @@ export default defineConfig({
   // github-dark's comment grey are under 4.5:1; their high-contrast variants
   // meet WCAG AA there.
   markdown: { theme: { light: 'github-light-high-contrast', dark: 'github-dark-high-contrast' } },
+  head: [
+    ['link', { rel: 'icon', type: 'image/png', href: '/images/favicon.png' }],
+    // The theme the visitor chose on this site or on qucelerate.com, applied
+    // before the first paint (theme/site-theme.ts).
+    ['script', {}, APPLY_THEME_SCRIPT]
+  ],
   // Each page names its Markdown copy, for tools that read the site.
   transformHead: ({ pageData }) => [
     ['link', { rel: 'alternate', type: 'text/markdown', href: `/${pageData.relativePath}` }]
@@ -33,13 +40,18 @@ export default defineConfig({
     })
   },
   themeConfig: {
+    // The navbar is the AI Gateway tier of the header shared with
+    // qucelerate.com: its title leads to the product page, Docs to this
+    // site's start page, then the docs sections.
+    siteTitle: 'AI Gateway',
+    logoLink: { link: `${COMPANY_SITE}/ai-gateway/`, target: '_self' },
     nav: [
+      { text: 'Docs', link: '/', activeMatch: '^/$' },
       { text: 'Install', link: '/install/agents' },
       { text: 'Guide', link: '/guide/' },
       { text: 'Architecture', link: '/architecture/' },
       { text: 'Quickstarts', link: '/quickstarts/' },
       { text: 'Reference', link: '/reference/' },
-      { text: 'Clients', link: '/clients/' },
       { text: 'Operations', link: '/operations/' },
       { text: 'Support', link: '/support/' },
       // Version navigation: the contract these pages describe.
@@ -80,7 +92,7 @@ export default defineConfig({
       '/quickstarts/': [
         { text: 'Quickstarts', items: [{ text: 'Overview', link: '/quickstarts/' }, { text: 'Installation', link: '/quickstarts/installation' }, { text: 'Authentication', link: '/quickstarts/authentication' }, { text: 'Chat', link: '/quickstarts/chat' }, { text: 'Streaming', link: '/quickstarts/streaming' }, { text: 'Tool calling', link: '/quickstarts/tools' }, { text: 'Images', link: '/quickstarts/images' }, { text: 'Structured output', link: '/quickstarts/structured-output' }, { text: 'Reasoning effort', link: '/quickstarts/reasoning' }, { text: 'Image generation', link: '/quickstarts/image-generation' }, { text: 'Audio', link: '/quickstarts/audio' }, { text: 'Realtime voice', link: '/quickstarts/realtime' }, { text: 'Gemini API apps', link: '/quickstarts/gemini-api' }, { text: 'MCP servers', link: '/quickstarts/mcp' }, { text: 'Embeddings', link: '/quickstarts/embeddings' }, { text: 'Errors', link: '/quickstarts/errors' }] }
       ],
-      '/reference/': [{ text: 'API reference', items: [{ text: 'Overview', link: '/reference/' }, { text: 'HTTP endpoints', link: '/reference/endpoints' }, { text: 'Stability and compatibility', link: '/reference/compatibility' }, { text: 'Error codes', link: '/support/errors' }, { text: 'OpenAPI artifact', link: '/openapi/inference-v1.json', target: '_blank' }] }],
+      '/reference/': [{ text: 'API reference', items: [{ text: 'Overview', link: '/reference/' }, { text: 'HTTP endpoints', link: '/reference/endpoints' }, { text: 'Stability and compatibility', link: '/reference/compatibility' }, { text: 'Error codes', link: '/support/errors' }, { text: 'Client libraries', link: '/clients/' }, { text: 'OpenAPI artifact', link: '/openapi/inference-v1.json', target: '_blank' }] }],
       '/operations/': [{ text: 'Operations', items: [{ text: 'Deployment', link: '/operations/' }, { text: 'Reliability signals', link: '/operations/signals' }, { text: 'Budgets and their limits', link: '/operations/budgets' }, { text: 'Backup and recovery', link: '/operations/recovery' }, { text: 'Rollback and incidents', link: '/operations/incidents' }] }],
       '/security/': [{ text: 'Security & privacy', items: [{ text: 'Boundaries and reporting', link: '/security/' }, { text: 'Security model', link: '/architecture/security' }] }],
       '/support/': [{ text: 'Support', items: [{ text: 'Getting help', link: '/support/' }, { text: 'Troubleshooting guide', link: '/support/troubleshooting' }, { text: 'Error codes', link: '/support/errors' }] }],

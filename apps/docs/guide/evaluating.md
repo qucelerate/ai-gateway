@@ -13,11 +13,12 @@ It is open-source software under the MIT license, with no commercial support off
 - It does not hold or resell model access. Every call runs on provider accounts and credentials your organization connects.
 - It never creates deployments, accepts model terms or requests quota in your cloud accounts. It shows which models an account can call, and what blocks the rest ([providers & capabilities](/guide/providers.md)).
 - Budgets bound what the gateway calculates, not the provider's invoice; see [budgets and their limits](/operations/budgets.md).
-- It does not fail over between deployments by itself, and it has no hosted playground or request console.
+- It does not retry a request a provider may have started. It fails over to another deployment of the same route only when the provider cannot have started the work ([failover](/architecture/providers.md#failover)).
+- There is no hosted service: the admin console, with its Playground, usage dashboards and traces, runs on your own gateway.
 
 ## How to try it
 
-The repository's Docker Compose `app` profile runs the whole gateway on one host, non-HA, with PostgreSQL: the gateway in its `all-in-one` [profile](/operations/index.md#profiles), the admin UI and a proxy that serves both on one origin. Copy `.env.example` to `.env`, replace its placeholders, and run `docker compose --profile app up --build`; the [installation runbook](/install/agents.md) walks through it. Then connect a provider account in the admin UI, create a service account and an API key, and follow the [quickstarts](/quickstarts/index.md).
+On a machine with Docker (Compose 2.24 or later), git, openssl and curl, run `scripts/quickstart.sh` from a clone of the repository. It writes `.env` with fresh secrets, starts the signed release images with PostgreSQL on one host (non-HA), and prints a one-time setup link for the first organization and its owner; the [home page's quickstart](/index.md#quickstart) has the commands. Then connect a provider account in the console, add an organization budget, create a service account and an API key, and follow the [quickstarts](/quickstarts/index.md). The [installation runbook](/install/agents.md) covers building the images yourself and Helm on Kubernetes.
 
 ## What to check
 

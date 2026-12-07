@@ -299,22 +299,28 @@ impl McpStore {
             .as_ref()
             .map(|prices| to_json(serde_json::to_value(prices)))
             .transpose()?;
-        let created: bool = sqlx::query_scalar(
-            "WITH before AS (
-                 SELECT deleted_at IS NULL AS active FROM gateway.mcp_server_policy
-                 WHERE organization_id = $1 AND server = $3 FOR UPDATE
-             )
-             INSERT INTO gateway.mcp_server_policy
-                 (id, organization_id, server, access, limits, prices, created_by, updated_by)
+        // Read the row first, in its own statement: a CTE that reads the row
+        // the same statement's upsert changes sees nothing (Postgres skips rows
+        // the current command changed), which made every replace look created.
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT deleted_at IS NULL FROM gateway.mcp_server_policy
+              WHERE organization_id = $1 AND server = $2 FOR UPDATE",
+        )
+        .bind(organization_id.0)
+        .bind(server)
+        .fetch_optional(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO gateway.mcp_server_policy
+               (id, organization_id, server, access, limits, prices, created_by, updated_by)
              VALUES ($2, $1, $3, $4, $5, $6, $7, $7)
              ON CONFLICT (organization_id, server) DO UPDATE
-             SET access = EXCLUDED.access,
-                 limits = EXCLUDED.limits,
-                 prices = EXCLUDED.prices,
-                 updated_by = EXCLUDED.updated_by,
-                 updated_at = CURRENT_TIMESTAMP,
-                 deleted_at = NULL
-             RETURNING NOT COALESCE((SELECT active FROM before), false)",
+                SET access = EXCLUDED.access,
+                    limits = EXCLUDED.limits,
+                    prices = EXCLUDED.prices,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = CURRENT_TIMESTAMP,
+                    deleted_at = NULL",
         )
         .bind(organization_id.0)
         .bind(id)
@@ -323,8 +329,9 @@ impl McpStore {
         .bind(limits)
         .bind(prices)
         .bind(actor.0)
-        .fetch_one(&mut *conn)
+        .execute(&mut *conn)
         .await?;
+        let created = active != Some(true);
         Ok(created)
     }
 

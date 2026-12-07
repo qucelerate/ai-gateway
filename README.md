@@ -1,51 +1,128 @@
-# QuCelerate AI Gateway
+<p align="center">
+  <a href="https://qucelerate.com/ai-gateway/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="apps/docs/public/images/qucelerate-logo-dark.png">
+      <img alt="QuCelerate" src="apps/docs/public/images/qucelerate-logo.png" width="240">
+    </picture>
+  </a>
+</p>
 
-**A self-hosted LLM gateway that holds every request to a budget before it
-reaches the provider.** One API in front of OpenAI, Anthropic, AWS Bedrock,
-Azure and Google Gemini, with rate limits, a priced model catalog and
-tracing, written in Rust and MIT licensed.
+<h1 align="center">QuCelerate AI Gateway</h1>
 
-[![Release](https://img.shields.io/github/v/release/qucelerate/ai-gateway)](https://github.com/qucelerate/ai-gateway/releases)
-[![Rust CI](https://github.com/qucelerate/ai-gateway/actions/workflows/rust-ci.yml/badge.svg)](https://github.com/qucelerate/ai-gateway/actions/workflows/rust-ci.yml)
-[![License: MIT](https://img.shields.io/github/license/qucelerate/ai-gateway)](LICENSE)
+<p align="center">
+  <strong>A self-hosted LLM gateway that stops AI spend before it happens.</strong>
+</p>
 
-**[Documentation](https://gateway.qucelerate.com)** ·
-[Quickstarts](https://gateway.qucelerate.com/quickstarts/) ·
-[API reference](https://gateway.qucelerate.com/reference/) ·
-[Releases](https://github.com/qucelerate/ai-gateway/releases) ·
-[Changelog](CHANGELOG.md)
+<p align="center">
+  <a href="https://github.com/qucelerate/ai-gateway/releases"><img alt="Release" src="https://img.shields.io/github/v/release/qucelerate/ai-gateway"></a>
+  <a href="https://github.com/qucelerate/ai-gateway/actions/workflows/rust-ci.yml"><img alt="Rust CI" src="https://github.com/qucelerate/ai-gateway/actions/workflows/rust-ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/qucelerate/ai-gateway"></a>
+</p>
 
-![Apps call QuCelerate AI Gateway through its OpenAI-style API or the Gemini API shape; the gateway checks keys, budgets and rate limits, routes to OpenAI, Anthropic, AWS Bedrock, Azure, Gemini and Vertex AI, or self-hosted models, and records usage and traces.](apps/docs/public/images/architecture.svg)
+<p align="center">
+  <a href="https://qucelerate.com/ai-gateway/"><strong>Product page</strong></a> ·
+  <a href="https://gateway.qucelerate.com"><strong>Documentation</strong></a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#is-it-right-for-you">Is it right for you?</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-Your apps call one versioned HTTP API. The gateway authenticates the caller,
-**reserves the request's largest possible cost against every budget that
-covers it before sending it**, routes it to a deployment on one of your
-provider accounts, and settles the actual cost afterwards, so concurrent requests can't spend past
-a budget in the gateway's accounting.
+Put it between your apps and OpenAI, Anthropic, AWS Bedrock, Azure, Google
+Gemini or your own model servers: every team, app and API key gets one API,
+its own budget and rate limits, and a record of every request. Open source
+(MIT), written in Rust, and run on your own infrastructure.
+
+![The gateway's admin console: in the Playground, a message is sent to the model alias "haiku"; the reply shows its tokens, cost and latency, and "Continue in code" opens the same request as Python code.](apps/docs/public/images/console-playground.gif)
+
+<sub>The admin console's Playground: send a message, see the reply's tokens,
+cost and latency, then get the same request as code. Recorded from the real
+console by [`tests/functional/readme-media.sh`](tests/functional/readme-media.sh),
+with the test suite's stand-in Bedrock answering, so the reply just echoes
+the prompt.</sub>
+
+## Why use it
+
+- **Budgets checked before the provider is called.** Each request's largest
+  possible cost is reserved against every budget that covers it
+  (organization, team, service account, API key, end user) and settled at
+  the actual cost afterwards, so concurrent requests can't spend past a budget
+  in the gateway's accounting. [How accounting works](https://gateway.qucelerate.com/architecture/accounting)
+- **A retry is never billed twice.** Every request carries an
+  `Idempotency-Key`, and a key never runs or charges a request twice: a
+  repeat is refused instead of calling the model again. Failover to another
+  deployment happens only when the provider can't have started the work.
+- **One API for seven provider families**: chat, streaming, tools,
+  structured output, embeddings, batches, images, speech and realtime voice,
+  as far as each provider offers them. Apps built with Google's Gen AI SDK
+  work unchanged against its Gemini API shape.
+- **Your models, prices and routes as versioned releases.** The catalog of
+  models, aliases, deployments and prices is an immutable release: activate
+  one, or roll it back, with one switch. The gateway can discover what each
+  provider account is able to call.
+- **Usage and traces for every request, and an audit log of every change**,
+  in an admin console with a Playground, usage dashboards and exports. An
+  [MCP gateway](https://gateway.qucelerate.com/quickstarts/mcp) that gives
+  agents only the tools you approve, with per-tool access, limits and prices,
+  comes with it.
+- **Self-hosted and MIT licensed, with no paid edition.** One Rust binary and
+  PostgreSQL; Docker Compose on one machine or the Helm chart on Kubernetes.
+  Provider keys are stored encrypted, and AWS, Azure and Google connect
+  without long-lived keys where the cloud allows it.
+
+![The usage dashboard for the organization "Acme Support": totals for requests, input and output tokens, spend in USD, failures and 95th-percentile duration, and a chart of requests by day split by model.](apps/docs/public/images/console-usage.png)
+
+## Is it right for you?
+
+**It fits** if you run several apps or teams on paid model APIs and want
+spend held to a budget per team, app, key or customer; if you need one audit
+trail and one set of keys in front of several providers; or if you must keep
+the gateway, its keys and its traces on your own infrastructure.
+
+**It may not fit** if you want a hosted service (there isn't one), a drop-in
+for OpenAI's SDKs (the API follows OpenAI's chat format but requires an
+`Idempotency-Key`, so use our clients, Google's Gen AI SDK or plain HTTP), or
+a hard ceiling on what a provider bills (see
+[below](#budgets-are-a-strong-control-not-a-hard-ceiling)). The
+[evaluation guide](https://gateway.qucelerate.com/guide/evaluating) lists
+what to check before relying on it.
 
 ## Quickstart
 
 Needs Docker with Compose 2.24 or later, git, openssl and curl.
+
+**1. Start it.**
 
 ```sh
 git clone https://github.com/qucelerate/ai-gateway.git && cd ai-gateway
 scripts/quickstart.sh
 ```
 
-The script writes `.env` with fresh secrets (keep a copy: it holds the key
-that seals the provider keys you add), starts the signed release images
-with PostgreSQL, and prints a one-time setup link. Open it to create the
-first organization and its owner; no identity provider is needed. Then, in
-the console at <http://localhost:8080>:
+The script writes `.env` with fresh secrets, starts the signed release images
+with PostgreSQL, and ends with a one-time setup link:
+
+```text
+Wrote .env with new random secrets (keep a copy of it)
+Starting release latest
+Waiting for the gateway
+
+Open this link to create the first organization and its owner (valid 24 hours):
+  http://localhost:8080/admin/setup#token=…
+```
+
+Keep a copy of `.env`: it holds the key that seals the provider keys you add.
+
+**2. Set it up in the console.** Open the link to create your organization
+and its owner (no identity provider needed), then at <http://localhost:8080>:
 
 1. **Connections → Connect a provider**: an Anthropic or OpenAI API key
    (ideally one only the gateway uses, with a spend limit), or any
    OpenAI-compatible endpoint. Choose models, their aliases and prices.
 2. **Policies → Budgets**: add an organization budget. Nothing is served
    until a budget covers the request.
-3. **Identities**: create a service account and an API key.
+3. **Identities**: create a service account and an API key, and
+   `export GATEWAY_API_KEY=<the key>`.
 
-Then try it in the console's **Playground**, or call it:
+**3. Call a model** in the console's **Playground**, or from the shell:
 
 ```sh
 curl http://localhost:8080/api/inference/v1/chat/completions \
@@ -55,17 +132,43 @@ curl http://localhost:8080/api/inference/v1/chat/completions \
   -d '{"model": "<your alias>", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-`scripts/quickstart.sh --build` builds the images from your checkout
-instead (the release images are linux/amd64). The
+The answer, shortened (the text is the model's own):
+
+```json
+{
+  "id": "d9996bdd-4d61-4c33-89b6-e1da398b5f90",
+  "model": "<your alias>",
+  "choices": [{
+    "index": 0,
+    "message": {"role": "assistant", "content": "Hello! How can I help you today?"},
+    "finish_reason": "stop"
+  }],
+  "usage": {"input_tokens": 8, "output_tokens": 10, "quality": "exact", "completeness": "complete"}
+}
+```
+
+The request now shows under **Usage** with its cost, and the budget's
+**Used this period** has grown by it. A request no budget covers gets
+`429 quota_exceeded`, saying that no budget covers it.
+
+`scripts/quickstart.sh --build` builds the images from your checkout instead
+(the release images are linux/amd64). The
 [installation runbook](https://gateway.qucelerate.com/install/agents) covers
 both paths step by step, Helm on Kubernetes, and `gateway doctor`.
 
-## Call it from your code
+## Use it from your code
 
-**Our clients** for Python, Rust, Go, Java and C/C++ handle keys,
-idempotency, retries and streaming:
+| You use | Point it at | Notes |
+| --- | --- | --- |
+| Our clients for Python, Rust, Go, Java, C/C++ | `http://localhost:8080` | Handle keys, idempotency, retries and streaming. [Client libraries](https://gateway.qucelerate.com/clients/) |
+| Google's Gen AI SDK (JavaScript, Python, …) | `http://localhost:8080/api/inference/gemini` | Unchanged: any model alias answers, whichever provider it routes to. [Gemini API apps](https://gateway.qucelerate.com/quickstarts/gemini-api) |
+| Any HTTP client | `http://localhost:8080/api/inference/v1/` | OpenAI's chat format, plus an `Idempotency-Key` on every request. [HTTP reference](https://gateway.qucelerate.com/reference/) |
+
+OpenAI's own SDKs aren't a drop-in: the gateway requires an
+`Idempotency-Key` on every request and reports usage in its own shape.
 
 ```python
+# pip install qucelerate-ai-gateway
 import os
 from qucelerate_ai_gateway import Client
 
@@ -74,14 +177,8 @@ with Client("http://localhost:8080", os.environ["GATEWAY_API_KEY"]) as client:
     print(response.content)
 ```
 
-`pip install qucelerate-ai-gateway`, `cargo add qucelerate-ai-gateway`, and
-the others in [Client libraries](https://gateway.qucelerate.com/clients/).
-
-**Google's Gen AI SDK** works unchanged against the gateway's Gemini API
-shape, so an app built in Google AI Studio needs only a new base URL and
-key. Any model alias answers, whichever provider it routes to:
-
 ```js
+// npm install @google/genai: an app built in Google AI Studio needs only a new base URL and key
 import { GoogleGenAI } from '@google/genai';
 
 const ai = new GoogleGenAI({
@@ -91,10 +188,16 @@ const ai = new GoogleGenAI({
 console.log((await ai.models.generateContent({ model: '<your alias>', contents: 'Hello' })).text);
 ```
 
-**Any HTTP client** works with the OpenAI-style API above. It follows
-OpenAI's chat format but isn't a drop-in for OpenAI's SDKs: every request
-carries an `Idempotency-Key`, so a retry is never billed twice. See the
-[HTTP reference](https://gateway.qucelerate.com/reference/).
+## How it works
+
+![Apps call QuCelerate AI Gateway through its OpenAI-style API or the Gemini API shape; the gateway checks keys, budgets and rate limits, routes to OpenAI, Anthropic, AWS Bedrock, Azure, Gemini and Vertex AI, or self-hosted models, and records usage and traces.](apps/docs/public/images/architecture.svg)
+
+Your apps call one versioned HTTP API. The gateway authenticates the caller,
+reserves the request's largest possible cost against every budget that
+covers it, routes it to a deployment on one of your provider accounts, and
+settles the actual cost afterwards. The
+[request lifecycle](https://gateway.qucelerate.com/architecture/request-lifecycle)
+follows one request through every step.
 
 ## Providers and what they serve
 
@@ -117,35 +220,7 @@ role, an Entra app, Google service-account impersonation); API keys are
 stored encrypted. See
 [Providers and adapters](https://gateway.qucelerate.com/architecture/providers).
 
-## What it does
-
-- **[Budgets and rate limits](https://gateway.qucelerate.com/architecture/budgets-and-rate-limits)**
-  at the organization, team, service account, API key and end-user level:
-  money in integer units, requests, tokens and concurrency per minute. End
-  users of an app can have monthly plans and purchased credits.
-- **[Catalog releases](https://gateway.qucelerate.com/architecture/catalog)**:
-  models, aliases, deployments and prices as versioned, immutable releases;
-  activating or rolling one back is one switch. The gateway can discover
-  what each provider account can call and offer it once it is priced.
-  Model cards carry sourced facts about each model and each provider's data
-  handling.
-- **[Tracing and usage](https://gateway.qucelerate.com/architecture/data-and-retention)**:
-  route, usage, cost and timing for every request; request and response
-  content, encrypted, when an organization turns it on. Usage reports and
-  exports in the console.
-- **Batches** across providers, on the provider's batch API where there is
-  one, with the same budgets and accounting.
-- **Admin console**: organizations, teams, identities and sign-in (local
-  accounts or OIDC), connections, catalog, budgets, usage, audit,
-  and a Playground that shows each request as code.
-- **Automation**: agent tokens, the `gwctl` CLI and MCP tools, through the
-  same permission checks and audit log as people.
-- **One signed release for everything**: a tag `vYYYY.M.PATCH` publishes the
-  container images and Helm chart (signed with cosign), the documentation
-  site and all five client libraries at the same version. Changes that need
-  you to act are listed under *Breaking* in [CHANGELOG.md](CHANGELOG.md).
-
-### Budgets are a strong control, not a hard ceiling
+## Budgets are a strong control, not a hard ceiling
 
 A budget caps what the gateway calculates, not what a provider bills.
 Providers bill from their own meters: a model that produces more than its cap
@@ -155,6 +230,22 @@ all make the invoice differ. **Set a spending limit or budget alert with each
 provider as well**, watch the gateway's reconciliation items, and compare its
 usage reports with your invoices. See
 [Budgets and their limits](https://gateway.qucelerate.com/operations/budgets).
+
+## Features
+
+- [Budgets and rate limits](https://gateway.qucelerate.com/architecture/budgets-and-rate-limits): money, requests, tokens and concurrency per organization, team, service account, API key and end user, reserved before each call.
+- [End-user plans and credits](https://gateway.qucelerate.com/architecture/budgets-and-rate-limits): monthly allowances and purchased credit for your app's own customers.
+- [Accounting](https://gateway.qucelerate.com/architecture/accounting): integer money units, settlement at the actual cost, and reconciliation items for outcomes a provider leaves unknown.
+- [Catalog releases](https://gateway.qucelerate.com/architecture/catalog): models, aliases, deployments and prices as versioned, immutable releases you activate or roll back in one switch.
+- [Discovery and model cards](https://gateway.qucelerate.com/guide/providers): what each provider account can call, and sourced facts about each model and provider's data handling.
+- [Failover and circuits](https://gateway.qucelerate.com/architecture/providers#failover): another deployment takes a request only when the provider can't have started it.
+- [Tracing and usage](https://gateway.qucelerate.com/architecture/data-and-retention): route, usage, cost and timing for every request; content, encrypted, only when you turn it on; reports, exports and retention.
+- [Batches](https://gateway.qucelerate.com/architecture/providers): JSONL batches on each provider's batch API where there is one, with the same budgets.
+- [MCP gateway](https://gateway.qucelerate.com/quickstarts/mcp): agents reach approved tools of your MCP servers with a gateway key; per-tool access, limits and prices.
+- [Images, speech and realtime voice](https://gateway.qucelerate.com/quickstarts/): image generation, text to speech, transcription and realtime sessions under the same keys and budgets.
+- [Security](https://gateway.qucelerate.com/architecture/security): encrypted provider keys, keyless cloud identities, tenant isolation, OIDC or local sign-in, roles and an audit log.
+- [Automation](https://gateway.qucelerate.com/architecture/security): agent tokens, the `gwctl` CLI and MCP tools for the admin API, under the same permissions and audit log as people.
+- [One release for everything](https://gateway.qucelerate.com/troubleshooting/releases): one tag `vYYYY.M.PATCH` publishes the container images and Helm chart (signed with cosign), the documentation and all five clients at one version; changes that need you to act are under *Breaking* in [CHANGELOG.md](CHANGELOG.md).
 
 ## Running it in production
 

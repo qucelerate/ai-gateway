@@ -2215,6 +2215,31 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         ["mcp_server.policy_set", "mcp_server.policy_deleted"]
     );
 
+    // Setting a removed policy again creates it (201); replacing the policy
+    // in force is not a creation (200). An open policy, as before.
+    let (status, recreated) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-recreate"),
+            Some("\"v2\""),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{recreated}");
+    assert_eq!(recreated["version"], 3, "{recreated}");
+    let (status, replaced) = admin
+        .send(
+            Method::PUT,
+            "mcp-servers/alpha/policy",
+            Some("policy-replace"),
+            Some("\"v3\""),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["version"], 4, "{replaced}");
+
     // The sweep: a session idle past its limit is marked expired, and a
     // call a process never finished is finished as abandoned. Nothing is
     // deleted.

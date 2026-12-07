@@ -17,6 +17,38 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.6] - 2026-12-07
+
+### Changed
+
+- The README starts with what the gateway is for, a recording of the
+  console's Playground and a still of the usage dashboard, six reasons to use
+  it, who it fits and who it doesn't, and a quickstart that shows the output
+  to expect at each step; the longer feature list moved below it. The
+  pictures are taken from the real console with the functional suite's
+  stand-in Bedrock by `tests/functional/readme-media.sh`
+  (`specs/readme-media.spec.ts`, which runs only when `README_MEDIA` is set).
+- The README opens with the logo, a one-line headline, the product page and
+  documentation links; a table says what to point each client or SDK at; and
+  the feature list is one line per feature, each linked to its page.
+- The documentation site wears the company website's theme: its palette in
+  light and dark, its font and logo, and the same company bar (QuCelerate,
+  Products, a theme toggle, Contact) above the docs navbar, whose title now
+  leads to the product page at https://qucelerate.com/ai-gateway/. The
+  theme choice is shared with the website through a `qc_theme` cookie. The
+  home page is a documentation start page rather than a second product page;
+  Clients moved from the navbar to the Guide and Reference sidebars, and
+  under 1280px wide the search shows as its icon and the version menu as
+  the Reference sidebar's links.
+- The documentation's evaluation guide no longer says the gateway has no
+  playground or failover, and starts from `scripts/quickstart.sh`.
+
+### Fixed
+
+- `PUT .../catalog/mcp-servers/{server}/policy` answered `201` when it
+  replaced a policy in force; it now answers `200`, as the contract says, and
+  `201` only when no policy was in force.
+
 ## [2026.12.5] - 2026-12-07
 
 ### Added
@@ -556,7 +588,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...main
+[2026.12.6]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...v2026.12.6
 [2026.12.5]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...v2026.12.5
 [2026.12.4]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.3...v2026.12.4
 [2026.12.3]: https://github.com/qucelerate/ai-gateway/releases/tag/v2026.12.3

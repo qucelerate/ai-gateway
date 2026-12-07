@@ -1,39 +1,185 @@
+/* The palette of https://qucelerate.com, light and dark, so the website
+   and these docs read as one site. VitePress's default font is Inter, the
+   website's font. */
 :root {
-  --vp-font-family-base: ui-rounded, "Avenir Next", "Segoe UI", sans-serif;
   --vp-font-family-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", "Roboto Mono", monospace;
-  --vp-c-brand-1: #963411;
-  --vp-c-brand-2: #74270d;
-  --vp-c-brand-3: #b9481c;
-  --vp-c-brand-soft: rgba(150, 52, 17, 0.14);
-  --vp-c-bg: #f8f6f1;
-  --vp-c-bg-alt: #eeece6;
-  --vp-c-text-1: #1d2725;
-  --vp-c-text-2: #4b5652;
-  --vp-c-divider: #c9cbc4;
+  --vp-c-brand-1: #1d6bc9;
+  --vp-c-brand-2: #155aa9;
+  --vp-c-brand-3: #1d6bc9;
+  --vp-c-brand-soft: rgba(29, 107, 201, 0.12);
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #f1f5f9;
+  --vp-c-bg-soft: #f8fafc;
+  --vp-c-text-1: #0f172a;
+  --vp-c-text-2: #475569;
+  --vp-c-divider: #e2e8f0;
+  --vp-c-gutter: #e2e8f0;
   /* Code-block language labels: the default (text-3) is under 4.5:1 here. */
   --vp-code-lang-color: var(--vp-c-text-2);
+  /* The company bar above the navbar (CompanyBar.vue). */
+  --vp-layout-top-height: 56px;
+  --qc-bar-bg: #ffffff;
+  --qc-contact-bg: #1d6bc9;
+  --qc-contact-hover: #155aa9;
+  --qc-contact-text: #ffffff;
 }
 
 .dark {
-  --vp-c-brand-1: #ffb18d;
-  --vp-c-brand-2: #ffc5a8;
-  --vp-c-brand-3: #ffd3bd;
-  --vp-c-brand-soft: rgba(255, 177, 141, 0.16);
-  --vp-c-bg: #17201f;
-  --vp-c-bg-alt: #202b29;
-  --vp-c-text-1: #f3f0e8;
-  --vp-c-text-2: #c9d0cb;
-  --vp-c-divider: #46524e;
+  --vp-c-brand-1: #4fc3f7;
+  --vp-c-brand-2: #81d4fa;
+  --vp-c-brand-3: #4fc3f7;
+  --vp-c-brand-soft: rgba(79, 195, 247, 0.16);
+  --vp-c-bg: #030b15;
+  --vp-c-bg-alt: #0b1726;
+  --vp-c-bg-soft: #0b1726;
+  --vp-c-bg-elv: #10213a;
+  --vp-c-text-1: #e2e8f0;
+  --vp-c-text-2: #94a3b8;
+  --vp-c-divider: #1e3a5f;
+  --vp-c-gutter: #1e3a5f;
+  --qc-bar-bg: #0b1726;
+  --qc-contact-bg: #4fc3f7;
+  --qc-contact-hover: #81d4fa;
+  --qc-contact-text: #030b15;
 }
 
-body {
-  background-image: radial-gradient(circle at 85% 5%, rgba(150, 52, 17, 0.08), transparent 28rem);
+/* --- Company bar ------------------------------------------------------- */
+
+.company-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: calc(var(--vp-z-index-nav) + 1);
+  height: var(--vp-layout-top-height);
+  background: var(--qc-bar-bg);
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.company-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 100%;
+  max-width: calc(var(--vp-layout-max-width) - 64px);
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.company-logo {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.company-logo img {
+  height: 28px;
+  width: auto;
+}
+
+.company-logo .logo-dark,
+.dark .company-logo .logo-light {
+  display: none;
+}
+
+.dark .company-logo .logo-dark {
+  display: block;
+}
+
+.company-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.company-link {
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--vp-c-text-1);
+  white-space: nowrap;
+}
+
+.company-link.current {
+  font-weight: 600;
+  color: var(--vp-c-brand-1);
+}
+
+.company-link:hover {
+  color: var(--vp-c-brand-2);
+}
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  color: var(--vp-c-text-1);
+}
+
+.theme-toggle:hover {
+  background: var(--vp-c-bg-alt);
+}
+
+.theme-toggle svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.company-contact {
+  display: inline-block;
+  padding: 6px 18px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--qc-contact-text);
+  background: var(--qc-contact-bg);
+  white-space: nowrap;
+}
+
+.company-contact:hover {
+  background: var(--qc-contact-hover);
+}
+
+/* The theme toggle lives in the company bar, as on the website. */
+.VPNavBarAppearance,
+.VPNavBarExtra .group:has(.VPSwitchAppearance),
+.VPNavScreenAppearance {
+  display: none !important;
+}
+
+@media (max-width: 479px) {
+  .company-bar-inner {
+    padding: 0 12px;
+  }
+
+  .company-logo img {
+    height: 22px;
+  }
+
+  .company-links {
+    gap: 2px;
+  }
+
+  .company-contact {
+    padding: 6px 12px;
+  }
 }
 
 .VPNavBarTitle .title {
-  font-weight: 800;
-  letter-spacing: 0.14em;
-  font-size: 0.86rem;
+  font-weight: 600;
+  font-size: 0.95rem;
 }
 
 .VPHomeHero .name {
@@ -58,34 +204,32 @@ body {
 }
 
 .dark .vp-doc :not(pre) > code {
-  color: #ffd3bd;
+  color: var(--vp-c-brand-2);
 }
 
 .VPButton.brand {
   color: #fff;
-  background-color: #963411;
+  background-color: #1d6bc9;
 }
 
 .dark .VPButton.brand {
-  color: #17201f;
-  background-color: #ffb18d;
+  color: #030b15;
+  background-color: #4fc3f7;
 }
 
 :where(a, button, [role="button"], input, select, textarea):focus-visible {
-  outline: 2px solid #fff;
+  outline: 3px solid #1d6bc9;
   outline-offset: 2px;
-  box-shadow: 0 0 0 5px #17201f;
 }
 
 .dark :where(a, button, [role="button"], input, select, textarea):focus-visible {
-  outline-color: #17201f;
-  box-shadow: 0 0 0 5px #fff;
+  outline-color: #4fc3f7;
 }
 
 /* Code comments: github-light-high-contrast's grey (#66707B) is under
    4.5:1 on --vp-c-bg-alt; the theme's own secondary text colour is not. */
 .vp-doc span[style*="--shiki-light:#66707B"] {
-  --shiki-light: #4b5652 !important;
+  --shiki-light: #475569 !important;
 }
 
 /* Inline SVG diagrams (architecture pages) draw in currentColor. */
@@ -103,5 +247,34 @@ body {
 @media (max-width: 639px) {
   .VPHomeHero .name {
     letter-spacing: -0.035em;
+  }
+}
+
+/* Inside tip and info boxes the background is tinted blue, where the brand
+   blue is under 4.5:1: links and code take the darker one. */
+.vp-doc .custom-block a,
+.vp-doc .custom-block :not(pre) > code {
+  color: var(--vp-c-brand-2);
+}
+
+/* The docs sections, the version menu, search and GitHub fit one row from
+   960px up: links sit closer than VitePress's default until there's room. */
+@media (min-width: 960px) and (max-width: 1439px) {
+  .VPNavBarMenuLink,
+  .VPNavBarMenuGroup .button {
+    padding: 0 8px !important;
+  }
+}
+
+/* Under 1280px: search shows as its icon, and the version menu (also in
+   the Reference sidebar) steps aside. */
+@media (min-width: 960px) and (max-width: 1279px) {
+  .VPNavBarSearch .DocSearch-Button-Placeholder,
+  .VPNavBarSearch .DocSearch-Button-Keys {
+    display: none;
+  }
+
+  .VPNavBarMenu > .VPFlyout {
+    display: none;
   }
 }

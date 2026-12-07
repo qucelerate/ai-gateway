@@ -1,58 +1,12 @@
 ---
-layout: home
-title: QuCelerate AI Gateway
-titleTemplate: Self-hosted LLM gateway with budgets, catalog releases and tracing
-hero:
-  name: QuCelerate AI Gateway
-  text: One API in front of every model provider you use.
-  tagline: A self-hosted, open-source (MIT) gateway written in Rust. It authenticates every request, holds its cost against budgets and rate limits before calling the provider, routes it through a versioned catalog, and records what happened.
-  actions:
-    - theme: brand
-      text: Quickstart
-      link: '#quickstart'
-    - theme: alt
-      text: Install it
-      link: /install/agents
-    - theme: alt
-      text: How it works
-      link: /architecture/
-    - theme: alt
-      text: Get help
-      link: /support/
-features:
-  - title: Seven provider families
-    details: OpenAI, Anthropic, Gemini (API or Agent Platform), AWS Bedrock, Azure OpenAI, Azure AI Foundry and any OpenAI-compatible server, behind one versioned chat, streaming and embeddings API.
-    link: /architecture/providers
-    linkText: Providers and adapters
-  - title: Budgets and rate limits at every level
-    details: Organization, team, service account, API key and each end user of an app. Requests, tokens and concurrency per minute. A request's largest possible cost is reserved before the call and settled at the actual cost in integer money units.
-    link: /architecture/budgets-and-rate-limits
-    linkText: Budgets and rate limits
-  - title: Catalog releases and prices
-    details: Deployments, prices and route aliases are versioned, immutable releases. Activating one is a single switch, and so is rolling it back. Prices come from you or from the providers' public price lists.
-    link: /architecture/catalog
-    linkText: Catalog and releases
-  - title: Tracing and usage
-    details: Every request is recorded with its route, usage, cost and timing. Request and response content is kept only when an organization turns it on, encrypted before it reaches the object store.
-    link: /architecture/data-and-retention
-    linkText: Data and retention
-  - title: Batches
-    details: Upload a JSONL file and run it as a batch, on the provider's batch API where there is one. Each line is accounted as a request of its own.
-    link: /architecture/providers
-    linkText: Batches and providers
-  - title: Admin console and agent tooling
-    details: A web console for people, and for automation, agent tokens, the gwctl CLI and MCP tools. Each goes through the same permission checks and audit log.
-    link: /architecture/security
-    linkText: Security model
-  - title: Clients in five languages
-    details: Python, Rust, Go, Java and C/C++ clients, checked against one conformance suite. Any HTTP client works too.
-    link: /clients/
-    linkText: Client libraries
-  - title: Self-hosted, MIT licensed
-    details: Docker Compose for one machine, a Helm chart for Kubernetes, and PostgreSQL as the system of record. There is no hosted service and no commercial edition.
-    link: /architecture/
-    linkText: Architecture overview
+title: AI Gateway documentation
+titleTemplate: QuCelerate AI Gateway
+description: Install, call, operate and understand QuCelerate AI Gateway, the self-hosted, open-source LLM gateway that holds every request to a budget before it reaches the provider.
 ---
+
+# AI Gateway documentation
+
+QuCelerate AI Gateway is a self-hosted, open-source (MIT) LLM gateway written in Rust. Your apps call one API; the gateway authenticates each request, holds its largest possible cost against budgets and rate limits before calling OpenAI, Anthropic, AWS Bedrock, Azure, Google Gemini or your own model servers, and records what happened. For what it does and why, see the [product page](https://qucelerate.com/ai-gateway/); these pages are how to install, call, run and understand it.
 
 ## Quickstart
 

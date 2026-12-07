@@ -61,6 +61,21 @@ outcome, and the gateway tested (`GATEWAY_UNDER_TEST`). CI runs it against
 the published images of every version in `clients/release/gateways.txt`
 (`.github/workflows/clients-compatibility.yml`).
 
+### The README's pictures
+
+`readme-media.sh` retakes the console recording and screenshot at the top of
+the README: `specs/readme-media.spec.ts` sets up a tenant through the admin
+UI, sends some traffic, records the Playground and photographs the usage
+dashboard, and the script turns the captures into
+`apps/docs/public/images/console-playground.gif` and `console-usage.png`
+(it needs ffmpeg). The spec runs only when `README_MEDIA` is set, so CI's
+runs skip it. Retake them when the Playground or the dashboard changes:
+
+```sh
+tests/functional/readme-media.sh               # builds the images first
+tests/functional/readme-media.sh --no-build    # with gateway:local as built
+```
+
 ## Against a deployed gateway
 
 `live.sh` and the `live/` specs are kept in the development repository only;
