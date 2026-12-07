@@ -25,6 +25,13 @@ services:
       BEDROCK_BASE_URL: http://127.0.0.1:4599/runtime
       GATEWAY_ONBOARDING_AWS_PRINCIPAL_ARN: arn:aws:iam::111122223333:role/gateway-functional
       GATEWAY_ONBOARDING_AWS_TEMPLATE_URL: https://templates.example.invalid/qucelerate-gateway.yaml
+      # The trace store: a bucket in the fake (path-style, signatures not
+      # checked). Content is sealed with GATEWAY_CREDENTIAL_ENCRYPTION_KEY.
+      GATEWAY_TRACE_STORE_BUCKET: gateway-traces
+      GATEWAY_TRACE_STORE_REGION: us-east-2
+      GATEWAY_TRACE_STORE_ENDPOINT: http://127.0.0.1:4599/s3
+      GATEWAY_TRACE_STORE_AWS_ACCESS_KEY_ID: AKIAFUNCTIONALTEST02
+      GATEWAY_TRACE_STORE_AWS_SECRET_ACCESS_KEY: functional-trace-secret
       RUST_LOG: ${RUST_LOG:-info}
 
   gateway:

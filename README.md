@@ -32,14 +32,15 @@ Gemini or your own model servers: every team, app and API key gets one API,
 its own budget and rate limits, and a record of every request. Open source
 (MIT), written in Rust, and run on your own infrastructure.
 
-![A 30-second tour of the gateway's admin console. Budgets: a $25 monthly budget for the whole organization and a $0.05 one for the app's service account, each with what it has used. The usage dashboard: 12 requests, their tokens, spend, failure rate and latency, then spend by day split by service account. Traces: the list of requests, then one request, which reserved $0.0021 before the call and settled at $0.0000376 after it.](apps/docs/public/images/console-tour.gif)
+![A 35-second tour of the gateway's admin console. Budgets: $25 a month for the whole organization and $10 for the support app's service account, with $4.60 used (18% and 46%). The usage dashboard: 10,000 requests, 3.1 million input and 534,000 output tokens, $4.60 spent, no failures, then spend by day split by service account. Traces: the request list, then one request with its cost reserved before the call and settled after it, and its traced content: the app's system prompt, a customer's ticket, and the model's drafted reply.](apps/docs/public/images/console-tour.gif)
 
-<sub>The admin console: budgets for the organization and for one app, the
-usage dashboard with spend by service account, then the trace list and one
-request, which reserved its largest possible cost before the call and
-settled at its actual cost after it. Recorded from the real console by
-[`tests/functional/readme-media.sh`](tests/functional/readme-media.sh);
-click it for full size.</sub>
+<sub>The admin console after a support app answered 10,000 tickets: its
+budgets, the usage dashboard with spend by service account, then the traces
+and one request, from its reserved and settled cost to the prompt and
+response tracing kept. Recorded from the real console by
+[`tests/functional/readme-media.sh`](tests/functional/readme-media.sh),
+with the test suite's stand-in Bedrock answering at Claude 3.5 Haiku's
+prices; click it for full size.</sub>
 
 ## Why use it
 
@@ -69,8 +70,6 @@ click it for full size.</sub>
   PostgreSQL; Docker Compose on one machine or the Helm chart on Kubernetes.
   Provider keys are stored encrypted, and AWS, Azure and Google connect
   without long-lived keys where the cloud allows it.
-
-![The usage dashboard for the organization "Acme Support": totals for requests, input and output tokens, spend in USD, failures and 95th-percentile duration, and a chart of requests by day split by model.](apps/docs/public/images/console-usage.png)
 
 ## Is it right for you?
 

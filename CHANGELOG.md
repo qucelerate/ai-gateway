@@ -17,6 +17,17 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.8] - 2026-12-07
+
+### Changed
+
+- The README's recording shows traced content: the tour ends on one
+  request's system prompt, ticket and drafted reply. Its support app now
+  answers 10,000 realistic tickets, so the budgets and dashboard show real
+  spend ($4.60 at Claude 3.5 Haiku's prices) rather than fractions of a cent.
+  The usage-dashboard screenshot below it is gone. The functional suite's
+  stack keeps traced content in its fake AWS's in-memory S3 bucket.
+
 ## [2026.12.7] - 2026-12-07
 
 ### Changed
@@ -601,7 +612,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...main
+[2026.12.8]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...v2026.12.8
 [2026.12.7]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...v2026.12.7
 [2026.12.6]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...v2026.12.6
 [2026.12.5]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.4...v2026.12.5

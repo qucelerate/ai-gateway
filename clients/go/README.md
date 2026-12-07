@@ -6,7 +6,7 @@ generation, transcription, speech, and realtime voice client secrets. It is a tr
 the gateway. It uses only the standard library and needs Go 1.22 or later.
 
 ```sh
-go get github.com/qucelerate/ai-gateway/clients/go@v0.202612.7
+go get github.com/qucelerate/ai-gateway/clients/go@v0.202612.8
 ```
 
 The client is released with the gateway, whose versions are calendar

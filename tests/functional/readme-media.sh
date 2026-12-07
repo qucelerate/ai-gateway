@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Retakes the README's pictures of the console (README.md, top):
+# Retakes the README's recording of the console (README.md, top):
 #
 #   tests/functional/readme-media.sh [--no-build]
 #
 # Runs specs/readme-media.spec.ts on the functional stack (run.sh; model
 # answers come from its stand-in Bedrock, so nothing is billed), then writes
 #
-#   apps/docs/public/images/console-tour.gif         budgets, usage and a trace
-#   apps/docs/public/images/console-usage.png        the usage dashboard
+#   apps/docs/public/images/console-tour.gif   budgets, usage and traces
 #
 # Needs what run.sh needs (Docker, npm ci and Playwright's Chromium in
 # tests/functional) plus ffmpeg. The stack listens on port 8080, as the
@@ -64,5 +63,4 @@ if [ -n "${TOUR_VIDEO_DIR:-}" ]; then
     -row-mt 1 -an "$TOUR_VIDEO_DIR/tour.webm"
   ls -l "$TOUR_VIDEO_DIR"
 fi
-cp "$raw/usage.png" "$images/console-usage.png"
-ls -l "$images"/console-*
+ls -l "$images/console-tour.gif"

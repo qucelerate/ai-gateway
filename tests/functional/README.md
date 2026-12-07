@@ -61,18 +61,24 @@ outcome, and the gateway tested (`GATEWAY_UNDER_TEST`). CI runs it against
 the published images of every version in `clients/release/gateways.txt`
 (`.github/workflows/clients-compatibility.yml`).
 
-### The README's pictures
+### The README's recording
 
-`readme-media.sh` retakes the console recording and screenshot at the top of
-the README: `specs/readme-media.spec.ts` sets up a tenant through the admin
-UI with an organization budget and one for its app's service account, sends
-some traffic, records a tour of the budgets, the usage dashboard and the
-traces as Chromium's own frames (a CDP screencast, so text stays sharp), and photographs the dashboard. The script turns the frames into
-`apps/docs/public/images/console-tour.gif` (1280x800) and copies
-`console-usage.png`; with `TOUR_VIDEO_DIR` set it also writes the tour there
-as `tour.mp4` and `tour.webm`, the product page's hero (it
-needs ffmpeg). The spec runs only when `README_MEDIA` is set, so CI's runs
-skip it. Retake them when those pages change:
+`readme-media.sh` retakes the console recording at the top of the README.
+`specs/readme-media.spec.ts` sets up a tenant through the admin UI with an
+organization budget, one for its app's service account and tracing with
+content on, then has the app (a support assistant) answer 10,000 tickets.
+The stand-in Bedrock answers those tickets and counts their tokens from the
+text, so the spend is what the traffic costs at the prices set; other specs'
+requests keep its fixed answer and 12/7 tokens. The suite's stack keeps
+traced content in the fake's in-memory S3 bucket. The spec records a tour of
+the budgets, the usage dashboard and the traces as Chromium's own frames (a
+CDP screencast, so text stays sharp), ending on one request's prompt and
+response, and the script turns the frames into
+`apps/docs/public/images/console-tour.gif` (1280x800). With
+`TOUR_VIDEO_DIR` set it also writes the tour there as `tour.mp4` and
+`tour.webm`, the product page's hero. It needs ffmpeg; the spec runs only
+when `README_MEDIA` is set, so CI's runs skip it. Retake it when those pages
+change:
 
 ```sh
 tests/functional/readme-media.sh               # builds the images first
