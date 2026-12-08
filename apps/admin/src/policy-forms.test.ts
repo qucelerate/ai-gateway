@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { budgetInput, parseWhole, rateLimitInput, retentionInput, traceInput } from './policy-forms';
+import { budgetInput, cacheInput, parseWhole, rateLimitInput, retentionInput, traceInput, type CacheAliasValues } from './policy-forms';
 
 describe('policy forms', () => {
   it('reads whole numbers in range, empty as none', () => {
@@ -48,5 +48,46 @@ describe('policy forms', () => {
     const many = Array.from({ length: 201 }, (_, index) => `t-${index}`);
     expect('errors' in traceInput({ ...base, teamIds: many })).toBe(true);
     expect('policy' in traceInput({ ...base, mode: 'organization', teamIds: many })).toBe(true);
+  });
+});
+
+describe('cacheInput', () => {
+  const row = (alias: string, overrides: Partial<CacheAliasValues> = {}): CacheAliasValues =>
+    ({ alias, mode: 'exact', threshold: '0.95', ttlMinutes: '60', scope: 'organization', sampled: false, ...overrides });
+
+  it('builds a sorted policy with TTLs in seconds', () => {
+    const built = cacheInput({ enabled: true, embeddingAlias: ' embed ', aliases: [row('chat-b'), row('chat-a', { mode: 'semantic', threshold: '0.9', scope: 'end_user', sampled: true })] });
+    expect(built).toEqual({
+      policy: {
+        enabled: true,
+        embedding_alias: 'embed',
+        aliases: [
+          { alias: 'chat-a', mode: 'semantic', similarity_threshold: 0.9, ttl_seconds: 3600, scope: 'end_user', sampled_requests: true },
+          { alias: 'chat-b', mode: 'exact', similarity_threshold: 0.95, ttl_seconds: 3600, scope: 'organization', sampled_requests: false },
+        ],
+      },
+    });
+  });
+
+  it('explains each mistake before the server refuses it', () => {
+    expect(cacheInput({ enabled: true, embeddingAlias: '', aliases: [row('a'), row(' a ')] })).toEqual({ errors: { rows: { 1: 'This alias is listed twice.' } } });
+    expect(cacheInput({ enabled: true, embeddingAlias: '', aliases: [row('')] })).toEqual({ errors: { rows: { 0: 'Enter an alias.' } } });
+    expect(cacheInput({ enabled: true, embeddingAlias: 'e', aliases: [row('a', { mode: 'semantic', threshold: '0.79' })] })).toEqual({ errors: { rows: { 0: 'Enter a similarity from 0.80 to 1.00.' } } });
+    expect(cacheInput({ enabled: true, embeddingAlias: '', aliases: [row('a', { ttlMinutes: '43201' })] })).toEqual({ errors: { rows: { 0: 'Keep answers 1 to 43,200 minutes (30 days).' } } });
+    expect(cacheInput({ enabled: true, embeddingAlias: '', aliases: [row('a', { mode: 'semantic' })] })).toEqual({ errors: { embedding: 'Choose the alias that embeds requests for semantic matching.' } });
+    expect('errors' in cacheInput({ enabled: true, embeddingAlias: '', aliases: Array.from({ length: 201 }, (_, i) => row(`a${i}`)) })).toBe(true);
+  });
+
+  it('keeps saved values the form shows rounded, unless they are edited', () => {
+    const saved = { threshold: ['0.95', 0.954] as [string, number], ttl: ['2', 90] as [string, number] };
+    const kept = cacheInput({ enabled: true, embeddingAlias: 'e', aliases: [row('a', { mode: 'semantic', threshold: '0.95', ttlMinutes: '2', saved })] });
+    expect('policy' in kept && kept.policy.aliases[0]).toMatchObject({ similarity_threshold: 0.954, ttl_seconds: 90 });
+    const edited = cacheInput({ enabled: true, embeddingAlias: 'e', aliases: [row('a', { mode: 'semantic', threshold: '0.97', ttlMinutes: '3', saved })] });
+    expect('policy' in edited && edited.policy.aliases[0]).toMatchObject({ similarity_threshold: 0.97, ttl_seconds: 180 });
+  });
+
+  it('ignores the threshold of an exact alias', () => {
+    const built = cacheInput({ enabled: false, embeddingAlias: '', aliases: [row('a', { threshold: 'x' })] });
+    expect('policy' in built && built.policy.aliases[0].similarity_threshold).toBe(0.95);
   });
 });

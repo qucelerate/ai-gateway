@@ -412,6 +412,9 @@ pub struct Settlement {
     pub provider_error: Option<ProviderError>,
     /// How the request went, recorded on its trace in the same commit.
     pub timings: crate::domain::model_card::RequestTimings,
+    /// Set when the cache answered the request (D-045): recorded with the
+    /// settlement, in the same commit.
+    pub cache: Option<crate::persistence::semantic_cache::CacheHitRecord>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -2420,6 +2423,16 @@ impl AccountingStore {
             &row.currency,
         )
         .await?;
+        if let Some(hit) = &settlement.cache {
+            crate::persistence::semantic_cache::SemanticCacheStore::record_hit(
+                &mut tx,
+                organization_id,
+                id.0,
+                settlement.trace_id.0,
+                hit,
+            )
+            .await?;
+        }
         let allocations = sqlx::query_as::<_, AllocationRow>("SELECT id,quota_bucket_id,reserved_minor,draw_rank,lease_id FROM gateway.accounting_allocation WHERE reservation_id=$1 AND state='held' ORDER BY quota_bucket_id FOR UPDATE").bind(id.0).fetch_all(&mut *tx).await?;
         // Only a free request no budget covered holds nothing (D-044); it
         // settles at zero.

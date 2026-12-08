@@ -21,6 +21,7 @@ pub mod auto_offer;
 pub mod batch_admin;
 pub mod batches;
 pub mod budgets;
+pub mod cache_admin;
 pub mod catalog;
 pub mod catalog_admin;
 pub mod catalog_sync;
@@ -51,6 +52,7 @@ pub mod reporting;
 pub mod retention;
 pub(crate) mod routing;
 pub mod routing_policy;
+pub mod semantic_cache;
 pub(crate) mod settlement_retry;
 pub mod trace_capture;
 pub mod trace_content;
@@ -82,6 +84,7 @@ pub struct AppState {
     end_users: crate::persistence::end_users::EndUserStore,
     retention: crate::persistence::retention::RetentionStore,
     trace_policy: crate::persistence::trace_policy::TracePolicyStore,
+    semantic_cache: crate::persistence::semantic_cache::SemanticCacheStore,
     /// Curated model card files: the shipped ones and the operator's.
     model_cards: Arc<crate::domain::model_card_files::CardLibrary>,
     model_card_hub: Option<crate::application::model_cards::HubSource>,
@@ -193,6 +196,7 @@ impl AppState {
             end_users: crate::persistence::end_users::EndUserStore::new(db.clone()),
             retention: crate::persistence::retention::RetentionStore::new(db.clone()),
             trace_policy: crate::persistence::trace_policy::TracePolicyStore::new(db.clone()),
+            semantic_cache: crate::persistence::semantic_cache::SemanticCacheStore::new(db.clone()),
             model_cards: Arc::new(
                 crate::domain::model_card_files::CardLibrary::builtin()
                     .expect("shipped model card files are valid"),
@@ -467,6 +471,11 @@ impl AppState {
 
     pub fn trace_policy(&self) -> &crate::persistence::trace_policy::TracePolicyStore {
         &self.trace_policy
+    }
+
+    /// The response cache's policy and entries (D-045).
+    pub fn semantic_cache(&self) -> &crate::persistence::semantic_cache::SemanticCacheStore {
+        &self.semantic_cache
     }
 
     pub fn price_adoption(&self) -> &crate::persistence::price_adoption::PriceAdoptionStore {
@@ -1366,6 +1375,10 @@ pub async fn connect(config: &AppConfig) -> Result<AppState, ApplicationError> {
     ))
     .with_route_evidence(routing::RouteEvidence::new(
         crate::persistence::model_evidence::ModelEvidenceStore::new(pool.clone()),
+    ))
+    .with_cache(semantic_cache::SemanticCache::new(
+        crate::persistence::semantic_cache::SemanticCacheStore::new(pool.clone()),
+        cipher.clone(),
     ));
     let writer = Arc::new(export_writer(config, &pool, cipher.clone()));
     let mut model_cards =
@@ -1895,6 +1908,7 @@ pub async fn connect_worker(config: &AppConfig) -> Result<crate::jobs::Worker, A
             session_idle: config.mcp.session_idle,
             call_stale: config.mcp.call_timeout + mcp::CALL_GRACE,
         },
+        cache: crate::persistence::semantic_cache::SemanticCacheStore::new(pool.clone()),
     })
 }
 

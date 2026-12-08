@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    application::inference::{AccountedEventStream, InferenceFacadeError},
+    application::inference::{AccountedEventStream, CacheStatus, InferenceFacadeError},
     domain::{
         identity::{ApiKeyScope, VerifiedIdentity},
         inference::{ChatRequest, ChatStreamEvent, CorrelationId, EmbeddingRequest, ProviderError},
@@ -1820,20 +1820,32 @@ pub async fn chat(
     };
     match state
         .inference()
-        .chat(&identity, &alias, request, &key, correlation(&id))
+        .chat_cached(
+            &identity,
+            &alias,
+            request,
+            &key,
+            correlation(&id),
+            cache_allowed(&headers),
+        )
         .await
     {
-        Ok(response) => {
+        Ok((response, cache)) => {
             let payload = ChatBodyResponse {
                 id: id.clone(),
                 model: alias,
                 choices: response.choices().iter().map(choice_response).collect(),
                 usage: response.usage().map(|value| usage_response(value.usage())),
+                cache: match &cache {
+                    CacheStatus::Hit(hit) => Some(hit.clone()),
+                    _ => None,
+                },
             };
             let mut result = Json(payload).into_response();
             result
                 .headers_mut()
                 .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
+            set_cache_header(&mut result, &cache);
             result
         }
         Err(error) => accounting_error(error, path, &id),
@@ -2287,19 +2299,32 @@ pub async fn chat_stream(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let stream = match state
+    let (stream, cache) = match state
         .inference()
-        .chat_stream(&identity, &alias, request, &key, correlation(&id))
+        .chat_stream_cached(
+            &identity,
+            &alias,
+            request,
+            &key,
+            correlation(&id),
+            cache_allowed(&headers),
+        )
         .await
     {
-        Ok(stream) => stream,
+        Ok(value) => value,
         Err(error) => return accounting_error(error, path, &id),
+    };
+    let hit = match &cache {
+        CacheStatus::Hit(hit) => Some(hit.clone()),
+        _ => None,
     };
     let stream = CountedStream {
         inner: stream,
         counted: false,
     }
-    .map(move |event| Ok::<Bytes, Infallible>(Bytes::from(sse_event(event, &alias))));
+    .map(move |event| {
+        Ok::<Bytes, Infallible>(Bytes::from(sse_event_with(event, &alias, hit.as_ref())))
+    });
     let mut response = Response::new(Body::from_stream(stream));
     response
         .headers_mut()
@@ -2310,7 +2335,31 @@ pub async fn chat_stream(
     response
         .headers_mut()
         .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
+    set_cache_header(&mut response, &cache);
     response
+}
+
+/// Whether the request may use the response cache: unless it sends
+/// `Gateway-Cache: off` (D-045). Other values are ignored.
+pub(crate) fn cache_allowed(headers: &HeaderMap) -> bool {
+    !headers
+        .get(crate::domain::semantic_cache::CACHE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
+/// `Gateway-Cache: hit` or `miss` on a cached alias's response (D-045);
+/// nothing where the cache was not used.
+fn set_cache_header(response: &mut Response, cache: &CacheStatus) {
+    let value = match cache {
+        CacheStatus::Hit(_) => "hit",
+        CacheStatus::Miss => "miss",
+        CacheStatus::Off => return,
+    };
+    response.headers_mut().insert(
+        crate::domain::semantic_cache::CACHE_HEADER,
+        HeaderValue::from_static(value),
+    );
 }
 
 /// Counts a started stream's inference outcome once it is known: `ok` when
@@ -2363,8 +2412,19 @@ impl Drop for CountedStream {
     }
 }
 
+#[cfg(test)]
 fn sse_event(event: Result<ChatStreamEvent, ProviderError>, public_model: &str) -> String {
-    let (name, data): (&str, Value) = match event {
+    sse_event_with(event, public_model, None)
+}
+
+/// [`sse_event`], with `cache` (the hit that answered the request, D-045)
+/// on `response.completed`.
+fn sse_event_with(
+    event: Result<ChatStreamEvent, ProviderError>,
+    public_model: &str,
+    cache: Option<&crate::domain::semantic_cache::CacheHitView>,
+) -> String {
+    let (name, mut data): (&str, Value) = match event {
         Ok(ChatStreamEvent::ResponseStarted(_value)) => {
             ("response.started", json!({"model": public_model}))
         }
@@ -2396,6 +2456,9 @@ fn sse_event(event: Result<ChatStreamEvent, ProviderError>, public_model: &str) 
             ("error", json!({"code": code, "status": status}))
         }
     };
+    if let (Some(cache), "response.completed", Value::Object(fields)) = (cache, name, &mut data) {
+        fields.insert("cache".into(), json!(cache));
+    }
     format!(
         "event: {name}\ndata: {}\n\n",
         serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())

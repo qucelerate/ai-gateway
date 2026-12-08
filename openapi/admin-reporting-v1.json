@@ -946,7 +946,8 @@
           "attempt",
           "failover_of",
           "batch_id",
-          "custom_id"
+          "custom_id",
+          "cache"
         ],
         "properties": {
           "id": {
@@ -1156,6 +1157,59 @@
               ],
               "maxLength": 512,
               "description": "The line's `custom_id` in its batch; `null` for a request made on its own."
+            },
+            "cache": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "match",
+                    "similarity",
+                    "entry_id",
+                    "original_input_tokens",
+                    "original_output_tokens"
+                  ],
+                  "properties": {
+                    "match": {
+                      "type": "string",
+                      "enum": [
+                        "exact",
+                        "semantic"
+                      ]
+                    },
+                    "similarity": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Cosine similarity of the last user message to the entry's; `null` for an exact match."
+                    },
+                    "entry_id": {
+                      "type": "string",
+                      "format": "uuid",
+                      "description": "The cache entry that answered (the response cache admin API lists it)."
+                    },
+                    "original_input_tokens": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "original_output_tokens": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Set when the response cache answered the request (D-045): no provider was called and it settled at zero. The tokens are what the answer cost when it was first produced."
             }
         }
       },

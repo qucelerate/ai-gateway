@@ -1,4 +1,4 @@
-import type { BudgetInput, BudgetPeriod, RateLimitInput, RetentionPeriods, TraceMode, TracePolicyInput } from './api';
+import type { AliasCacheSetting, BudgetInput, BudgetPeriod, CacheMode, CachePolicyInput, CacheScope, RateLimitInput, RetentionPeriods, TraceMode, TracePolicyInput } from './api';
 import { parseMoney } from './money';
 
 // Client-side checks matching the policy contracts, so a form explains a
@@ -87,4 +87,59 @@ export function traceInput(values: { mode: TraceMode; teamIds: string[]; service
       content_retention_days: days.value,
     },
   };
+}
+
+/** One alias's cache row as the form edits it: text fields for the numbers. */
+export type CacheAliasValues = {
+  alias: string;
+  mode: CacheMode;
+  threshold: string;
+  ttlMinutes: string;
+  scope: CacheScope;
+  sampled: boolean;
+  /** The saved values, as the fields first showed them: a field left as
+   * shown keeps the exact saved value (the API takes a finer threshold, and
+   * TTLs in seconds, than the form shows). */
+  saved?: { threshold: [string, number]; ttl: [string, number] };
+};
+
+/** A response cache policy from the form (D-045): each alias once, a
+ * threshold from 0.80 to 1.00, a TTL from 1 minute to 30 days, and an
+ * embedding alias once any alias matches semantically. */
+export function cacheInput(values: { enabled: boolean; embeddingAlias: string; aliases: CacheAliasValues[] }):
+  { policy: CachePolicyInput } | { errors: Partial<Record<'embedding' | 'form', string>> & { rows?: Record<number, string> } } {
+  const rows: Record<number, string> = {};
+  const seen = new Set<string>();
+  const aliases: AliasCacheSetting[] = [];
+  if (values.aliases.length > 200) return { errors: { form: 'Cache at most 200 aliases.' } };
+  values.aliases.forEach((row, index) => {
+    const alias = row.alias.trim();
+    if (!alias) { rows[index] = 'Enter an alias.'; return; }
+    if (seen.has(alias)) { rows[index] = 'This alias is listed twice.'; return; }
+    seen.add(alias);
+    const keptThreshold = row.saved && row.threshold === row.saved.threshold[0] ? row.saved.threshold[1] : null;
+    const threshold = keptThreshold ?? Number(row.threshold.trim());
+    if (row.mode === 'semantic' && keptThreshold === null && (!row.threshold.trim() || Number.isNaN(threshold) || threshold < 0.8 || threshold > 1)) {
+      rows[index] = 'Enter a similarity from 0.80 to 1.00.';
+      return;
+    }
+    let ttl = row.saved && row.ttlMinutes === row.saved.ttl[0] ? row.saved.ttl[1] : null;
+    if (ttl === null) {
+      const minutes = parseWhole(row.ttlMinutes, 1, 43_200);
+      if ('error' in minutes || minutes.value === null) { rows[index] = 'Keep answers 1 to 43,200 minutes (30 days).'; return; }
+      ttl = minutes.value * 60;
+    }
+    aliases.push({
+      alias,
+      mode: row.mode,
+      similarity_threshold: row.mode === 'semantic' ? threshold : 0.95,
+      ttl_seconds: ttl,
+      scope: row.scope,
+      sampled_requests: row.sampled,
+    });
+  });
+  if (Object.keys(rows).length) return { errors: { rows } };
+  const embedding = values.embeddingAlias.trim();
+  if (aliases.some(row => row.mode === 'semantic') && !embedding) return { errors: { embedding: 'Choose the alias that embeds requests for semantic matching.' } };
+  return { policy: { enabled: values.enabled, embedding_alias: embedding || null, aliases: aliases.sort((a, b) => a.alias.localeCompare(b.alias)) } };
 }

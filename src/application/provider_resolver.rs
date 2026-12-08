@@ -2404,15 +2404,15 @@ mod tests {
         .unwrap();
         let facade = InferenceFacade::from_config(
             AccountingService::new(
-                accounting_store,
+                accounting_store.clone(),
                 Arc::new(registry),
                 AccountingPolicy::for_runtime(b"resolver-test-pepper"),
             ),
-            config,
+            config.clone(),
             ProviderResolver::new(
                 ProviderCredentialStore::new(pool.clone()),
                 Some(cipher.clone()),
-                [(KEY.to_owned(), template)],
+                [(KEY.to_owned(), template.clone())],
             ),
         );
         let chat = |idempotency_key: &'static str| {
@@ -2443,6 +2443,64 @@ mod tests {
 
         store(&pool, &cipher, org, KEY, ProviderFamily::OpenAi, "org-key").await;
         chat("resolver-2").await.unwrap();
+        assert_eq!(sent(), "org-key");
+
+        // With the response cache on for the alias, a key served only by the
+        // organization's credential (no process adapter for it) is checked
+        // against that credential before the lookup, not refused for want of
+        // a process adapter (D-045).
+        sqlx::query(
+            "INSERT INTO gateway.organization_cache_policy (organization_id, id, enabled, aliases)
+             VALUES ($1, gen_random_uuid(), true, $2)",
+        )
+        .bind(org.0)
+        .bind(serde_json::json!([{"alias": "chat", "mode": "exact", "sampled_requests": true}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cached = InferenceFacade::from_config(
+            AccountingService::new(
+                accounting_store.clone(),
+                Arc::new(ProviderRegistry::new()),
+                AccountingPolicy::for_runtime(b"resolver-test-pepper"),
+            ),
+            config.clone(),
+            ProviderResolver::new(
+                ProviderCredentialStore::new(pool.clone()),
+                Some(cipher.clone()),
+                [(KEY.to_owned(), template.clone())],
+            ),
+        )
+        .with_cache(crate::application::semantic_cache::SemanticCache::new(
+            crate::persistence::semantic_cache::SemanticCacheStore::new(pool.clone()),
+            Some(cipher.clone()),
+        ));
+        let (_, status) = cached
+            .chat_cached(
+                &identity,
+                "chat",
+                ChatRequest {
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hello from the cache".to_owned(),
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                        parts: Vec::new(),
+                    }],
+                    max_tokens: Some(4),
+                    ..Default::default()
+                },
+                "resolver-cached",
+                CorrelationId::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, crate::application::inference::CacheStatus::Miss),
+            "the cache was consulted"
+        );
         assert_eq!(sent(), "org-key");
 
         // Unusable: the request fails before anything reaches the provider.

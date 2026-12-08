@@ -1457,6 +1457,7 @@ async fn postgres_accounting_is_scoped_idempotent_and_trace_safe() {
                 identity.organization_id,
                 reservation.id,
                 Settlement {
+                    cache: None,
                     finalization_id: Uuid::new_v4(),
                     usage: None,
                     trace_id: reservation.trace_id,
@@ -1485,6 +1486,7 @@ async fn postgres_accounting_is_scoped_idempotent_and_trace_safe() {
                 identity.organization_id,
                 reservation.id,
                 Settlement {
+                    cache: None,
                     finalization_id: Uuid::new_v4(),
                     usage: Some(conflicting_usage),
                     trace_id: reservation.trace_id,
@@ -3026,6 +3028,7 @@ async fn retried_finalizations_replay_without_writing_twice() {
         (usage, consumed, outbox_events(&pool, org).await.len())
     };
     let settlement = |finalization_id: Uuid, usage: Option<Usage>| Settlement {
+        cache: None,
         finalization_id,
         usage,
         trace_id: trace,
@@ -3269,6 +3272,7 @@ async fn a_late_finalization_updates_the_reason_of_an_item_opened_by_recovery() 
     // Only the recovery reason is replaced: a later unknown outcome keeps
     // the drift.
     let settlement = Settlement {
+        cache: None,
         finalization_id: Uuid::new_v4(),
         usage: None,
         trace_id: trace,
@@ -3305,6 +3309,7 @@ async fn a_late_unknown_settlement_updates_the_reason_of_an_item_opened_by_recov
     assert_eq!(reason, "expired-after-claim");
 
     let settlement = Settlement {
+        cache: None,
         finalization_id: Uuid::new_v4(),
         usage: None,
         trace_id: trace,
@@ -4363,6 +4368,7 @@ async fn a_released_refusal_replays_and_never_releases_twice() {
         return;
     };
     let refusal = |finalization_id: Uuid| Settlement {
+        cache: None,
         finalization_id,
         usage: None,
         trace_id: trace,
@@ -4439,6 +4445,7 @@ async fn a_released_refusal_replays_and_never_releases_twice() {
     assert!(bucket().await.0 > 0);
     let trace = reservation.trace_id;
     let refusal = |finalization_id: Uuid| Settlement {
+        cache: None,
         finalization_id,
         usage: None,
         trace_id: trace,

@@ -433,6 +433,84 @@ pub(crate) fn check_tools(
     Ok(())
 }
 
+/// What a hit shows in the response and its trace (D-045).
+fn hit_view(hit: &super::semantic_cache::CacheHit) -> crate::domain::semantic_cache::CacheHitView {
+    crate::domain::semantic_cache::CacheHitView {
+        matched: hit.matched,
+        similarity: hit.similarity,
+        entry_id: hit.entry_id,
+        original_usage: hit.answer.original_usage,
+    }
+}
+
+/// What the cache made of a chat request.
+enum Cached {
+    /// Answered, and settled at zero.
+    Hit(Box<ChatResponse>, super::semantic_cache::CacheHit),
+    /// Not answered: how its answer is stored (when the alias is cached)
+    /// and its embedding (when one was made).
+    Miss(Option<super::semantic_cache::CachePlan>, Option<Vec<f32>>),
+}
+
+/// A streamed miss's answer, offered to the cache once it completes.
+struct PendingStore {
+    cache: super::semantic_cache::SemanticCache,
+    identity: VerifiedIdentity,
+    plan: super::semantic_cache::CachePlan,
+    vector: Option<Vec<f32>>,
+    request_id: uuid::Uuid,
+}
+
+/// Passes a streamed miss through unchanged, assembling its answer; on the
+/// completing event it offers the answer to the cache (D-045). A stream
+/// that fails, or is dropped first, offers nothing.
+struct StoringStream {
+    inner: AccountedEventStream,
+    assembler: Option<crate::domain::semantic_cache::AnswerAssembler>,
+    store: Option<PendingStore>,
+}
+
+impl Stream for StoringStream {
+    type Item = Result<ChatStreamEvent, crate::domain::inference::ProviderError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let item = self.inner.as_mut().poll_next(cx);
+        match &item {
+            std::task::Poll::Ready(Some(Ok(event))) => {
+                if let Some(assembler) = self.assembler.as_mut() {
+                    assembler.push(event);
+                }
+                if matches!(event, ChatStreamEvent::ResponseCompleted(_)) {
+                    let assembled = self
+                        .assembler
+                        .take()
+                        .and_then(|assembler| assembler.finish());
+                    if let (Some((choices, usage)), Some(pending)) = (assembled, self.store.take())
+                    {
+                        pending.cache.store(
+                            &pending.identity,
+                            pending.plan,
+                            pending.vector,
+                            choices,
+                            usage,
+                            pending.request_id,
+                        );
+                    }
+                }
+            }
+            std::task::Poll::Ready(Some(Err(_))) => {
+                self.assembler = None;
+                self.store = None;
+            }
+            _ => {}
+        }
+        item
+    }
+}
+
 pub type AccountedEventStream = Pin<
     Box<dyn Stream<Item = Result<ChatStreamEvent, crate::domain::inference::ProviderError>> + Send>,
 >;
@@ -542,6 +620,20 @@ pub struct InferenceFacade {
     breakers: CircuitBreakers,
     evidence: super::model_evidence::EvidenceRecorder,
     route_evidence: super::routing::RouteEvidence,
+    /// The response cache (D-045); none caches nothing.
+    cache: Option<super::semantic_cache::SemanticCache>,
+}
+
+/// What the cache did for a chat request (D-045).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CacheStatus {
+    /// The alias is not cached, or the request cannot be.
+    Off,
+    /// Not found: the provider answered, and the answer is offered to the
+    /// cache.
+    Miss,
+    /// Answered from the cache.
+    Hit(crate::domain::semantic_cache::CacheHitView),
 }
 
 impl InferenceFacade {
@@ -556,6 +648,7 @@ impl InferenceFacade {
             breakers: CircuitBreakers::default(),
             evidence: super::model_evidence::EvidenceRecorder::disabled(),
             route_evidence: super::routing::RouteEvidence::default(),
+            cache: None,
         }
     }
 
@@ -572,6 +665,7 @@ impl InferenceFacade {
             breakers: CircuitBreakers::default(),
             evidence: super::model_evidence::EvidenceRecorder::disabled(),
             route_evidence: super::routing::RouteEvidence::default(),
+            cache: None,
         }
     }
 
@@ -592,6 +686,7 @@ impl InferenceFacade {
             breakers: CircuitBreakers::default(),
             evidence: super::model_evidence::EvidenceRecorder::disabled(),
             route_evidence: super::routing::RouteEvidence::default(),
+            cache: None,
         }
     }
 
@@ -611,11 +706,36 @@ impl InferenceFacade {
         self
     }
 
+    /// Answers cached aliases' chat from `cache` (D-045).
+    pub(crate) fn with_cache(mut self, cache: super::semantic_cache::SemanticCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
     /// Skips deployments whose stored availability evidence says the
     /// organization cannot call them, where a route has another (D-023).
     pub(crate) fn with_route_evidence(mut self, evidence: super::routing::RouteEvidence) -> Self {
         self.route_evidence = evidence;
         self
+    }
+
+    /// The adapter that serves this organization on `context`'s route: its
+    /// own (stored credentials), else the process's. Holds no circuit permit.
+    async fn organization_adapter(
+        &self,
+        identity: &VerifiedIdentity,
+        accounting: &AccountingService,
+        context: &InferenceContext,
+    ) -> Result<std::sync::Arc<dyn crate::provider::InferenceProviderAdapter>, InferenceFacadeError>
+    {
+        Ok(match &self.providers {
+            Some(providers) => providers
+                .resolve(identity.organization_id, context)
+                .await
+                .map_err(AccountingServiceError::from)?,
+            None => None,
+        }
+        .unwrap_or_else(|| accounting.provider()))
     }
 
     async fn accounting_for(
@@ -631,14 +751,9 @@ impl InferenceFacade {
                 retry_after_seconds: open.retry_after_seconds,
             })?;
         let accounting = self.accounting.with_policy(alias.policy.clone());
-        let adapter = match &self.providers {
-            Some(providers) => providers
-                .resolve(identity.organization_id, context)
-                .await
-                .map_err(AccountingServiceError::from)?,
-            None => None,
-        }
-        .unwrap_or_else(|| accounting.provider());
+        let adapter = self
+            .organization_adapter(identity, &accounting, context)
+            .await?;
         // Evidence sees each call's final outcome, after retries.
         let reporting = super::model_evidence::EvidenceReportingAdapter::new(
             std::sync::Arc::new(super::provider_retry::RetryingAdapter::new(adapter)),
@@ -903,6 +1018,30 @@ impl InferenceFacade {
         idempotency_key: &str,
         correlation_id: CorrelationId,
     ) -> Result<ChatResponse, InferenceFacadeError> {
+        self.chat_cached(
+            identity,
+            alias,
+            request,
+            idempotency_key,
+            correlation_id,
+            false,
+        )
+        .await
+        .map(|(response, _)| response)
+    }
+
+    /// Chat, answered from the response cache where the organization caches
+    /// `alias` and `use_cache` (the client did not send `Gateway-Cache:
+    /// off`) allows (D-045).
+    pub async fn chat_cached(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: ChatRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+        use_cache: bool,
+    ) -> Result<(ChatResponse, CacheStatus), InferenceFacadeError> {
         let resolved = self
             .resolve(
                 identity,
@@ -915,13 +1054,30 @@ impl InferenceFacade {
         for fallback in &resolved.fallbacks {
             check_capabilities(fallback, &request)?;
         }
+        let (plan, vector) = match self
+            .answer_from_cache(
+                identity,
+                alias,
+                &resolved,
+                &request,
+                idempotency_key,
+                correlation_id,
+                use_cache,
+            )
+            .await?
+        {
+            Cached::Hit(response, hit) => {
+                return Ok((*response, CacheStatus::Hit(hit_view(&hit))));
+            }
+            Cached::Miss(plan, vector) => (plan, vector),
+        };
         let admitted = self
             .admitted(identity, resolved, correlation_id, idempotency_key)
             .await?;
         admitted
             .accounting
             .preflight(&admitted.context, Some(&request))?;
-        admitted
+        let response = admitted
             .accounting
             .chat_routed(
                 identity,
@@ -930,8 +1086,217 @@ impl InferenceFacade {
                 admitted.accounted,
                 admitted.fallbacks,
             )
+            .await?;
+        match (plan, &self.cache) {
+            (Some(plan), Some(cache)) => {
+                cache.store(
+                    identity,
+                    plan,
+                    vector,
+                    response.choices().to_vec(),
+                    crate::domain::semantic_cache::OriginalUsage::of(
+                        response.usage().map(|usage| usage.usage()).as_ref(),
+                    ),
+                    correlation_id.0,
+                );
+                Ok((response, CacheStatus::Miss))
+            }
+            _ => Ok((response, CacheStatus::Off)),
+        }
+    }
+
+    /// Answers a chat request from the cache when it can (a hit, admitted
+    /// and settled at zero); otherwise how it is stored once answered, and
+    /// its embedding, when one was made.
+    #[allow(clippy::too_many_arguments)]
+    async fn answer_from_cache(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        resolved: &Resolved,
+        request: &ChatRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+        use_cache: bool,
+    ) -> Result<Cached, InferenceFacadeError> {
+        let plan = if use_cache {
+            self.cache_plan(identity, alias, resolved, request).await
+        } else {
+            None
+        };
+        let Some(plan) = plan else {
+            return Ok(Cached::Miss(None, None));
+        };
+        // Refused here as it would be when admitted, before the lookup
+        // makes a paid embedding for a request the route cannot take.
+        // The organization's own adapter, as admission would use: a route
+        // served by its stored credentials is checked against them.
+        let context = Self::context(identity, &resolved.alias, correlation_id, idempotency_key)?;
+        let accounting = self.accounting.with_policy(resolved.alias.policy.clone());
+        let adapter = self
+            .organization_adapter(identity, &accounting, &context)
+            .await?;
+        accounting.with_provider(adapter).check_chat(
+            identity,
+            &context,
+            request,
+            &resolved
+                .attempt_key
+                .clone()
+                .unwrap_or_else(|| idempotency_key.to_owned()),
+        )?;
+        let (hit, vector) = self
+            .cache_lookup(identity, &plan, idempotency_key, correlation_id)
+            .await;
+        match hit {
+            Some(hit) => {
+                let response = self
+                    .serve_hit(
+                        identity,
+                        resolved,
+                        request,
+                        idempotency_key,
+                        correlation_id,
+                        &hit,
+                    )
+                    .await?;
+                Ok(Cached::Hit(Box::new(response), hit))
+            }
+            None => Ok(Cached::Miss(Some(plan), vector)),
+        }
+    }
+
+    /// How a chat request to `name`, resolved as `resolved`, uses the
+    /// cache, if it does. A key that may not call the alias is never
+    /// answered from the cache either.
+    async fn cache_plan(
+        &self,
+        identity: &VerifiedIdentity,
+        name: &str,
+        resolved: &Resolved,
+        request: &ChatRequest,
+    ) -> Option<super::semantic_cache::CachePlan> {
+        let cache = self.cache.as_ref()?;
+        if !identity.scopes.contains(&resolved.alias.capability) {
+            return None;
+        }
+        let policy = &resolved.alias.policy;
+        cache
+            .plan(
+                identity,
+                name,
+                policy.release_id(),
+                request,
+                &policy.cache_key(),
+            )
             .await
-            .map_err(Into::into)
+    }
+
+    /// The cached answer to `plan`'s request, exact first, then semantic;
+    /// with the request's embedding when one was made, for storing on a
+    /// miss. The embedding is an ordinary embeddings request of the same
+    /// key, charged and traced as any (D-045), whatever the key's scopes:
+    /// the administrator chose the alias. It fails quietly: without it
+    /// the request is matched and stored exactly only.
+    async fn cache_lookup(
+        &self,
+        identity: &VerifiedIdentity,
+        plan: &super::semantic_cache::CachePlan,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+    ) -> (Option<super::semantic_cache::CacheHit>, Option<Vec<f32>>) {
+        let Some(cache) = &self.cache else {
+            return (None, None);
+        };
+        if let Some(hit) = cache.exact(identity, plan).await {
+            super::semantic_cache::SemanticCache::counted(Some(&hit));
+            return (Some(hit), None);
+        }
+        let Some((embedding_alias, text)) = &plan.semantic else {
+            super::semantic_cache::SemanticCache::counted(None);
+            return (None, None);
+        };
+        let started = std::time::Instant::now();
+        let mut embedder = identity.clone();
+        if !embedder.scopes.contains(&ApiKeyScope::Embeddings) {
+            embedder.scopes.push(ApiKeyScope::Embeddings);
+        }
+        let key = format!(
+            "cache-embed:{}",
+            hex_encode(Sha256::digest(idempotency_key.as_bytes()).as_slice())
+        );
+        let embedded = Box::pin(self.embeddings(
+            &embedder,
+            embedding_alias,
+            EmbeddingRequest {
+                input: vec![text.clone()],
+            },
+            &key,
+            correlation_id,
+        ))
+        .await;
+        let vector = match embedded {
+            Ok(response) => response
+                .data()
+                .first()
+                .map(|embedding| embedding.vector().to_vec()),
+            Err(error) => {
+                tracing::warn!(error = ?error, "cache embedding failed; matching exactly only");
+                None
+            }
+        };
+        let hit = match &vector {
+            Some(vector) => cache.semantic(identity, plan, vector, started).await,
+            None => None,
+        };
+        super::semantic_cache::SemanticCache::counted(hit.as_ref());
+        (hit, vector)
+    }
+
+    /// Answers a request from `hit`: admitted, held and settled at zero by
+    /// accounting as the request on its route's first deployment would be,
+    /// with no provider and no circuit (D-045).
+    async fn serve_hit(
+        &self,
+        identity: &VerifiedIdentity,
+        resolved: &Resolved,
+        request: &ChatRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+        hit: &super::semantic_cache::CacheHit,
+    ) -> Result<ChatResponse, InferenceFacadeError> {
+        let alias = &resolved.alias;
+        let context = Self::context(identity, alias, correlation_id, idempotency_key)?;
+        let usage = crate::domain::inference::UsageSnapshot::final_(
+            crate::domain::inference::Usage::cache_hit(),
+        )
+        .ok();
+        let response = ChatResponse::new(
+            None,
+            alias.model.clone(),
+            hit.answer.choices.clone(),
+            usage,
+            crate::domain::inference::SafeMetadata::new(),
+        )
+        .map_err(|_| InferenceFacadeError::from(AccountingServiceError::InvalidPolicy))?;
+        let accounted = AccountedChatRequest::new(
+            resolved
+                .attempt_key
+                .clone()
+                .unwrap_or_else(|| idempotency_key.to_owned()),
+        );
+        self.accounting
+            .with_policy(alias.policy.clone())
+            .chat_cache_hit(
+                identity,
+                &context,
+                request,
+                &accounted,
+                hit.record(),
+                &response,
+            )
+            .await?;
+        Ok(response)
     }
 
     /// The aliases `identity`'s key may call, each with the operations it
@@ -1030,6 +1395,29 @@ impl InferenceFacade {
         idempotency_key: &str,
         correlation_id: CorrelationId,
     ) -> Result<AccountedEventStream, InferenceFacadeError> {
+        self.chat_stream_cached(
+            identity,
+            alias,
+            request,
+            idempotency_key,
+            correlation_id,
+            false,
+        )
+        .await
+        .map(|(stream, _)| stream)
+    }
+
+    /// [`Self::chat_cached`], streamed: a hit replays its answer as events;
+    /// a miss's answer is offered to the cache once its stream completes.
+    pub async fn chat_stream_cached(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: ChatRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+        use_cache: bool,
+    ) -> Result<(AccountedEventStream, CacheStatus), InferenceFacadeError> {
         let resolved = self
             .resolve(
                 identity,
@@ -1042,6 +1430,26 @@ impl InferenceFacade {
         for fallback in &resolved.fallbacks {
             check_capabilities(fallback, &request)?;
         }
+        let (plan, vector) = match self
+            .answer_from_cache(
+                identity,
+                alias,
+                &resolved,
+                &request,
+                idempotency_key,
+                correlation_id,
+                use_cache,
+            )
+            .await?
+        {
+            Cached::Hit(response, hit) => {
+                let events = hit.answer.replay(response.model());
+                let stream: AccountedEventStream =
+                    Box::pin(futures::stream::iter(events.into_iter().map(Ok)));
+                return Ok((stream, CacheStatus::Hit(hit_view(&hit))));
+            }
+            Cached::Miss(plan, vector) => (plan, vector),
+        };
         let admitted = self
             .admitted(identity, resolved, correlation_id, idempotency_key)
             .await?;
@@ -1058,7 +1466,23 @@ impl InferenceFacade {
                 admitted.fallbacks,
             )
             .await?;
-        Ok(Box::pin(stream))
+        match (plan, &self.cache) {
+            (Some(plan), Some(cache)) => {
+                let stream: AccountedEventStream = Box::pin(StoringStream {
+                    inner: Box::pin(stream),
+                    assembler: Some(crate::domain::semantic_cache::AnswerAssembler::default()),
+                    store: Some(PendingStore {
+                        cache: cache.clone(),
+                        identity: identity.clone(),
+                        plan,
+                        vector,
+                        request_id: correlation_id.0,
+                    }),
+                });
+                Ok((stream, CacheStatus::Miss))
+            }
+            _ => Ok((Box::pin(stream), CacheStatus::Off)),
+        }
     }
 
     pub async fn embeddings(

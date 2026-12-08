@@ -8,6 +8,8 @@ Every documented endpoint requires `Authorization: Bearer <key>` and `Idempotenc
 
 `POST /api/inference/v1/chat/completions` accepts `model` and `messages` and returns JSON. Use the stream variant when you need incremental output. A request may also define `tools` the model can call, with `tool_choice` and `parallel_tool_calls`; see [tool calling](/quickstarts/tools.md).
 
+Where the organization caches the alias, the response carries `Gateway-Cache: hit` or `miss`, and a hit's body a `cache` object with zero `usage`; send `Gateway-Cache: off` to keep a request out of the cache. See [response caching](/architecture/caching.md).
+
 ## Streaming chat
 
 `POST /api/inference/v1/chat/completions/stream` returns `text/event-stream`, `Cache-Control: no-store`, and named events. It is not resumable. `response.completed` and `error` are terminal.

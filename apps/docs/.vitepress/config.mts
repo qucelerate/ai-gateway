@@ -85,6 +85,7 @@ export default defineConfig({
             { text: 'Catalog & releases', link: '/architecture/catalog' },
             { text: 'Security model', link: '/architecture/security' },
             { text: 'Data & retention', link: '/architecture/data-and-retention' },
+            { text: 'Response caching', link: '/architecture/caching' },
             { text: 'Scaling', link: '/architecture/scaling' }
           ]
         }

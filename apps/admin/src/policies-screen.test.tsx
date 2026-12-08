@@ -107,7 +107,7 @@ describe('policies screen', () => {
   };
   const openTab = async (name: string) => {
     await render();
-    const key = { Budgets: 'budgets', 'Rate limits': 'limits', Retention: 'retention', Tracing: 'tracing', Exports: 'exports', Webhooks: 'webhooks' }[name];
+    const key = { Budgets: 'budgets', 'Rate limits': 'limits', Retention: 'retention', Tracing: 'tracing', Caching: 'caching', Exports: 'exports', Webhooks: 'webhooks' }[name];
     if (!key) throw new Error(`no section “${name}”`);
     openSection('policies', key);
     await settle();

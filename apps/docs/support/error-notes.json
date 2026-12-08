@@ -1715,6 +1715,15 @@
       "causes": "Reusing a reference for a different reversal.",
       "action": "Use a unique reference per reversal."
     },
+    "invalid_cache_policy": {
+      "status": [
+        422
+      ],
+      "retry": "fix",
+      "meaning": "The response cache policy is not valid.",
+      "causes": "More than 200 aliases, an alias listed twice or with surrounding spaces, a similarity threshold outside 0.80 to 1.00, a TTL outside 60 seconds to 30 days, or a semantic alias without an embedding alias.",
+      "action": "Fix the field `detail` names."
+    },
     "invalid_trace_policy": {
       "status": [
         422

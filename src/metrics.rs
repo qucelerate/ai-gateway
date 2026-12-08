@@ -413,7 +413,27 @@ pub static MCP_TOOL_CALL_DURATION: Family = histogram(
     &["server", "tool"],
 );
 
-static FAMILIES: [&Family; 59] = [
+pub static CACHE_LOOKUPS: Family = counter(
+    "gateway_cache_lookups_total",
+    "Response cache lookups for cached aliases (D-045), by result: exact or semantic (a hit) or \
+     miss, one per lookup; and error each time the cache could not be read (the policy, an entry \
+     or its content), which the lookup then counts as a miss.",
+    &["result"],
+);
+pub static CACHE_LOOKUP_DURATION: Family = histogram(
+    "gateway_cache_lookup_duration_seconds",
+    "Response cache lookup duration (D-045), by kind: exact, or semantic (the embedding call and \
+     the comparison).",
+    &["kind"],
+);
+pub static CACHE_WRITES: Family = counter(
+    "gateway_cache_writes_total",
+    "Answers offered to the response cache (D-045), by outcome: stored, skipped (not kept: \
+     unfinished, too large, or the cache turned off), dropped (too many writes in flight) or failed.",
+    &["outcome"],
+);
+
+static FAMILIES: [&Family; 62] = [
     &BUILD_INFO,
     &PROCESS_START,
     &HTTP_REQUESTS,
@@ -473,6 +493,9 @@ static FAMILIES: [&Family; 59] = [
     &ANALYTICS_READS,
     &MCP_TOOL_CALLS,
     &MCP_TOOL_CALL_DURATION,
+    &CACHE_LOOKUPS,
+    &CACHE_LOOKUP_DURATION,
+    &CACHE_WRITES,
 ];
 
 /// Upper bounds of the duration buckets, in seconds. Provider calls run up

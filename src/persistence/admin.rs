@@ -1018,6 +1018,8 @@ async fn validate_target_scope(
             | AuditTargetResource::ModelMasterLink
             | AuditTargetResource::ModelAgreement
             | AuditTargetResource::McpServer
+            | AuditTargetResource::CachePolicy
+            | AuditTargetResource::CacheEntries
             | AuditTargetResource::BatchSettings
             | AuditTargetResource::BatchStaging
             | AuditTargetResource::Batch
@@ -1293,6 +1295,31 @@ async fn validate_target_scope(
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT resource_id FROM gateway.admin_resource_version
                  WHERE organization_id = $1 AND resource_type = 'model_agreement'
+                   AND resource_id = $2",
+            )
+            .bind(request.organization_id.0)
+            .bind(request.target_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+            false,
+        ),
+        (AuditTargetResource::CachePolicy, None) => (
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM gateway.organization_cache_policy
+                 WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(request.organization_id.0)
+            .bind(request.target_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+            false,
+        ),
+        // An organization's cached answers (D-045) have no row of their own
+        // as a resource: the first invalidation seeds their version.
+        (AuditTargetResource::CacheEntries, None) => (
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT resource_id FROM gateway.admin_resource_version
+                 WHERE organization_id = $1 AND resource_type = 'cache_entries'
                    AND resource_id = $2",
             )
             .bind(request.organization_id.0)
@@ -1699,6 +1726,13 @@ fn permission_can_create(
             matches!(permission, AdminPermission::CatalogWrite)
                 && operation == "model_agreement.accept"
         }
+        AuditTargetResource::CachePolicy => {
+            matches!(permission, AdminPermission::TracingWrite) && operation == "cache_policy.set"
+        }
+        AuditTargetResource::CacheEntries => {
+            matches!(permission, AdminPermission::TracingWrite)
+                && matches!(operation, "cache.invalidate" | "cache_entry.delete")
+        }
         AuditTargetResource::McpServer => {
             matches!(permission, AdminPermission::CatalogWrite)
                 && matches!(
@@ -1839,6 +1873,8 @@ async fn validate_create_parent(
         | (AuditTargetResource::ModelMasterLink, None)
         | (AuditTargetResource::ModelAgreement, None)
         | (AuditTargetResource::McpServer, None)
+        | (AuditTargetResource::CachePolicy, None)
+        | (AuditTargetResource::CacheEntries, None)
         | (AuditTargetResource::BatchSettings, None)
         | (AuditTargetResource::BatchStaging, None)
         | (AuditTargetResource::Batch, None)
@@ -1876,6 +1912,8 @@ async fn validate_create_parent(
             | AuditTargetResource::ModelMasterLink
             | AuditTargetResource::ModelAgreement
             | AuditTargetResource::McpServer
+            | AuditTargetResource::CachePolicy
+            | AuditTargetResource::CacheEntries
             | AuditTargetResource::BatchSettings
             | AuditTargetResource::BatchStaging
             | AuditTargetResource::Batch
@@ -2096,6 +2134,8 @@ fn target_name(target: AuditTargetResource) -> &'static str {
         AuditTargetResource::ModelMasterLink => "model_master_link",
         AuditTargetResource::ModelAgreement => "model_agreement",
         AuditTargetResource::McpServer => "mcp_server",
+        AuditTargetResource::CachePolicy => "cache_policy",
+        AuditTargetResource::CacheEntries => "cache_entries",
         AuditTargetResource::BatchSettings => "batch_settings",
         AuditTargetResource::BatchStaging => "batch_staging",
         AuditTargetResource::Batch => "batch",

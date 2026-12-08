@@ -886,6 +886,7 @@ impl BatchRunner {
                                 model: alias.to_owned(),
                                 choices: response.choices().iter().map(choice_response).collect(),
                                 usage: response.usage().map(|u| usage_response(u.usage())),
+                                cache: None,
                             }),
                             response.usage().map(|u| u.usage()),
                         ),
@@ -1057,6 +1058,7 @@ impl BatchRunner {
                 provider_request_id: end.request_id.clone(),
                 provider_error,
                 timings: Default::default(),
+                cache: None,
             };
             let mut state = end.state;
             match self

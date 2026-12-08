@@ -45,6 +45,7 @@ pub mod reporting;
 pub mod retention;
 pub mod routing;
 pub mod routing_policy;
+pub mod semantic_cache;
 pub mod trace_content;
 pub mod trace_policy;
 pub mod usage_analytics;

@@ -335,6 +335,12 @@ pub fn router(state: AppState) -> Router {
         state.auth_crypto().cloned(),
         state.trace_policy().clone(),
     );
+    let cache_admin = crate::transport::cache_admin::router(
+        state.auth().clone(),
+        state.admin().clone(),
+        state.auth_crypto().cloned(),
+        state.semantic_cache().clone(),
+    );
     let batch_admin = crate::transport::batch_admin::router(
         state.auth().clone(),
         state.admin().clone(),
@@ -433,6 +439,7 @@ pub fn router(state: AppState) -> Router {
         .merge(catalog_sync)
         .merge(retention)
         .merge(trace_policy)
+        .merge(cache_admin)
         .merge(batch_admin)
         .merge(price_adoption)
         .merge(routing_policy)

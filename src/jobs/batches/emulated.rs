@@ -249,6 +249,7 @@ impl BatchRunner {
                     model: alias.to_owned(),
                     choices: response.choices().iter().map(choice_response).collect(),
                     usage: response.usage().map(|u| usage_response(u.usage())),
+                    cache: None,
                 });
                 (
                     body,

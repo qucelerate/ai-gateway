@@ -6,7 +6,7 @@
 
   <groupId>com.qucelerate</groupId>
   <artifactId>qucelerate-ai-gateway</artifactId>
-  <version>2026.12.8</version>
+  <version>2026.12.9</version>
   <packaging>jar</packaging>
 
   <name>QuCelerate AI Gateway client</name>
@@ -225,6 +225,10 @@
               <publishingServerId>central</publishingServerId>
               <autoPublish>true</autoPublish>
               <waitUntil>published</waitUntil>
+              <!-- Central can take longer than the plugin's default 30
+                   minutes to publish; 50 minutes fits under the release
+                   job's 60-minute timeout. -->
+              <waitMaxTime>3000</waitMaxTime>
               <deploymentName>qucelerate-ai-gateway ${project.version}</deploymentName>
             </configuration>
           </plugin>

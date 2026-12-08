@@ -37,6 +37,7 @@ const FINGERPRINT_CONTEXT: &str = "gateway.provider_credential_request.v1";
 const WEBHOOK_AAD_CONTEXT: &str = "gateway.webhook_secret.v1";
 const IDENTITY_PROVIDER_AAD_CONTEXT: &str = "gateway.identity_provider_secret.v1";
 const TRACE_CONTENT_KEY_AAD_CONTEXT: &str = "gateway.trace_content_key.v1";
+const CACHE_CONTENT_KEY_AAD_CONTEXT: &str = "gateway.cache_content_key.v1";
 const IDENTITY_PROVIDER_FINGERPRINT_CONTEXT: &str = "gateway.identity_provider_request.v1";
 const MCP_AAD_CONTEXT: &str = "gateway.mcp_server_credential.v1";
 
@@ -991,6 +992,16 @@ fn trace_content_key_aad(organization_id: OrganizationId, trace_id: uuid::Uuid) 
     .into_bytes()
 }
 
+fn cache_content_key_aad(organization_id: OrganizationId, entry_id: uuid::Uuid) -> Vec<u8> {
+    [
+        CACHE_CONTENT_KEY_AAD_CONTEXT,
+        &organization_id.0.to_string(),
+        &entry_id.to_string(),
+    ]
+    .join("\0")
+    .into_bytes()
+}
+
 fn identity_provider_aad(organization_id: OrganizationId, configuration_id: uuid::Uuid) -> Vec<u8> {
     [
         IDENTITY_PROVIDER_AAD_CONTEXT,
@@ -1374,6 +1385,31 @@ impl CredentialCipher {
     ) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
         self.decrypt(
             &trace_content_key_aad(organization_id, trace_id),
+            key_id,
+            ciphertext,
+        )
+    }
+
+    /// Seals the key one cached answer is encrypted under (D-045), bound to
+    /// the organization and cache entry under associated data of its own.
+    pub fn seal_cache_content_key(
+        &self,
+        organization_id: OrganizationId,
+        entry_id: uuid::Uuid,
+        key: &[u8],
+    ) -> Result<SealedCredential, CredentialError> {
+        self.encrypt(&cache_content_key_aad(organization_id, entry_id), key)
+    }
+
+    pub fn open_cache_content_key(
+        &self,
+        organization_id: OrganizationId,
+        entry_id: uuid::Uuid,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+        self.decrypt(
+            &cache_content_key_aad(organization_id, entry_id),
             key_id,
             ciphertext,
         )

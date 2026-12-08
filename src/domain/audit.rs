@@ -127,6 +127,11 @@ pub enum AuditTargetResource {
     ModelAgreement,
     /// The discoveries and approvals of an MCP server's tools (D-043).
     McpServer,
+    /// An organization's response cache policy (D-045).
+    CachePolicy,
+    /// An organization's cached answers, invalidated or marked wrong as one
+    /// resource (D-045).
+    CacheEntries,
     /// Whether the organization's batches may run emulated (D-021).
     BatchSettings,
     /// Where a provider connection's batch jobs stage their files.
@@ -186,6 +191,8 @@ impl AuditTargetResource {
         Self::ModelMasterLink,
         Self::ModelAgreement,
         Self::McpServer,
+        Self::CachePolicy,
+        Self::CacheEntries,
         Self::BatchSettings,
         Self::BatchStaging,
         Self::Batch,
@@ -241,6 +248,8 @@ impl AuditTargetResource {
             Self::ModelMasterLink => "model_master_link",
             Self::ModelAgreement => "model_agreement",
             Self::McpServer => "mcp_server",
+            Self::CachePolicy => "cache_policy",
+            Self::CacheEntries => "cache_entries",
             Self::BatchSettings => "batch_settings",
             Self::BatchStaging => "batch_staging",
             Self::Batch => "batch",
@@ -467,6 +476,6 @@ mod audit_target_names {
         }
         // `as_str` is an exhaustive match, so a new variant must be named
         // there; this keeps `ALL` as long as the enum.
-        assert_eq!(seen.len(), 50);
+        assert_eq!(seen.len(), 52);
     }
 }

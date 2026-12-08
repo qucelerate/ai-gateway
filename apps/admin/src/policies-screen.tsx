@@ -29,10 +29,11 @@ import { everyPage, useCollection } from './use-collection';
 import { UsageExportSection } from './usage-export-section';
 import { Button, DataCell, Dialog, EmptyState, FormField, LoadMore, Select, TextInput, formatDate, useRouteTab, uuidHint, buttonClass, CheckOption, Badge, Message } from './ui';
 import { Webhooks } from './webhooks-section';
+import { Caching } from './caching-section';
 import { offersChanges } from './write-access';
 
-type Tab = 'budgets' | 'limits' | 'retention' | 'tracing' | 'exports' | 'webhooks';
-export const policyTabs: [Tab, string][] = [['budgets', 'Budgets'], ['limits', 'Rate limits'], ['retention', 'Retention'], ['tracing', 'Tracing'], ['exports', 'Exports'], ['webhooks', 'Webhooks']];
+type Tab = 'budgets' | 'limits' | 'retention' | 'tracing' | 'caching' | 'exports' | 'webhooks';
+export const policyTabs: [Tab, string][] = [['budgets', 'Budgets'], ['limits', 'Rate limits'], ['retention', 'Retention'], ['tracing', 'Tracing'], ['caching', 'Caching'], ['exports', 'Exports'], ['webhooks', 'Webhooks']];
 const tabKeys = policyTabs.map(([key]) => key);
 type Props = SignIn & { organizationId: string };
 /** `role` is the confirmed context's; it only decides which controls show. */
@@ -45,7 +46,7 @@ type Names = { teams: Map<string, string>; serviceAccounts: Map<string, string>;
 export function PoliciesScreen({ role, ...props }: ScreenProps) {
   const [tab] = useRouteTab(tabKeys, 'budgets');
   if (!props.organizationId) {
-    return <EmptyState title="Waiting for organization context" text="Select a confirmed organization to manage its budgets, rate limits, retention, tracing, exports, and webhooks." />;
+    return <EmptyState title="Waiting for organization context" text="Select a confirmed organization to manage its budgets, rate limits, retention, tracing, caching, exports, and webhooks." />;
   }
   return (
     <div className="screen">
@@ -55,6 +56,7 @@ export function PoliciesScreen({ role, ...props }: ScreenProps) {
       {tab === 'limits' && <RateLimits {...props} />}
       {tab === 'retention' && <Retention {...props} />}
       {tab === 'tracing' && <Tracing {...props} canChange={offersChanges(role)} />}
+      {tab === 'caching' && <Caching {...props} canChange={offersChanges(role)} />}
       {tab === 'exports' && <Exports {...props} canChange={offersChanges(role)} />}
       {tab === 'webhooks' && <Webhooks {...props} canChange={offersChanges(role)} />}
       </div>

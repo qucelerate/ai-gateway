@@ -1044,6 +1044,9 @@ pub struct ChatBodyResponse {
     pub choices: Vec<ChoiceResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageResponse>,
+    /// Set when the response cache answered the request (D-045).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::domain::semantic_cache::CacheHitView>,
 }
 
 #[derive(Debug, Serialize)]

@@ -911,7 +911,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 
 ## Admin API
 
-Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 178 codes.
+Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 179 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -1038,6 +1038,7 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | 422 | [`invalid_auto_offer`](#invalid_auto_offer) | no |
 | 422 | [`invalid_batch_setting`](#invalid_batch_setting) | no |
 | 422 | [`invalid_budget`](#invalid_budget) | no |
+| 422 | [`invalid_cache_policy`](#invalid_cache_policy) | no |
 | 422 | [`invalid_credential`](#invalid_credential) | no |
 | 422 | [`invalid_evaluation_set`](#invalid_evaluation_set) | no |
 | 422 | [`invalid_identity_provider`](#invalid_identity_provider) | no |
@@ -2444,6 +2445,17 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | Code | `invalid_budget` |
 | Meaning | The budget is not valid. |
 | Likely causes | A negative amount, an unknown currency, or an invalid period. |
+| What to do | Fix the field `detail` names. |
+| Retryable | No: change the request, credential or configuration first. |
+
+### invalid_cache_policy {#invalid_cache_policy}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `invalid_cache_policy` |
+| Meaning | The response cache policy is not valid. |
+| Likely causes | More than 200 aliases, an alias listed twice or with surrounding spaces, a similarity threshold outside 0.80 to 1.00, a TTL outside 60 seconds to 30 days, or a semantic alias without an embedding alias. |
 | What to do | Fix the field `detail` names. |
 | Retryable | No: change the request, credential or configuration first. |
 

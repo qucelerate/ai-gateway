@@ -344,6 +344,18 @@ impl AccountingPolicy {
         Ok(self)
     }
 
+    /// The catalog release the route was resolved from, if any.
+    pub(crate) fn release_id(&self) -> Option<uuid::Uuid> {
+        self.catalog_provenance
+            .as_ref()
+            .map(|provenance| provenance.release_id)
+    }
+
+    /// The key the response cache's digests are made under (D-045).
+    pub(crate) fn cache_key(&self) -> [u8; 32] {
+        crate::domain::semantic_cache::derive_key(&self.fingerprint_key)
+    }
+
     pub fn for_tests() -> Self {
         Self::new(
             128 * 1024,
@@ -501,6 +513,23 @@ impl AccountingService {
         if let Some(request) = request {
             self.provider.validate_chat_request(context, request)?;
         }
+        Ok(())
+    }
+
+    /// Whether this route would take `request`: every check a chat makes
+    /// before it reserves, with nothing held or sent. The response cache
+    /// runs it before a lookup (D-045), so a request the route refuses is
+    /// refused before a paid embedding is made for it.
+    pub(crate) fn check_chat(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        request: &ChatRequest,
+        idempotency_key: &str,
+    ) -> Result<(), AccountingServiceError> {
+        self.preflight(context, Some(request))?;
+        self.prepare_chat(identity, context, request, idempotency_key)?;
+        self.policy.tokenizer.upper_bound(request)?;
         Ok(())
     }
 
@@ -1363,6 +1392,7 @@ impl AccountingService {
             provider_request_id: None,
             provider_error: None,
             timings: RequestTimings::default(),
+            cache: None,
         };
         settlement_retry::finalize(reservation_id, move || {
             let (store, settlement) = (store.clone(), settlement.clone());
@@ -1461,6 +1491,62 @@ impl AccountingService {
         plan: ReservationRequest,
     ) -> Result<Reservation, AccountingServiceError> {
         self.reserve_claim(plan).await
+    }
+
+    /// Answers `request` from the cache (D-045) with `response`: admitted
+    /// and held exactly as the request would be (the route's price and
+    /// bounds, every rate limit, budget and end-user allowance, under the
+    /// request's idempotency key), then settled at an exact zero, with
+    /// `hit` recorded in the same commit. No provider is called, so the
+    /// input is bounded by the route's tokenizer bound, never a provider
+    /// count. A traced hit keeps its content as any traced request does.
+    pub(crate) async fn chat_cache_hit(
+        &self,
+        identity: &VerifiedIdentity,
+        context: &InferenceContext,
+        request: &ChatRequest,
+        accounted: &AccountedChatRequest,
+        hit: crate::persistence::semantic_cache::CacheHitRecord,
+        response: &ChatResponse,
+    ) -> Result<(), AccountingServiceError> {
+        let (scope, output_cap) =
+            self.prepare_chat(identity, context, request, &accounted.idempotency_key)?;
+        let input_bound = self.policy.tokenizer.upper_bound(request)?;
+        let plan = self.plan(
+            identity,
+            context,
+            request,
+            input_bound,
+            Some(ChatInputCountMode::Unsupported),
+            &accounted.idempotency_key,
+            scope,
+            output_cap,
+        )?;
+        let capture = self.begin_capture(identity, request).await;
+        let reservation = self.reserve_claim(plan).await?;
+        if let Some(capture) = capture {
+            capture.finish(reservation.trace_id.0, Some(response));
+        }
+        let timings = RequestTimings {
+            provider_latency_ms: None,
+            first_event_ms: None,
+            finish_reason: response
+                .choices()
+                .first()
+                .and_then(|choice| choice.finish_reason.as_ref())
+                .map(|reason| finish_reason_code(reason.as_str())),
+        };
+        settle_with(
+            &self.store,
+            &reservation,
+            Some(Usage::cache_hit()),
+            None,
+            None,
+            timings,
+            Some(hit),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Plans and holds an MCP tool call (D-044), as the proxy does, claimed.
@@ -2650,6 +2736,29 @@ async fn settle(
     provider_error: Option<ProviderError>,
     timings: RequestTimings,
 ) -> Result<(), AccountingStoreError> {
+    settle_with(
+        store,
+        reservation,
+        usage,
+        provider_request_id,
+        provider_error,
+        timings,
+        None,
+    )
+    .await
+}
+
+/// [`settle`], recording `cache` (the hit that answered the request,
+/// D-045) in the same commit.
+async fn settle_with(
+    store: &AccountingStore,
+    reservation: &Reservation,
+    usage: Option<Usage>,
+    provider_request_id: Option<String>,
+    provider_error: Option<ProviderError>,
+    timings: RequestTimings,
+    cache: Option<crate::persistence::semantic_cache::CacheHitRecord>,
+) -> Result<(), AccountingStoreError> {
     if let Some(error) = &provider_error {
         log_provider_failure(reservation, error);
     }
@@ -2662,6 +2771,7 @@ async fn settle(
         provider_request_id,
         provider_error,
         timings,
+        cache,
     };
     settlement_retry::finalize(reservation_id, move || {
         let (store, settlement) = (store.clone(), settlement.clone());
@@ -2709,6 +2819,7 @@ pub async fn release_unsent_mcp_call(
                 provider_request_id: None,
                 provider_error: Some(ProviderError::not_sent(ProviderErrorCategory::Unavailable)),
                 timings: RequestTimings::default(),
+                cache: None,
             },
         )
         .await?;
@@ -2730,6 +2841,7 @@ async fn release_unsent(
         provider_request_id: None,
         provider_error: Some(error),
         timings: RequestTimings::default(),
+        cache: None,
     };
     settlement_retry::finalize(reservation_id, move || {
         let (store, settlement) = (store.clone(), settlement.clone());
@@ -2762,6 +2874,7 @@ async fn release_refused(
         provider_request_id: error.provider_request_id().map(str::to_owned),
         provider_error: Some(error),
         timings,
+        cache: None,
     };
     settlement_retry::finalize(reservation_id, move || {
         let (store, settlement) = (store.clone(), settlement.clone());

@@ -9,6 +9,12 @@ implements the gateway's inference contract 1.0.0.
 
 ## Unreleased
 
+## 2026.12.9
+
+No changes to this client's code; it is released with the gateway under the same version.
+Its Maven Central publish now waits up to 50 minutes for Central to validate and
+publish (`waitMaxTime` 3000 seconds), instead of the plugin's 30.
+
 ## 2026.12.8
 
 No changes to this client; it is released with the gateway under the same version.

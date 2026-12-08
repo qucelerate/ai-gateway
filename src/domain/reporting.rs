@@ -536,7 +536,7 @@ pub struct TraceSummaryReport {
     pub groups: Vec<TraceGroup>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TraceSummary {
     pub id: Uuid,
     pub organization_id: OrganizationId,
@@ -590,6 +590,20 @@ pub struct TraceSummary {
     pub batch_id: Option<String>,
     /// The line's `custom_id` in its batch.
     pub custom_id: Option<String>,
+    /// Set when the response cache answered the request (D-045).
+    pub cache: Option<TraceCache>,
+}
+
+/// How the response cache answered a request (D-045): which entry, how it
+/// matched, and what its answer first cost in tokens.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TraceCache {
+    #[serde(rename = "match")]
+    pub matched: String,
+    pub similarity: Option<f32>,
+    pub entry_id: Uuid,
+    pub original_input_tokens: Option<i64>,
+    pub original_output_tokens: Option<i64>,
 }
 
 /// Which catalog release, route, deployment and price served a request.
@@ -651,7 +665,7 @@ pub struct TraceProviderError {
 
 /// Metadata-only trace detail. Provider request ids are opaque correlation
 /// handles; no request or response content is stored or returned.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TraceDetail {
     #[serde(flatten)]
     pub summary: TraceSummary,

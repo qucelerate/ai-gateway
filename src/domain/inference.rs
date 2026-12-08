@@ -874,6 +874,13 @@ impl Usage {
             .with_calls(Some(TokenCounter::exact(calls)))
     }
 
+    /// Usage of a request answered from the cache (D-045): every token
+    /// count an exact zero, so it settles at nothing at any token price.
+    pub fn cache_hit() -> Self {
+        let zero = Some(TokenCounter::exact(0));
+        Self::from_counters(zero, zero, zero, zero, zero, UsageCompleteness::Complete)
+    }
+
     /// The MCP tool calls the usage counts (D-044).
     pub fn calls(&self) -> Option<TokenCounter> {
         self.calls

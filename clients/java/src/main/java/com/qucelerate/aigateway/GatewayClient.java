@@ -50,7 +50,7 @@ import java.util.function.Function;
  * for concurrent use.
  */
 public final class GatewayClient {
-    static final String VERSION = "2026.12.8";
+    static final String VERSION = "2026.12.9";
     private static final String CHAT_PATH = "/api/inference/v1/chat/completions";
     private static final String STREAM_PATH = "/api/inference/v1/chat/completions/stream";
     private static final String EMBEDDINGS_PATH = "/api/inference/v1/embeddings";

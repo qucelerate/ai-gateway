@@ -258,6 +258,8 @@ export type TraceSummary = {
   /** The batch the request was a line of (`batch_<uuid>`), and the line's `custom_id`. */
   batch_id?: string | null;
   custom_id?: string | null;
+  /** Set when the response cache answered the request (D-045). */
+  cache?: TraceCache | null;
 };
 /** What a trace holds of its request's content; null when tracing was not on for it. */
 export type ContentState = 'writing' | 'stored' | 'off' | 'unavailable' | 'failed' | 'expired';
@@ -947,6 +949,46 @@ export type TracePolicyInput = {
   content_retention_days: number;
 };
 export type TracePolicy = TracePolicyInput & { version: number; updated_at: string | null };
+/** Response caching (D-045). */
+export type CacheMode = 'exact' | 'semantic';
+export type CacheScope = 'organization' | 'service_account' | 'end_user';
+export type AliasCacheSetting = {
+  alias: string;
+  mode: CacheMode;
+  similarity_threshold: number;
+  ttl_seconds: number;
+  scope: CacheScope;
+  sampled_requests: boolean;
+};
+export type CachePolicyInput = { enabled: boolean; embedding_alias: string | null; aliases: AliasCacheSetting[] };
+export type CachePolicy = CachePolicyInput & { version: number; updated_at: string | null };
+export type CacheEntry = {
+  id: string;
+  alias: string;
+  release_id: string;
+  scope: CacheScope;
+  service_account_id: string | null;
+  semantic: boolean;
+  content_bytes: number;
+  source_request_id: string;
+  hits: number;
+  last_hit_at: string | null;
+  created_at: string;
+  expires_at: string;
+  deleted_at: string | null;
+  deleted_reason: 'expired' | 'invalidated' | 'marked_wrong' | 'policy' | null;
+};
+export type CacheAliasSummary = { alias: string; live_entries: number; hits: number };
+export type CacheEntryPage = { items: CacheEntry[]; aliases: CacheAliasSummary[]; next_before: string | null };
+export type CacheInvalidation = { alias: string | null; invalidated: number; version: number };
+/** How the response cache answered a traced request (D-045). */
+export type TraceCache = {
+  match: CacheMode;
+  similarity: number | null;
+  entry_id: string;
+  original_input_tokens: number | null;
+  original_output_tokens: number | null;
+};
 export type TraceContentState = 'stored' | 'pending' | 'off' | 'unavailable' | 'failed' | 'expired' | 'not_traced';
 /** An image a message carried (D-036): what it was, never its bytes. */
 export type TracedImage = { media_type: string; bytes: number; width: number; height: number; sha256: string; detail?: string };
@@ -2650,6 +2692,38 @@ export const api = {
       idempotencyKey,
       ifMatch: version === 0 ? '*' : etag(version),
     }),
+  cachePolicy: async (organizationId: string) =>
+    (await adminRequest<CachePolicy>(`/organizations/${organizationId}/cache-policy`)).data,
+  /** `version` 0 is a policy never set. */
+  setCachePolicy: (organizationId: string, policy: CachePolicyInput, version: number, idempotencyKey: string) =>
+    adminRequest<CachePolicy>(`/organizations/${organizationId}/cache-policy`, {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+      idempotencyKey,
+      ifMatch: version === 0 ? '*' : etag(version),
+    }),
+  /** Cached entries, newest first, never their content. */
+  cacheEntries: async (organizationId: string, options: { alias?: string; includeDeleted?: boolean; before?: string | null } = {}) => {
+    const query = new URLSearchParams();
+    if (options.alias) query.set('alias', options.alias);
+    if (options.includeDeleted) query.set('include_deleted', 'true');
+    if (options.before) query.set('before', options.before);
+    const suffix = query.toString() ? `?${query}` : '';
+    return (await adminRequest<CacheEntryPage>(`/organizations/${organizationId}/cache-entries${suffix}`)).data;
+  },
+  /** Ends one entry and clears its answer; audited. */
+  markCacheEntryWrong: async (organizationId: string, entryId: string, idempotencyKey: string) =>
+    (await adminRequest<CacheInvalidation>(`/organizations/${organizationId}/cache-entries/${encodeURIComponent(entryId)}`, {
+      method: 'DELETE',
+      idempotencyKey,
+    })).data,
+  /** Ends every live entry, or one alias's; audited. */
+  invalidateCache: async (organizationId: string, alias: string | null, idempotencyKey: string) =>
+    (await adminRequest<CacheInvalidation>(`/organizations/${organizationId}/cache-invalidations`, {
+      method: 'POST',
+      body: JSON.stringify(alias ? { alias } : {}),
+      idempotencyKey,
+    })).data,
   /** A trace's content; every read is audited. */
   getTraceContent: async (organizationId: string, traceId: string) =>
     (await adminRequest<TraceContent>(`/organizations/${organizationId}/traces/${encodeURIComponent(traceId)}/content`)).data,

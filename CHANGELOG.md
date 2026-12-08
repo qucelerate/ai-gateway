@@ -17,6 +17,46 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.9] - 2026-12-08
+
+### Added
+
+- Response caching of chat (D-045, Phase 16). An organization turns it on in
+  the console (*Policies → Caching*) or the admin API
+  (`/api/admin/v1/organizations/{org}/cache-policy`, `tracing_write`) and
+  lists the aliases it covers. Each alias matches `exact` (the same request)
+  or `semantic` (the same request but for its last user message, whose
+  embedding through the policy's `embedding_alias` is at least the alias's
+  similarity threshold, 0.95 by default), is shared across the organization,
+  one service account or one end user, never between organizations, and
+  keeps answers for a TTL (one day by default). Only requests with
+  `temperature: 0` are cached unless the alias also caches sampled ones;
+  requests with images, audio or tool turns never are.
+- A hit is admitted, budgeted and rate-limited as the request would be,
+  calls no provider and settles at zero. The response says so with
+  `Gateway-Cache: hit` and a `cache` object (match, similarity, entry and
+  the tokens the answer first cost), and so do the usage record and the
+  trace. A streamed hit replays the answer as the usual events.
+  `Gateway-Cache: off` keeps a request out of the cache. The inference
+  contract gains these fields compatibly.
+- Answers are sealed per entry under the credential keyring, as trace
+  content is. Entries are never deleted: they end at expiry, when the cache
+  or an alias is turned off (in the same commit), on invalidation, or when
+  marked wrong, and their content is cleared then. The admin API lists
+  entries without content (`cache-entries`), invalidates an alias or all
+  (`cache-invalidations`) and marks an entry wrong; each change is audited.
+- Metrics `gateway_cache_lookups_total{result}`,
+  `gateway_cache_lookup_duration_seconds{kind}` and
+  `gateway_cache_writes_total{outcome}`.
+- Migration `0178_semantic_cache`.
+
+### Fixed
+
+- The Java client's Maven Central publish waits up to 50 minutes for
+  Central to validate and publish (`waitMaxTime` 3000 seconds) instead of
+  the plugin's 30, which a slow validation outlasted in the 2026.12.8
+  release run.
+
 ## [2026.12.8] - 2026-12-07
 
 ### Changed
@@ -612,7 +652,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.9...main
+[2026.12.9]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...v2026.12.9
 [2026.12.8]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...v2026.12.8
 [2026.12.7]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...v2026.12.7
 [2026.12.6]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.5...v2026.12.6

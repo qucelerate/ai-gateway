@@ -7,6 +7,7 @@ pub mod batch_admin;
 pub mod batches;
 pub mod browser;
 pub mod budgets;
+pub mod cache_admin;
 pub mod catalog_admin;
 pub mod catalog_sync;
 pub mod config_versions;

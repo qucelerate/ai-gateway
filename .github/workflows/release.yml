@@ -777,7 +777,10 @@ jobs:
     needs: [version, github-release]
     if: github.repository == 'qucelerate/ai-gateway'
     runs-on: ubuntu-24.04
-    # Central validates and publishes the bundle before the plugin returns.
+    # Central validates and publishes the bundle before the plugin returns;
+    # the plugin waits up to 50 minutes (`waitMaxTime` in the pom), which
+    # fits under this timeout. A run that still times out after Central
+    # published is rerun: the first step finds the version and skips.
     timeout-minutes: 60
     # The environment holds secrets and limits them to v* tags; no deployment
     # record (the release page and the registries say what was published).

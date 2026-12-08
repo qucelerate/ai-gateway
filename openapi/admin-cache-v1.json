@@ -1,0 +1,926 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Gateway admin response cache API",
+    "version": "1.0.0",
+    "description": "Response caching of chat (D-045). The cache is off until an owner or admin turns it on and lists the aliases it covers, each matched exactly or semantically (only the last user message may differ, above a similarity threshold), shared across the organization, one service account or one end user, for a TTL. A hit is admitted, budgeted and rate-limited as the request would be, and settled at zero. Answers are sealed per entry under the credential keyring; entries are never deleted: ending one clears its answer and keeps the row. Every route responds with `Cache-Control: no-store`.\n\nAuthenticated with a session cookie or an agent token (`Authorization: Bearer gwa_…`), which acts only in its agent's organization."
+  },
+  "security": [
+    {
+      "session": []
+    },
+    {
+      "agentToken": []
+    }
+  ],
+  "paths": {
+    "/api/admin/v1/organizations/{org}/cache-policy": {
+      "get": {
+        "operationId": "getCachePolicy",
+        "summary": "Response cache policy",
+        "description": "Permission `tracing_read` (owner, admin, operator, auditor, read-only member; org-wide only). Not audited. An organization that never set a policy gets `enabled` false, no aliases and `version` 0, with no `ETag`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Present once the policy has been set.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "operationId": "setCachePolicy",
+        "summary": "Set the response cache policy",
+        "description": "Permission `tracing_write` (owner, admin; org-wide only): a cache holds answers, which are content. Audited as `cache_policy.set`. Replaces the whole policy. Turning the cache off ends every live entry, and removing an alias ends its entries, in the same commit, so no process serves another hit from them; each process applies other changes within a minute. Entries already written keep the TTL they were written with.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "`*` for any state, or the policy's current `ETag`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CachePolicyInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replaced, or idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Resource version, `\"v{version}\"`.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePolicy"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Set for the first time.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "ETag": {
+                "description": "Resource version, `\"v{version}\"`.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"v[0-9]+\"$"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "`version_conflict` (stale `If-Match`), `idempotency_conflict`, or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`request_body_invalid`: body is not `application/json`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_cache_policy` (more than 200 aliases, an alias listed twice or named with surrounding spaces, a threshold outside 0.80 to 1.00, a TTL outside 60 seconds to 30 days, or a semantic alias without `embedding_alias`) or `request_body_unprocessable` (unknown or mistyped fields).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/cache-entries": {
+      "get": {
+        "operationId": "listCacheEntries",
+        "summary": "Cached entries",
+        "description": "Permission `tracing_read`. Not audited. Newest first, never their content.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only this alias's entries."
+          },
+          {
+            "name": "include_deleted",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Also entries that ended."
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "`next_before` of the previous page."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheEntryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_query`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/cache-entries/{entry}": {
+      "delete": {
+        "operationId": "markCacheEntryWrong",
+        "summary": "Mark an entry wrong",
+        "description": "Permission `tracing_write`. Audited as `cache_entry.delete`. The entry ends and its answer is cleared; the row stays, marked `marked_wrong`. An entry that had already ended is left as it is (`invalidated` 0).",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ended, or idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheInvalidation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "`not_found`: no such entry in the organization.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency_conflict` or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/cache-invalidations": {
+      "post": {
+        "operationId": "invalidateCache",
+        "summary": "Invalidate cached entries",
+        "description": "Permission `tracing_write`. Audited as `cache.invalidate`. Ends every live entry of the organization, or of `alias`, and clears their answers. Rows stay, marked `invalidated`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Client-chosen key. A retry with the same key and request replays the stored outcome; a different request under the same key is `idempotency_conflict`.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "alias": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Only this alias's entries; absent or null for all."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ended, or idempotent replay.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CacheInvalidation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "`idempotency_conflict` or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`request_body_invalid`: body is not `application/json`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`request_body_unprocessable` (unknown or mistyped fields).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-gateway_session",
+        "description": "Paired with the `__Host-gateway_oidc_browser` binding cookie."
+      },
+      "agentToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "gwa_…",
+        "description": "An agent token (`Authorization: Bearer gwa_…`), for automation: it acts as its agent, only in the agent's organization, with the agent's role. Created with `POST /api/admin/v1/organizations/{org}/agents/{agent_id}/tokens` or, on the server, `gateway agent create`."
+      }
+    },
+    "responses": {
+      "Forbidden": {
+        "description": "`forbidden`: the actor lacks the required permission for the organization.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "PreconditionRequired": {
+        "description": "`if_match_required`: the `If-Match` header is missing.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Unauthenticated": {
+        "description": "`authentication_required`.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "`service_unavailable` or `authentication_unavailable`.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "WriteBadRequest": {
+        "description": "`idempotency_key_required`, `idempotency_key_invalid`, `if_match_invalid`, or a malformed JSON body (`request_body_invalid`).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AliasCacheSetting": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "alias"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "A model alias whose chat requests are cached."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "semantic"
+            ],
+            "default": "exact",
+            "description": "`exact` matches the same request; `semantic` then the nearest request that differs only in its last user message, embedded through `embedding_alias`."
+          },
+          "similarity_threshold": {
+            "type": "number",
+            "minimum": 0.8,
+            "maximum": 1,
+            "default": 0.95,
+            "description": "Semantic only: the least cosine similarity of the last user message that answers."
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 2592000,
+            "default": 86400,
+            "description": "How long an entry answers after it is written."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "organization",
+              "service_account",
+              "end_user"
+            ],
+            "default": "organization",
+            "description": "Who shares answers, always within the organization: every key, one service account's keys, or one end user (`Gateway-End-User`) of one service account (a request naming none shares its service account's)."
+          },
+          "sampled_requests": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether requests whose temperature is not 0 (or not set) are cached too; off, only `temperature: 0` requests are."
+          }
+        }
+      },
+      "CachePolicyInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "The organization's switch. Off ends every live entry."
+          },
+          "embedding_alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The alias whose `embeddings` route embeds requests for semantic matching; needed once any alias is `semantic`. Each embedding is an ordinary embeddings request of the caller's key, charged and traced."
+          },
+          "aliases": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/AliasCacheSetting"
+            },
+            "description": "The aliases cached, each once. An alias removed ends its live entries."
+          }
+        }
+      },
+      "CachePolicy": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "embedding_alias",
+          "aliases",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "The organization's switch. Off ends every live entry."
+          },
+          "embedding_alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The alias whose `embeddings` route embeds requests for semantic matching; needed once any alias is `semantic`. Each embedding is an ordinary embeddings request of the caller's key, charged and traced."
+          },
+          "aliases": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/AliasCacheSetting"
+            },
+            "description": "The aliases cached, each once. An alias removed ends its live entries."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 until first set; then the `ETag` version."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "CacheEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "alias",
+          "release_id",
+          "scope",
+          "semantic",
+          "content_bytes",
+          "source_request_id",
+          "hits",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "release_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The catalog release that served the answer; a new release's requests never match it."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "organization",
+              "service_account",
+              "end_user"
+            ]
+          },
+          "service_account_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The service account whose request produced the answer."
+          },
+          "semantic": {
+            "type": "boolean",
+            "description": "Whether the entry holds an embedding for semantic matches."
+          },
+          "content_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The size of the sealed answer document."
+          },
+          "source_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The request id of the request whose answer this is; its trace carries the same id."
+          },
+          "hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_hit_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deleted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the entry ended; its answer was cleared then."
+          },
+          "deleted_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "expired",
+              "invalidated",
+              "marked_wrong",
+              "policy",
+              null
+            ]
+          }
+        }
+      },
+      "CacheEntryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "aliases",
+          "next_before"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CacheEntry"
+            }
+          },
+          "aliases": {
+            "type": "array",
+            "description": "Each alias with live entries: how many, and the hits they have served.",
+            "items": {
+              "type": "object",
+              "required": [
+                "alias",
+                "live_entries",
+                "hits"
+              ],
+              "properties": {
+                "alias": {
+                  "type": "string"
+                },
+                "live_entries": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "hits": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Pass as `before` for the next page; `null` on the last."
+          }
+        }
+      },
+      "CacheInvalidation": {
+        "type": "object",
+        "required": [
+          "alias",
+          "invalidated",
+          "version"
+        ],
+        "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The alias whose entries ended; `null` for all, or for one entry marked wrong."
+          },
+          "invalidated": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Live entries this ended."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The version of the organization's entries as one resource."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "code",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "request_id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

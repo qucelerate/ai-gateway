@@ -303,6 +303,9 @@ pub struct Worker {
     /// The MCP gateway's sessions and calls (D-044): idle sessions are
     /// marked expired and calls a process never finished are finished.
     pub mcp: McpSweep,
+    /// The response cache (D-045): entries past their TTL are ended and
+    /// their answers cleared.
+    pub cache: crate::persistence::semantic_cache::SemanticCacheStore,
 }
 
 /// What the MCP sweep needs: the store and how long sessions and calls
@@ -478,6 +481,7 @@ pub async fn run_worker(worker: Worker) -> Result<(), WorkerError> {
         () = conditions_loop(&worker.conditions) => Ok(()),
         () = analytics_sink_loop(&worker.analytics_sink) => Ok(()),
         () = mcp_loop(&worker.mcp) => Ok(()),
+        () = cache_loop(&worker.cache) => Ok(()),
     }
 }
 
@@ -589,6 +593,43 @@ async fn mcp_loop(sweep: &McpSweep) {
                 );
             }
             Err(error) => tracing::warn!(%error, "MCP sweep failed"),
+        }
+    }
+}
+
+/// Entries ended per batch of the cache's expiry sweep.
+pub const CACHE_EXPIRY_BATCH: i64 = 1_000;
+/// How often the cache's expiry sweep runs.
+const CACHE_EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Ends the response cache's entries past their TTL (D-045), in batches
+/// until one comes back short or [`MAX_SWEEP_BATCHES`]. Nothing is deleted:
+/// each entry is marked expired and its sealed answer cleared. Returns how
+/// many ended.
+pub async fn sweep_cache_once(
+    store: &crate::persistence::semantic_cache::SemanticCacheStore,
+) -> Result<u64, sqlx::Error> {
+    let mut total = 0;
+    for _ in 0..MAX_SWEEP_BATCHES {
+        let ended = store.expire(CACHE_EXPIRY_BATCH).await?;
+        total += ended;
+        if ended < CACHE_EXPIRY_BATCH as u64 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+async fn cache_loop(store: &crate::persistence::semantic_cache::SemanticCacheStore) {
+    let mut tick = ticker(CACHE_EXPIRY_INTERVAL);
+    loop {
+        tick.tick().await;
+        let swept = sweep_cache_once(store).await;
+        ran("cache_expiry", swept.is_ok());
+        match swept {
+            Ok(0) => {}
+            Ok(ended) => tracing::info!(ended, "expired cache entries ended"),
+            Err(error) => tracing::warn!(%error, "cache expiry sweep failed"),
         }
     }
 }

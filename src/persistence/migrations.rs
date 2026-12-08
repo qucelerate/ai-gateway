@@ -66,6 +66,8 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
     "mcp_tool_approval",
     // Each server's access policy, limits and prices (D-044).
     "mcp_server_policy",
+    // Which aliases' answers are cached (D-045).
+    "organization_cache_policy",
 ];
 /// Functions that take locks on its behalf: rate-limit admission locks the
 /// organization and its policies, which needs the right to update them.
@@ -117,6 +119,9 @@ pub(crate) const DATA_PLANE_WRITES: &[&str] = &[
     // MCP sessions and the record of every tool call (D-043).
     "mcp_session",
     "mcp_tool_call",
+    // Cached answers, and the hits they served (D-045).
+    "semantic_cache_entry",
+    "semantic_cache_hit",
 ];
 
 #[derive(Debug, Error)]

@@ -173,7 +173,9 @@ const TRACE_COLUMNS: &str = "
   END AS duration_ms,
   tc.state AS content_state, t.attempt, t.failover_of,
   CASE WHEN r.batch_id IS NOT NULL THEN 'batch_' || r.batch_id::text END AS batch_id,
-  bl.custom_id";
+  bl.custom_id, ch.match AS cache_match, ch.similarity AS cache_similarity,
+  ch.entry_id AS cache_entry_id, ch.original_input_tokens AS cache_original_input_tokens,
+  ch.original_output_tokens AS cache_original_output_tokens";
 
 const TRACE_FROM: &str = "
 FROM gateway.inference_trace t
@@ -196,7 +198,9 @@ LEFT JOIN gateway.catalog_route cr
 LEFT JOIN gateway.inference_trace_content tc
   ON tc.organization_id = t.organization_id AND tc.trace_id = t.id
 LEFT JOIN gateway.batch_line bl
-  ON bl.organization_id = r.organization_id AND bl.reservation_id = r.id";
+  ON bl.organization_id = r.organization_id AND bl.reservation_id = r.id
+LEFT JOIN gateway.semantic_cache_hit ch
+  ON ch.organization_id = t.organization_id AND ch.trace_id = t.id";
 
 /// The trace joins a summary needs: no usage lookup.
 const TRACE_SUMMARY_FROM: &str = "
@@ -282,6 +286,11 @@ struct TraceSummaryRow {
     failover_of: Option<Uuid>,
     batch_id: Option<String>,
     custom_id: Option<String>,
+    cache_match: Option<String>,
+    cache_similarity: Option<f32>,
+    cache_entry_id: Option<Uuid>,
+    cache_original_input_tokens: Option<i64>,
+    cache_original_output_tokens: Option<i64>,
 }
 
 impl TryFrom<TraceSummaryRow> for TraceSummary {
@@ -324,6 +333,16 @@ impl TryFrom<TraceSummaryRow> for TraceSummary {
             failover_of: row.failover_of,
             batch_id: row.batch_id,
             custom_id: row.custom_id,
+            cache: row
+                .cache_match
+                .zip(row.cache_entry_id)
+                .map(|(matched, entry_id)| crate::domain::reporting::TraceCache {
+                    matched,
+                    similarity: row.cache_similarity,
+                    entry_id,
+                    original_input_tokens: row.cache_original_input_tokens,
+                    original_output_tokens: row.cache_original_output_tokens,
+                }),
         })
     }
 }

@@ -1031,6 +1031,7 @@ async fn trace_detail_is_metadata_only_and_audited() {
             "api_key_id",
             "attempt",
             "batch_id",
+            "cache",
             "content_state",
             "correlation_id",
             "currency",

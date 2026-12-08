@@ -32,6 +32,9 @@
             "$ref": "#/components/parameters/EndUser"
           },
           {
+            "$ref": "#/components/parameters/GatewayCache"
+          },
+          {
             "$ref": "#/components/parameters/RequestId"
           }
         ],
@@ -83,6 +86,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/RequestId"
+              },
+              "Gateway-Cache": {
+                "$ref": "#/components/headers/GatewayCache"
               }
             }
           },
@@ -144,6 +150,9 @@
             "$ref": "#/components/parameters/EndUser"
           },
           {
+            "$ref": "#/components/parameters/GatewayCache"
+          },
+          {
             "$ref": "#/components/parameters/RequestId"
           }
         ],
@@ -163,6 +172,9 @@
             "headers": {
               "X-Request-Id": {
                 "$ref": "#/components/headers/RequestId"
+              },
+              "Gateway-Cache": {
+                "$ref": "#/components/headers/GatewayCache"
               },
               "Cache-Control": {
                 "schema": {
@@ -1709,6 +1721,16 @@
           "pattern": "^batch_"
         }
       },
+      "GatewayCache": {
+        "name": "Gateway-Cache",
+        "in": "header",
+        "required": false,
+        "description": "`off` keeps this request out of the response cache (D-045): it is neither answered from nor stored in the cache. Other values are ignored. The cache applies only to aliases the organization caches.",
+        "schema": {
+          "type": "string",
+          "maxLength": 16
+        }
+      },
       "EndUser": {
         "name": "Gateway-End-User",
         "in": "header",
@@ -1722,6 +1744,16 @@
       }
     },
     "headers": {
+      "GatewayCache": {
+        "description": "On an alias the organization caches (D-045): `hit` when the response cache answered the request (no provider was called and it was charged nothing), `miss` when its provider did. Absent where the cache was not used.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "hit",
+            "miss"
+          ]
+        }
+      },
       "RequestId": {
         "description": "Gateway correlation identifier",
         "schema": {
@@ -2140,6 +2172,57 @@
           }
         }
       },
+      "CacheHit": {
+        "type": "object",
+        "description": "How the response cache answered the request (D-045). `usage` is then zero: no provider was called and nothing was charged.",
+        "required": [
+          "match",
+          "entry_id",
+          "original_usage"
+        ],
+        "properties": {
+          "match": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "semantic"
+            ],
+            "description": "`exact`: the same request. `semantic`: the same request but for its last user message, whose embedding was at least the alias's threshold similar."
+          },
+          "similarity": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Cosine similarity of the last user message to the cached one's; `null` for an exact match."
+          },
+          "entry_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The cache entry that answered."
+          },
+          "original_usage": {
+            "type": "object",
+            "description": "The tokens the cached answer cost when its provider produced it.",
+            "properties": {
+              "input_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "output_tokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
       "ChatResponse": {
         "type": "object",
         "required": [
@@ -2162,6 +2245,9 @@
           },
           "usage": {
             "$ref": "#/components/schemas/Usage"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheHit"
           }
         }
       },
@@ -2748,6 +2834,9 @@
                 "type": "null"
               }
             ]
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheHit"
           }
         }
       },

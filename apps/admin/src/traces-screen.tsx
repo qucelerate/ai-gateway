@@ -15,6 +15,7 @@ import {
   type TracedRealtimeResponse,
   type TracedTranscriptionRequest,
   type TokenTotals,
+  type TraceCache,
   type TraceDetail,
   type TraceDimension,
   type TraceGroup,
@@ -337,6 +338,7 @@ function TraceDetails({ organizationId, traceId, ...signIn }: DetailProps & { tr
     ['Service account', trace.service_account_id ?? '—'],
     ['API key', trace.api_key_id ?? 'Not recorded'],
     ['End user', trace.end_user ?? '—'],
+    ...(trace.cache ? [['Cache', cacheText(trace.cache)] as [string, React.ReactNode]] : []),
     ...(trace.batch_id ? [['Batch line', <><span className="mono">{trace.custom_id}</span> in <span className="mono">{trace.batch_id}</span></>] as [string, React.ReactNode]] : []),
     ['Routing', trace.routing ? <span className="mono">release {uuidHint(trace.routing.release_id)} · route {uuidHint(trace.routing.route_id)} · deployment {uuidHint(trace.routing.deployment_id)}</span> : 'No catalog provenance'],
     ...(trace.failover_of || trace.outcome === 'failed-over' ? [['Failover', trace.failover_of
@@ -672,4 +674,16 @@ function TracedImages({ images }: { images: (TracedImage | TracedGeneratedImage)
 export function ConfidenceBadge({ confidence }: { confidence: string }) {
   const kind = confidence === 'exact' ? 'success' : confidence === 'unknown' ? 'danger' : 'neutral';
   return <span title="How the usage was measured"><Badge status={confidence} kind={kind} /></span>;
+}
+
+/** How the response cache answered a request (D-045): its match, and what
+ * the answer first cost, which this request did not. */
+export function cacheText(cache: TraceCache): string {
+  const match = cache.match === 'semantic'
+    ? `Semantic match${cache.similarity !== null ? ` (similarity ${cache.similarity.toFixed(3)})` : ''}`
+    : 'Exact match';
+  const tokens = [cache.original_input_tokens, cache.original_output_tokens].every(value => value === null)
+    ? ''
+    : ` · first cost ${(cache.original_input_tokens ?? 0).toLocaleString()} in, ${(cache.original_output_tokens ?? 0).toLocaleString()} out`;
+  return `Answered from the cache: ${match}, no provider call${tokens} · entry ${uuidHint(cache.entry_id) ?? cache.entry_id}`;
 }
