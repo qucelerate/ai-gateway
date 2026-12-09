@@ -1072,6 +1072,10 @@ pub struct AppConfig {
     /// body (chat, streams, embeddings) accepted; 20 MiB by default, enough
     /// for a few images (D-036). Other routes keep 256 KiB.
     pub(crate) inference_max_body_bytes: usize,
+    /// Explicit opt-in for strict native ingress; absent defaults to disabled.
+    pub(crate) native_binding_ingress_enabled: bool,
+    /// Configured issuer for key identity and native request binding.
+    pub(crate) inference_identity_issuer: Option<InferenceIdentityIssuer>,
     /// `GATEWAY_MCP_*`: the MCP gateway's private origins, bounds and
     /// timeouts (D-043).
     pub(crate) mcp: crate::application::mcp::McpSettings,
@@ -1125,6 +1129,29 @@ pub struct LocalAccountsConfig {
     /// (`GATEWAY_SELF_SERVE_ORGANIZATIONS=true`). Off by default: deployment
     /// admins create them.
     pub self_serve_organizations: bool,
+}
+
+/// Stable operator-provisioned deployment identity. Never inferred from a host,
+/// region, request header or browser/OIDC identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceIdentityIssuer(String);
+
+impl InferenceIdentityIssuer {
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        if value.is_empty()
+            || value.len() > 64
+            || !value.as_bytes()[0].is_ascii_lowercase()
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(ConfigError::InvalidInferenceIdentityIssuer);
+        }
+        Ok(Self(value.to_owned()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// How an API-serving process identifies itself in `gateway_instance` and
@@ -1422,6 +1449,10 @@ pub enum ConfigError {
     InvalidDatabaseMaxConnections,
     #[error("GATEWAY_INFERENCE_MAX_BODY_BYTES must be a number of bytes from 65536 to 67108864")]
     InvalidInferenceMaxBodyBytes,
+    #[error(
+        "GATEWAY_IDENTITY_ISSUER must be 1 to 64 lowercase letters, digits or hyphens, starting with a letter"
+    )]
+    InvalidInferenceIdentityIssuer,
     #[error("{0}")]
     InvalidMcp(&'static str),
     #[error("GATEWAY_BUDGET_LEASES must be true or false")]
@@ -1537,6 +1568,21 @@ impl AppConfig {
             }
             if parsed_profile.serves_inference() {
                 config.instance = instance_from_env(provider_env)?;
+                config.native_binding_ingress_enabled =
+                    match provider_env("GATEWAY_NATIVE_BINDING_INGRESS_ENABLED") {
+                        Err(env::VarError::NotPresent) => false,
+                        Ok(value) if value == "false" => false,
+                        Ok(value) if value == "true" => true,
+                        _ => {
+                            return Err(ConfigError::InvalidInstance {
+                                name: "GATEWAY_NATIVE_BINDING_INGRESS_ENABLED",
+                            });
+                        }
+                    };
+                config.inference_identity_issuer = provider_env("GATEWAY_IDENTITY_ISSUER")
+                    .ok()
+                    .map(|value| InferenceIdentityIssuer::parse(&value))
+                    .transpose()?;
             }
         }
         Ok(config)
@@ -1790,6 +1836,8 @@ impl AppConfig {
             trace_content_max_bytes: crate::domain::trace_content::DEFAULT_MAX_BYTES,
             database_max_connections: DEFAULT_DATABASE_MAX_CONNECTIONS,
             inference_max_body_bytes: DEFAULT_INFERENCE_MAX_BODY_BYTES,
+            native_binding_ingress_enabled: false,
+            inference_identity_issuer: None,
             mcp: crate::application::mcp::McpSettings::default(),
             budget_leases: false,
             rate_limit_leases: false,
@@ -3379,6 +3427,29 @@ pub fn redact_database_url(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_ingress_flag_is_default_off_and_accepts_only_exact_booleans() {
+        let config = |flag: Option<&str>| {
+            AppConfig::from_lookup(GatewayCommand::Run, &|name| match name {
+                "DATABASE_URL" => Some("postgresql://synthetic@127.0.0.1/synthetic".into()),
+                "GATEWAY_PROFILE" => Some("data-plane".into()),
+                "API_KEY_PEPPER" => Some("synthetic-config-test-pepper-00000000".into()),
+                "GATEWAY_NATIVE_BINDING_INGRESS_ENABLED" => flag.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert!(!config(None).unwrap().native_binding_ingress_enabled);
+        assert!(
+            !config(Some("false"))
+                .unwrap()
+                .native_binding_ingress_enabled
+        );
+        assert!(config(Some("true")).unwrap().native_binding_ingress_enabled);
+        for invalid in ["", "TRUE", "False", "1", "yes", " true", "false "] {
+            assert!(config(Some(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn database_max_connections_defaults_and_bounds() {

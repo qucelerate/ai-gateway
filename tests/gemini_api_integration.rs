@@ -962,6 +962,52 @@ async fn gemini_api_requests_are_served_and_settled() {
             .header("origin", origin)
             .json(&json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}))
     };
+    // Unsupported constraints must be refused before either credential path.
+    let sent = openai_seen.bodies().len();
+    for credential in [&secret, &stack.key] {
+        let response = from_page("models/gpt:generateContent", credential, page)
+            .header("Gateway-End-User-Version", "1")
+            .header("Gateway-Admission-Deadline", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 422);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["error"]["details"][0]["reason"],
+            "admission_constraints_unsupported"
+        );
+    }
+    assert_eq!(openai_seen.bodies().len(), sent);
+    sqlx::query("INSERT INTO gateway.end_user_setting (service_account_id, organization_id, id, currency, admission_constraints_required) SELECT id, organization_id, gen_random_uuid(), 'USD', TRUE FROM gateway.service_account WHERE organization_id = $1")
+        .bind(org.0).execute(&pool).await.unwrap();
+    let response = from_page("models/gpt:generateContent", &secret, page)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "admission_constraints_required"
+    );
+    let (status, body) = stack
+        .json(
+            "models/gpt:generateContent",
+            json!({"contents": [{"parts": [{"text": "Hi"}]}]}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        body["error"]["details"][0]["reason"],
+        "admission_constraints_required"
+    );
+    sqlx::query("DELETE FROM gateway.end_user_setting WHERE organization_id = $1")
+        .bind(org.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(openai_seen.bodies().len(), sent);
     // The preflight.
     let response = stack
         .client

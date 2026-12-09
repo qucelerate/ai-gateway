@@ -1055,6 +1055,7 @@ mod tests {
     #[test]
     fn identity_scope_is_derived() {
         let i = VerifiedIdentity {
+            admission_constraints: None,
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId::new(),
             team_id: None,

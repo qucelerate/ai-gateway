@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "inference-v1.source.json"
 TARGET = ROOT / "inference-v1.json"
 FIXTURE = ROOT / "fixtures" / "sse" / "chat-completed.sse"
+NATIVE_PATH = "/api/inference/v2/bound/chat/completions/stream"
 PATHS = {
+    NATIVE_PATH,
     "/api/inference/v1/chat/completions",
     "/api/inference/v1/chat/completions/stream",
     "/api/inference/v1/embeddings",
@@ -51,6 +53,8 @@ MODEL_PATHS = {
     "/api/inference/v1/models",
     "/api/inference/v1/models/{model}",
 }
+IDENTITY_PATH = "/api/inference/v1/identity"
+IDENTITY_PATHS = {IDENTITY_PATH}
 STATUS_RESPONSES = {
     "200", "400", "401", "403", "404", "409", "413", "415", "422", "429",
     "502", "503", "504",
@@ -350,7 +354,7 @@ def validate(document: dict, *, root: Path | None = None) -> None:
     assert document.get("openapi") == "3.1.0"
     assert (
         set(document.get("paths", {}))
-        == PATHS | BATCH_PATHS | REALTIME_PATHS | MODEL_PATHS | BROWSER_PATHS
+        == PATHS | BATCH_PATHS | REALTIME_PATHS | MODEL_PATHS | BROWSER_PATHS | IDENTITY_PATHS
     )
     schemas = document["components"]["schemas"]
     responses = document["components"]["responses"]
@@ -382,6 +386,16 @@ def validate(document: dict, *, root: Path | None = None) -> None:
                 assert method == "post"
                 assert "application/json" in operation["responses"]["200"]["content"]
             continue
+        if path in IDENTITY_PATHS:
+            assert set(item) == {"get"}
+            operation = item["get"]
+            assert operation["security"] == [{"gatewayApiKey": []}]
+            assert operation["x-required-scope"] == "inference"
+            assert "requestBody" not in operation and "parameters" not in operation
+            assert set(operation["responses"]) == {"200", "400", "401", "403", "503"}
+            assert operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/InferenceKeyIdentity")
+            assert operation["responses"]["200"]["headers"]["Cache-Control"]["schema"]["enum"] == ["no-store"]
+            continue
         if path in MODEL_PATHS:
             assert set(item) == {"get"}
             operation = item["get"]
@@ -402,8 +416,14 @@ def validate(document: dict, *, root: Path | None = None) -> None:
             continue
         operation = item["post"]
         assert operation["security"] == [{"gatewayApiKey": []}]
-        assert {key for key in operation["responses"] if key != "default"} == STATUS_RESPONSES
-        assert operation["parameters"][0]["$ref"].endswith("/IdempotencyKey")
+        assert {key for key in operation["responses"] if key != "default"} == (STATUS_RESPONSES | {"408"} if path == NATIVE_PATH else STATUS_RESPONSES)
+        if path == NATIVE_PATH:
+            assert len(operation["parameters"]) == 7
+            assert all(p["required"] and p["in"] == "header" for p in operation["parameters"])
+            assert operation["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith("/NativeBoundStreamRequest")
+            assert "Gateway-Cache" not in operation["responses"]["200"]["headers"]
+        else:
+            assert operation["parameters"][0]["$ref"].endswith("/IdempotencyKey")
         assert operation["responses"]["401"]["$ref"] == "#/components/responses/Problem401"
         assert operation["responses"]["404"]["$ref"] == "#/components/responses/Problem404"
         if path.endswith("/stream"):

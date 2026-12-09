@@ -17,6 +17,24 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.10] - 2026-12-09
+
+### Added
+
+- Permanent end-user revocation, with the end user's financial history
+  retained.
+- Opt-in end-user admission constraints: a version and a deadline.
+- A pure native request metadata binding frame, accepted end-user admission
+  bindings that are retained after accounting purges, and a default-off
+  native-bound stream admission.
+- The inference key's actual identity is observed without invoking a model.
+
+### Security
+
+- Code scanning alert #63 (`rust/hard-coded-cryptographic-value`): the
+  semantic cache key is derived into a default buffer instead of a
+  zero-filled array literal. Behavior is unchanged.
+
 ## [2026.12.9] - 2026-12-08
 
 ### Added
@@ -652,7 +670,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.9...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.10...main
+[2026.12.10]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.9...v2026.12.10
 [2026.12.9]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...v2026.12.9
 [2026.12.8]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...v2026.12.8
 [2026.12.7]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.6...v2026.12.7

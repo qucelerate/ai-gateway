@@ -949,6 +949,54 @@ async fn client_secrets_open_one_session_on_their_alias() {
     assert_eq!(stored.len(), 32);
     assert_ne!(stored, value.as_bytes());
 
+    // Reject unsupported bindings before selecting/spending either credential.
+    for use_secret in [false, true] {
+        let mut request = stack
+            .client
+            .get(format!(
+                "{}/api/inference/v1/realtime?model=voice",
+                stack.base
+            ))
+            .header("Gateway-End-User-Version", "1")
+            .header("Gateway-Admission-Deadline", "1");
+        request = if use_secret {
+            request.header(
+                "sec-websocket-protocol",
+                format!("realtime, gateway-client-secret.{value}"),
+            )
+        } else {
+            request.bearer_auth(&bearer)
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 422);
+        let problem: Value = response.json().await.unwrap();
+        assert_eq!(problem["code"], "admission_constraints_unsupported");
+    }
+
+    sqlx::query("INSERT INTO gateway.end_user_setting (service_account_id, organization_id, id, currency, admission_constraints_required) SELECT id, organization_id, gen_random_uuid(), 'USD', TRUE FROM gateway.service_account WHERE organization_id = $1")
+        .bind(org.0).execute(&pool).await.unwrap();
+    let (status, strict_secret) = mint(json!({"model": "voice", "expires_in": 30})).await;
+    assert_eq!(status, 200);
+    let strict_secret = strict_secret["value"].as_str().unwrap();
+    for use_secret in [false, true] {
+        let (status, problem) = open(
+            &stack,
+            Some("voice"),
+            (!use_secret).then_some(bearer.as_str()),
+            use_secret.then_some(strict_secret),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(status, 403);
+        assert_eq!(problem["code"], "admission_constraints_required");
+    }
+    sqlx::query("DELETE FROM gateway.end_user_setting WHERE organization_id = $1")
+        .bind(org.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Bound to its alias: another refuses it, and leaves it unspent.
     let (status, problem) = open(&stack, Some("voice-short"), None, Some(&value))
         .await

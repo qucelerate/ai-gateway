@@ -24,8 +24,8 @@ use crate::{
     AppConfig, ConfigError, GatewayCommand, GatewayProfile,
     listeners::ListenerConfigError,
     persistence::migrations::{
-        self, DATA_PLANE_FUNCTIONS, DATA_PLANE_READS, DATA_PLANE_ROLE, DATA_PLANE_WRITES,
-        RENUMBERED_MIGRATIONS,
+        self, DATA_PLANE_FUNCTIONS, DATA_PLANE_INSERTS, DATA_PLANE_READS, DATA_PLANE_ROLE,
+        DATA_PLANE_WRITES, RENUMBERED_MIGRATIONS,
     },
 };
 
@@ -501,19 +501,22 @@ pub struct DataPlaneGrants {
 async fn data_plane_grants(conn: &mut PgConnection) -> Result<DataPlaneGrants, sqlx::Error> {
     let reads: Vec<String> = DATA_PLANE_READS.iter().map(|t| (*t).to_owned()).collect();
     let writes: Vec<String> = DATA_PLANE_WRITES.iter().map(|t| (*t).to_owned()).collect();
+    let inserts: Vec<String> = DATA_PLANE_INSERTS.iter().map(|t| (*t).to_owned()).collect();
     let tables: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
         r#"
 SELECT t, r IS NOT NULL,
        CASE WHEN r IS NULL THEN ARRAY[]::text[] ELSE array_remove(ARRAY[
          CASE WHEN has_table_privilege(r, 'SELECT') THEN NULL ELSE 'SELECT' END,
-         CASE WHEN NOT w OR has_table_privilege(r, 'INSERT') THEN NULL ELSE 'INSERT' END,
+         CASE WHEN NOT i OR has_table_privilege(r, 'INSERT') THEN NULL ELSE 'INSERT' END,
          CASE WHEN NOT w OR has_table_privilege(r, 'UPDATE') THEN NULL ELSE 'UPDATE' END
        ], NULL) END
 FROM (
-  SELECT t, w, to_regclass('gateway.' || t) AS r FROM (
-    SELECT unnest($1::text[]) AS t, false AS w
+  SELECT t, i, w, to_regclass('gateway.' || t) AS r FROM (
+    SELECT unnest($1::text[]) AS t, false AS i, false AS w
     UNION ALL
-    SELECT unnest($2::text[]), true
+    SELECT unnest($2::text[]), true, true
+    UNION ALL
+    SELECT unnest($3::text[]), true, false
   ) listed
 ) resolved
 ORDER BY t
@@ -521,6 +524,7 @@ ORDER BY t
     )
     .bind(&reads)
     .bind(&writes)
+    .bind(&inserts)
     .fetch_all(&mut *conn)
     .await?;
     let functions: Vec<String> = DATA_PLANE_FUNCTIONS
@@ -605,7 +609,7 @@ pub fn evaluate_data_plane_grants(grants: &DataPlaneGrants) -> Check {
             ID,
             format!(
                 "the role has the data plane's privileges: {} tables, {} functions and api_key.last_used_at",
-                DATA_PLANE_READS.len() + DATA_PLANE_WRITES.len(),
+                DATA_PLANE_READS.len() + DATA_PLANE_WRITES.len() + DATA_PLANE_INSERTS.len(),
                 DATA_PLANE_FUNCTIONS.len()
             ),
         )

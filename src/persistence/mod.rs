@@ -1,6 +1,7 @@
 pub mod access;
 pub mod accounting;
 pub mod admin;
+pub(crate) mod admission_receipts;
 pub mod agents;
 pub mod analytics_sink;
 pub mod audit;

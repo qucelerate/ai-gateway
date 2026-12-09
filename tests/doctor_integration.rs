@@ -1,3 +1,4 @@
+#![allow(clippy::await_holding_lock)] // serializes grant-changing disposable fixtures
 //! `gateway doctor` against a real database: a migrated database passes the
 //! database checks, and an unreachable one fails without printing the URL's
 //! password.
@@ -7,7 +8,15 @@
 //! (the `gateway_data_plane` role on the same database), and is skipped
 //! without it.
 
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+static DATABASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+fn database_guard() -> MutexGuard<'static, ()> {
+    DATABASE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
 
 use gateway::doctor::{Options, Status, connect, diagnose};
 use sqlx::postgres::PgPoolOptions;
@@ -36,6 +45,7 @@ fn lookup(vars: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> 
 
 #[tokio::test]
 async fn a_migrated_database_passes_the_database_checks() {
+    let _guard = database_guard();
     let Some(url) = database_url() else {
         eprintln!("skipping: GATEWAY_TEST_DATABASE_URL is not set");
         return;
@@ -104,6 +114,7 @@ async fn a_migrated_database_passes_the_database_checks() {
 
 #[tokio::test]
 async fn an_unreachable_database_fails_without_showing_the_url() {
+    let _guard = database_guard();
     let vars = lookup(vec![
         (
             "DATABASE_URL",
@@ -142,6 +153,7 @@ async fn an_unreachable_database_fails_without_showing_the_url() {
 
 #[tokio::test]
 async fn the_doctor_session_is_read_only_and_bounded() {
+    let _guard = database_guard();
     let Some(url) = database_url() else {
         eprintln!("skipping: GATEWAY_TEST_DATABASE_URL is not set");
         return;
@@ -174,6 +186,7 @@ async fn the_doctor_session_is_read_only_and_bounded() {
 
 #[tokio::test]
 async fn the_data_plane_role_passes_its_grant_check() {
+    let _guard = database_guard();
     let (Some(url), Ok(data_plane)) = (
         database_url(),
         std::env::var("GATEWAY_TEST_DATA_PLANE_DATABASE_URL"),
@@ -188,7 +201,6 @@ async fn the_data_plane_role_passes_its_grant_check() {
         .unwrap();
     // Migrating grants the data plane its privileges.
     gateway::persistence::migrations::run(&pool).await.unwrap();
-    pool.close().await;
     let vars = lookup(vec![
         ("DATABASE_URL", data_plane),
         ("GATEWAY_PROFILE", "data-plane".to_owned()),
@@ -206,4 +218,32 @@ async fn the_data_plane_role_passes_its_grant_check() {
     );
     // The data plane cannot read the migration history: skipped, not failed.
     assert_ne!(check("database.migrations").status, Status::Fail);
+    for privilege in ["SELECT", "INSERT"] {
+        sqlx::query(&format!(
+            "REVOKE {privilege} ON gateway.end_user_admission_receipt FROM gateway_data_plane"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let missing = diagnose(&vars, Options::default()).await;
+        // Restore before asserting so a failed regression cannot poison later fixtures.
+        sqlx::query(&format!(
+            "GRANT {privilege} ON gateway.end_user_admission_receipt TO gateway_data_plane"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let grants = missing
+            .checks
+            .iter()
+            .find(|c| c.id == "database.grants")
+            .unwrap();
+        assert_eq!(grants.status, Status::Fail, "{grants:?}");
+        assert!(
+            grants.summary.contains(privilege)
+                && grants.summary.contains("end_user_admission_receipt"),
+            "{grants:?}"
+        );
+    }
+    pool.close().await;
 }

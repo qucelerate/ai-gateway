@@ -556,6 +556,7 @@ impl IdentityStore {
             .execute(&self.pool)
             .await;
         Ok(Some(VerifiedIdentity {
+            admission_constraints: None,
             organization_id: row.organization_id.into(),
             service_account_id: row.service_account_id.into(),
             team_id: row.team_id.map(Into::into),

@@ -131,3 +131,12 @@ An end user's refusals carry `end_user`, so the app can tell its user's limit fr
 Rate limits and budgets are read live on every request and are never part of the versioned routing configuration. Lowering a cap therefore takes effect at once in every region, and pinning an older configuration version never undoes it. All checks run on the PostgreSQL primary, which is why a process that cannot reach it refuses inference instead of serving it unmetered.
 
 At very high request rates on a single budget or policy, the locked rows become the bottleneck. Optional [budget and rate-limit leases](accounting.md#leases) batch them per process without allowing any limit to be passed; see [scaling](scaling.md).
+
+
+An end-user record can be permanently revoked through the versioned end-user API.
+Admission checks its `revoked_at` state under the same row lock used by plan and
+credit operations, before allowance or credit reservation. A revoked ID is
+refused even without end-user settings or for a free request. Later plan writes
+cannot clear revocation. Accepted reservations can finish/settle; balances and
+ledger references remain for accounting and refunds. This is not cancellation
+of previously admitted provider work.

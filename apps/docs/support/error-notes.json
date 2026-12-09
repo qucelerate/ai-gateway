@@ -66,7 +66,7 @@
     },
     "model_unavailable": {
       "causes": "The alias is misspelled; the organization's active catalog release has no route for that alias and operation (for example a chat alias sent to embeddings); the key's service account is not offered the alias.",
-      "action": "Check the alias against the catalog's routes in the admin console or with `GET /api/admin/v1/organizations/{org}/catalog/routes?alias=…`. Aliases are case-sensitive."
+      "action": "Check the alias against the catalog's routes in the admin console or with `GET /api/admin/v1/organizations/{org}/catalog/routes?alias=\u2026`. Aliases are case-sensitive."
     },
     "stream_resume_unsupported": {
       "causes": "The client sent `Last-Event-ID`, usually an `EventSource` reconnecting automatically.",
@@ -164,6 +164,10 @@
       "causes": "The end-user id is empty, longer than 256 bytes, or has control characters.",
       "action": "Send 1 to 256 bytes of visible UTF-8, such as your app's user id."
     },
+    "end_user_revoked": {
+      "causes": "The owning app permanently revoked this end-user ID. New admissions are refused even when allowance or purchased credits remain, or the request is free.",
+      "action": "Stop requests for this ID. Plan writes cannot restore access. Keep financial records for refunds and accounting; previously accepted reservations may still finish and settle."
+    },
     "end_user_not_registered": {
       "causes": "The end user has no plan and the service account has no default plan.",
       "action": "Assign the user a plan through the admin API, or set a default plan for the service account."
@@ -209,7 +213,7 @@
       "action": "Have your app's server mint a browser client secret for this alias and the page's exact origin (`POST /api/inference/v1/client_secrets`) and send that from the page. A server calling the gateway sends no `Origin` header and uses its key as before."
     },
     "image_options_unsupported": {
-      "causes": "An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL·E 3 and Gemini image models make one image per call, DALL·E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG.",
+      "causes": "An image generation request names a `size` or `quality` that the alias's route does not list on every deployment it routes to, or a deployment's model cannot make it as asked: DALL\u00b7E 3 and Gemini image models make one image per call, DALL\u00b7E, Gemini image models and Bedrock write PNG only, and Imagen writes PNG or JPEG.",
       "action": "Leave `size` and `quality` out to take the route's default, or ask for one the alias lists; send `n: 1` or `output_format: \"png\"` where the detail says the model needs it. An administrator adds sizes and qualities on the deployments' image generation capability."
     },
     "image_request_invalid": {
@@ -267,6 +271,34 @@
     "mcp_server_not_permitted": {
       "causes": "The MCP server has an access policy (D-044), and it names neither the API key's service account nor that account's team. Once a server has a policy that sets access, everyone it does not name is refused, from `initialize` on, including requests in a session opened before the policy was set.",
       "action": "Use a key of a service account the policy names, or ask an administrator to add the account or its team to the server's policy (`PUT .../catalog/mcp-servers/{server}/policy`, or the console's MCP servers page)."
+    },
+    "admission_constraints_invalid": {
+      "causes": "One paired header is missing, duplicated or noncanonical, or no explicit end-user header was sent.",
+      "action": "Send both canonical positive safe-integer headers and an explicit pseudonymous Gateway-End-User on a supported native operation."
+    },
+    "admission_constraints_required": {
+      "causes": "This service account opted into admission constraints; the request cannot prove an exact user version and bounded deadline.",
+      "action": "Use the owning application admission coordinator. Unsupported protocols cannot start new work in required mode; do not disable enforcement as an automatic retry."
+    },
+    "admission_constraints_unsupported": {
+      "causes": "The supplied constraint pair is not implemented for this operation.",
+      "action": "Use native chat, streaming chat or embeddings. Do not silently drop the headers or fall back to an unconstrained request."
+    },
+    "end_user_version_conflict": {
+      "causes": "The end-user version differs under the gateway user lock, or the user has not been registered with a positive version.",
+      "action": "Reconcile authoritative application state. Do not automatically change the key or version; resolve any unknown prior admission first."
+    },
+    "admission_deadline_expired": {
+      "causes": "The database clock found the deadline expired or more than ten seconds ahead, possibly after waiting for locks.",
+      "action": "Keep the exact key/body/version/deadline when resolving an ambiguous outcome. The application admission coordinator must decide whether a new logical attempt is permitted; clients must not renew it automatically."
+    },
+    "identity_request_invalid": {
+      "causes": "The zero-inference key identity request included unsupported query parameters.",
+      "action": "Call GET /api/inference/v1/identity without query parameters. The actual inference bearer selects its own identity; caller organization or service-account selectors are not accepted. Nothing was reserved."
+    },
+    "identity_unavailable": {
+      "causes": "The serving gateway has no independently configured GATEWAY_IDENTITY_ISSUER, or cannot provide verified key identity metadata.",
+      "action": "Operators configure the same stable deployment issuer on serving replicas and retry the identity observation using the same resolved credential/base URL. Existing inference is unchanged by missing issuer configuration. An identity observation does not authorize admission or a fresh execution attempt."
     }
   },
   "admin": {
@@ -276,7 +308,7 @@
       ],
       "retry": "fix",
       "meaning": "No valid session cookie or agent token came with the request.",
-      "causes": "The session expired or was signed out; the request came from outside the admin UI without `Authorization: Bearer gwa_…`.",
+      "causes": "The session expired or was signed out; the request came from outside the admin UI without `Authorization: Bearer gwa_\u2026`.",
       "action": "Sign in again, or send an agent token (`gateway agent create`)."
     },
     "authentication_unavailable": {
@@ -303,7 +335,7 @@
       ],
       "retry": "fix",
       "meaning": "The MCP endpoint was called without an agent token.",
-      "causes": "The MCP client is not configured with `Authorization: Bearer gwa_…`.",
+      "causes": "The MCP client is not configured with `Authorization: Bearer gwa_\u2026`.",
       "action": "Create a token with `gateway agent create` or in the admin console and configure the client with it."
     },
     "invalid_agent_token": {

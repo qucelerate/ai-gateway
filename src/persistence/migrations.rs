@@ -72,6 +72,8 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
 /// Functions that take locks on its behalf: rate-limit admission locks the
 /// organization and its policies, which needs the right to update them.
 pub(crate) const DATA_PLANE_FUNCTIONS: &[&str] = &[
+    "lock_end_user_admission_setting(UUID)",
+    "end_user_admission_version(UUID, UUID)",
     "lock_rate_limit_policies(UUID, UUID, UUID)",
     "lock_rate_limit_policies(UUID, UUID, UUID, UUID)",
     "lock_rate_limit_counters(UUID, UUID, UUID)",
@@ -88,6 +90,9 @@ pub(crate) const DATA_PLANE_FUNCTIONS: &[&str] = &[
 ];
 /// What it writes (and reads): accounting, traces, what its traffic shows
 /// about model availability, the outbox, and its own instance row.
+/// Immutable records need insert/read privileges, never UPDATE.
+pub(crate) const DATA_PLANE_INSERTS: &[&str] = &["end_user_admission_receipt"];
+
 pub(crate) const DATA_PLANE_WRITES: &[&str] = &[
     "quota_bucket",
     "accounting_reservation",
@@ -260,6 +265,10 @@ async fn grant_data_plane(connection: &mut PgConnection) -> Result<(), sqlx::Err
         format!(
             "GRANT SELECT, INSERT, UPDATE ON {} TO {DATA_PLANE_ROLE}",
             qualified(DATA_PLANE_WRITES)
+        ),
+        format!(
+            "GRANT SELECT, INSERT ON {} TO {DATA_PLANE_ROLE}",
+            qualified(DATA_PLANE_INSERTS)
         ),
         // When a key was last used; nothing else about it.
         format!("GRANT UPDATE (last_used_at) ON gateway.api_key TO {DATA_PLANE_ROLE}"),

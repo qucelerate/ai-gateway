@@ -33,10 +33,11 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 67 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 75 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
+| 400 | [`admission_constraints_invalid`](#admission_constraints_invalid) | no |
 | 400 | [`batch_request_invalid`](#batch_request_invalid) | no |
 | 400 | [`batch_validation_failed`](#batch_validation_failed) | no |
 | 400 | [`end_user_invalid`](#end_user_invalid) | no |
@@ -44,6 +45,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 400 | [`file_purpose_invalid`](#file_purpose_invalid) | no |
 | 400 | [`idempotency_key_invalid`](#idempotency_key_invalid) | no |
 | 400 | [`idempotency_key_required`](#idempotency_key_required) | no |
+| 400 | [`identity_request_invalid`](#identity_request_invalid) | no |
 | 400 | [`invalid_request_body`](#invalid_request_body) | no |
 | 400 | [`mcp_request_invalid`](#mcp_request_invalid) | no |
 | 400 | [`mcp_session_required`](#mcp_session_required) | no |
@@ -51,8 +53,10 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 401 | [`authentication_required`](#authentication_required) | no |
 | 401 | [`invalid_api_key`](#invalid_api_key) | no |
 | 401 | [`realtime_secret_invalid`](#realtime_secret_invalid) | no |
+| 403 | [`admission_constraints_required`](#admission_constraints_required) | no |
 | 403 | [`browser_credential_refused`](#browser_credential_refused) | no |
 | 403 | [`end_user_not_registered`](#end_user_not_registered) | no |
+| 403 | [`end_user_revoked`](#end_user_revoked) | no |
 | 403 | [`insufficient_scope`](#insufficient_scope) | no |
 | 403 | [`mcp_server_not_permitted`](#mcp_server_not_permitted) | no |
 | 403 | [`routing_policy_denied`](#routing_policy_denied) | no |
@@ -62,6 +66,8 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 404 | [`mcp_session_not_found`](#mcp_session_not_found) | no |
 | 404 | [`model_unavailable`](#model_unavailable) | no |
 | 404 | [`realtime_unsupported`](#realtime_unsupported) | no |
+| 409 | [`admission_deadline_expired`](#admission_deadline_expired) | no |
+| 409 | [`end_user_version_conflict`](#end_user_version_conflict) | no |
 | 409 | [`idempotency_conflict`](#idempotency_conflict) | no |
 | 409 | [`idempotency_in_progress`](#idempotency_in_progress) | no |
 | 409 | [`idempotency_terminal`](#idempotency_terminal) | no |
@@ -69,6 +75,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 413 | [`request_too_large`](#request_too_large) | no |
 | 415 | [`unsupported_media_type`](#unsupported_media_type) | no |
 | 422 | [`accounting_bound_exceeded`](#accounting_bound_exceeded) | no |
+| 422 | [`admission_constraints_unsupported`](#admission_constraints_unsupported) | no |
 | 422 | [`audio_input_unsupported`](#audio_input_unsupported) | no |
 | 422 | [`audio_options_unsupported`](#audio_options_unsupported) | no |
 | 422 | [`audio_request_invalid`](#audio_request_invalid) | no |
@@ -99,11 +106,24 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 502 | [`provider_failure`](#provider_failure) | no |
 | 503 | [`authentication_unavailable`](#authentication_unavailable) | no |
 | 503 | [`batch_store_unavailable`](#batch_store_unavailable) | no |
+| 503 | [`identity_unavailable`](#identity_unavailable) | no |
 | 503 | [`inference_unavailable`](#inference_unavailable) | no |
 | 503 | [`provider_circuit_open`](#provider_circuit_open) | after Retry-After |
 | 503 | [`provider_unavailable`](#provider_unavailable) | new key |
 | 504 | [`mcp_server_timeout`](#mcp_server_timeout) | no |
 | 504 | [`provider_timeout`](#provider_timeout) | no |
+
+### admission_constraints_invalid {#admission_constraints_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 400 |
+| Code | `admission_constraints_invalid` |
+| Meaning | Paired canonical admission constraints and an explicit Gateway-End-User are required. |
+| Likely causes | One paired header is missing, duplicated or noncanonical, or no explicit end-user header was sent. |
+| What to do | Send both canonical positive safe-integer headers and an explicit pseudonymous Gateway-End-User on a supported native operation. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
 
 ### batch_request_invalid {#batch_request_invalid}
 
@@ -186,6 +206,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | Idempotency-Key header missing. |
 | Likely causes | The `Idempotency-Key` header is missing. Every inference POST needs one. |
 | What to do | Send a fresh, unique `Idempotency-Key` (a UUID) with every new request; reuse it only to retry that same request. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### identity_request_invalid {#identity_request_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 400 |
+| Code | `identity_request_invalid` |
+| Meaning | The zero-inference identity endpoint does not accept query parameters. |
+| Likely causes | The zero-inference key identity request included unsupported query parameters. |
+| What to do | Call GET /api/inference/v1/identity without query parameters. The actual inference bearer selects its own identity; caller organization or service-account selectors are not accepted. Nothing was reserved. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -273,6 +305,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
+### admission_constraints_required {#admission_constraints_required}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 403 |
+| Code | `admission_constraints_required` |
+| Meaning | The service account requires constraints for every new end-user admission. |
+| Likely causes | This service account opted into admission constraints; the request cannot prove an exact user version and bounded deadline. |
+| What to do | Use the owning application admission coordinator. Unsupported protocols cannot start new work in required mode; do not disable enforcement as an automatic retry. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
 ### browser_credential_refused {#browser_credential_refused}
 
 | Field | Value |
@@ -294,6 +338,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | The end user has no plan and the service account has no default plan; the app assigns one first. |
 | Likely causes | The end user has no plan and the service account has no default plan. |
 | What to do | Assign the user a plan through the admin API, or set a default plan for the service account. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### end_user_revoked {#end_user_revoked}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 403 |
+| Code | `end_user_revoked` |
+| Meaning | This service account permanently revoked the end-user ID. No new allowance or credit reservation was admitted. Plan changes cannot reactivate it; do not automatically retry. |
+| Likely causes | The owning app permanently revoked this end-user ID. New admissions are refused even when allowance or purchased credits remain, or the request is free. |
+| What to do | Stop requests for this ID. Plan writes cannot restore access. Keep financial records for refunds and accounting; previously accepted reservations may still finish and settle. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -405,6 +461,30 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
+### admission_deadline_expired {#admission_deadline_expired}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 409 |
+| Code | `admission_deadline_expired` |
+| Meaning | The database-clock admission deadline expired or is over ten seconds in the future. |
+| Likely causes | The database clock found the deadline expired or more than ten seconds ahead, possibly after waiting for locks. |
+| What to do | Keep the exact key/body/version/deadline when resolving an ambiguous outcome. The application admission coordinator must decide whether a new logical attempt is permitted; clients must not renew it automatically. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
+### end_user_version_conflict {#end_user_version_conflict}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 409 |
+| Code | `end_user_version_conflict` |
+| Meaning | The locked end-user version no longer matches the admission binding. |
+| Likely causes | The end-user version differs under the gateway user lock, or the user has not been registered with a positive version. |
+| What to do | Reconcile authoritative application state. Do not automatically change the key or version; resolve any unknown prior admission first. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
 ### idempotency_conflict {#idempotency_conflict}
 
 | Field | Value |
@@ -488,6 +568,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | What to do | Shorten the request or lower `max_tokens`. If it recurs for normal requests, report it with the `request_id`. |
 | Retryable | No: do not resend automatically. |
 | Reserved | Depends on where it failed; the `detail` says. |
+
+### admission_constraints_unsupported {#admission_constraints_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `admission_constraints_unsupported` |
+| Meaning | The operation cannot carry admission constraints; no new admission is allowed. |
+| Likely causes | The supplied constraint pair is not implemented for this operation. |
+| What to do | Use native chat, streaming chat or embeddings. Do not silently drop the headers or fall back to an unconstrained request. |
+| Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
 
 ### audio_input_unsupported {#audio_input_unsupported}
 
@@ -847,6 +939,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Likely causes | The operator has not configured a file store, so this gateway takes no files or batches. |
 | What to do | Operators configure the batch file store; until then, send requests one by one. |
 | Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
+### identity_unavailable {#identity_unavailable}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 503 |
+| Code | `identity_unavailable` |
+| Meaning | The zero-inference key identity metadata is unavailable, for example because the stable deployment issuer is unconfigured. |
+| Likely causes | The serving gateway has no independently configured GATEWAY_IDENTITY_ISSUER, or cannot provide verified key identity metadata. |
+| What to do | Operators configure the same stable deployment issuer on serving replicas and retry the identity observation using the same resolved credential/base URL. Existing inference is unchanged by missing issuer configuration. An identity observation does not authorize admission or a fresh execution attempt. |
+| Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
 ### inference_unavailable {#inference_unavailable}

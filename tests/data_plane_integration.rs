@@ -401,6 +401,7 @@ async fn a_data_plane_serves_inference_as_its_own_role() {
         .unwrap();
     for statement in [
         "SELECT 1 FROM gateway.session LIMIT 1",
+        "SELECT 1 FROM gateway.admin_resource_version LIMIT 1",
         "SELECT 1 FROM gateway.audit_event LIMIT 1",
         "SELECT 1 FROM gateway.catalog_route LIMIT 1",
         "SELECT 1 FROM gateway.webhook_endpoint LIMIT 1",
@@ -418,5 +419,105 @@ async fn a_data_plane_serves_inference_as_its_own_role() {
         .execute(&data_plane)
         .await
         .expect_err("the feed is not the data plane's to write");
+    assert!(error.to_string().contains("permission denied"), "{error}");
+
+    let receipt_privileges: (bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege(current_user,'gateway.end_user_admission_receipt','SELECT'),
+                has_table_privilege(current_user,'gateway.end_user_admission_receipt','INSERT'),
+                has_table_privilege(current_user,'gateway.end_user_admission_receipt','UPDATE'),
+                has_table_privilege(current_user,'gateway.end_user_admission_receipt','DELETE'),
+                has_table_privilege(current_user,'gateway.end_user_admission_receipt','TRUNCATE')",
+    )
+    .fetch_one(&data_plane)
+    .await
+    .unwrap();
+    assert_eq!(receipt_privileges, (true, true, false, false, false));
+    for table in [
+        "admission_receipt_global_capacity",
+        "admission_receipt_org_capacity",
+    ] {
+        let private:bool=sqlx::query_scalar("SELECT has_table_privilege(current_user, 'gateway.'||$1,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')").bind(table).fetch_one(&data_plane).await.unwrap();
+        assert!(
+            !private,
+            "private capacity metadata must not be granted to data-plane roles"
+        );
+    }
+
+    // Admission bindings work through the restricted role without giving it
+    // admin-version reads or the ability to switch off the service policy.
+    let service: Uuid = sqlx::query_scalar(
+        "SELECT id FROM gateway.service_account WHERE organization_id=$1 LIMIT 1",
+    )
+    .bind(org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO gateway.end_user_setting (service_account_id, organization_id, id, requirement, currency, admission_constraints_required) VALUES ($1,$2,$3,'required','USD',true)")
+        .bind(service).bind(org.0).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+    let plan = Uuid::new_v4();
+    sqlx::query("INSERT INTO gateway.end_user_plan (id, organization_id, service_account_id, name, allowance_minor) VALUES ($1,$2,$3,'bound-plan',1000000)")
+        .bind(plan).bind(org.0).bind(service).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO gateway.end_user (id, organization_id, service_account_id, external_id, plan_id) VALUES ($1,$2,$3,'bound-http-user',$4)")
+        .bind(user).bind(org.0).bind(service).bind(plan).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO gateway.admin_resource_version (organization_id, resource_type, resource_id) VALUES ($1,'end_user',$2)")
+        .bind(org.0).bind(user).execute(&pool).await.unwrap();
+    let denied = client.post(format!("{base}/api/inference/v1/chat/completions"))
+        .bearer_auth(&bearer).header("idempotency-key", Uuid::new_v4().to_string())
+        .json(&json!({"model":"chat-next","messages":[{"role":"user","content":"hi"}],"max_tokens":8}))
+        .send().await.unwrap();
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["code"],
+        "admission_constraints_required"
+    );
+    for (path, streamed) in [
+        ("chat/completions", false),
+        ("chat/completions/stream", true),
+    ] {
+        let response = client.post(format!("{base}/api/inference/v1/{path}"))
+            .bearer_auth(&bearer).header("idempotency-key",Uuid::new_v4().to_string())
+            .header("gateway-end-user","bound-http-user").header("gateway-end-user-version","1")
+            .header("gateway-admission-deadline",(chrono::Utc::now().timestamp_millis()+8000).to_string())
+            .json(&json!({"model":"chat-next","messages":[{"role":"user","content":"hi"}],"max_tokens":8}))
+            .send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, 200, "{text}");
+        if streamed {
+            assert!(text.contains("event: response.completed"), "{text}");
+        }
+    }
+    let next_line = json!({"custom_id":"bound","method":"POST","url":"/v1/chat/completions","body":{"model":"chat-next","messages":[{"role":"user","content":"hi"}],"max_tokens":8}});
+    let next_form = format!(
+        "--bound\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bound.jsonl\"\r\n\r\n{next_line}\r\n--bound--\r\n"
+    );
+    let next_file: Value = client
+        .post(format!("{base}/api/inference/v1/files"))
+        .bearer_auth(&bearer)
+        .header("content-type", "multipart/form-data; boundary=bound")
+        .body(next_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let denied_batch=client.post(format!("{base}/api/inference/v1/batches"))
+        .bearer_auth(&bearer).header("idempotency-key",Uuid::new_v4().to_string())
+        .header("gateway-end-user","bound-http-user")
+        .json(&json!({"input_file_id":next_file["id"],"endpoint":"/v1/chat/completions","completion_window":"24h"}))
+        .send().await.unwrap();
+    assert_eq!(
+        denied_batch.status(),
+        403,
+        "{}",
+        denied_batch.text().await.unwrap()
+    );
+    let error =
+        sqlx::query("UPDATE gateway.end_user_setting SET admission_constraints_required=false")
+            .execute(&data_plane)
+            .await
+            .expect_err("data roles cannot disable admission enforcement");
     assert!(error.to_string().contains("permission denied"), "{error}");
 }

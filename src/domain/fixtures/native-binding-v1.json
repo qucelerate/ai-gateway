@@ -1,0 +1,619 @@
+{
+  "format": "native-binding-v1-synthetic",
+  "domain": "qucelerate-gateway/native-request-binding",
+  "vectors": [
+    {
+      "name": "ascii",
+      "bodyInput": {
+        "model": "synthetic-model",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Synthetic fixture only."
+          }
+        ],
+        "temperature": 0,
+        "maxTokens": 64
+      },
+      "prepared": true,
+      "body": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"model\":\"synthetic-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Synthetic fixture only.\"}],\"temperature\":0,\"max_tokens\":64}}",
+      "bodyBytes": 177,
+      "bodySha256": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameInput": {
+        "version": 1,
+        "method": "POST",
+        "operation": "chat.stream",
+        "deploymentIssuer": "synthetic-dev",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "serviceAccountId": "22222222-2222-4222-8222-222222222222",
+        "apiKeyId": "33333333-3333-4333-8333-333333333333",
+        "endUser": "synthetic_user-1",
+        "originalIdempotencyKey": "synthetic-request:1",
+        "expectedEndUserVersion": "9007199254740991",
+        "deadlineMs": "1796767200000",
+        "bodySha256": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6"
+      },
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "bf9e8fd68246d5592299c4b50c07e2d8a3d9d2159db034c434e644716e5e0821",
+      "frameBytes": 326
+    },
+    {
+      "name": "unicode-escapes",
+      "bodyInput": {
+        "model": "synthetic-model",
+        "messages": [
+          {
+            "role": "developer",
+            "content": "Synthetic only: 🛰️ café\n\"quoted\" \\ path\tline\r\n LS:  PS: "
+          }
+        ],
+        "temperature": 0.25,
+        "maxTokens": 512
+      },
+      "prepared": true,
+      "body": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"model\":\"synthetic-model\",\"messages\":[{\"role\":\"developer\",\"content\":\"Synthetic only: 🛰️ café\\n\\\"quoted\\\" \\\\ path\\tline\\r\\n LS:  PS: \"}],\"temperature\":0.25,\"max_tokens\":512}}",
+      "bodyBytes": 236,
+      "bodySha256": "b633560b2b5d7805d73fe25c9890e49b0ddfeed0c858585939ee5510df4482af",
+      "frameInput": {
+        "version": 1,
+        "method": "POST",
+        "operation": "chat.stream",
+        "deploymentIssuer": "synthetic-dev",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "serviceAccountId": "22222222-2222-4222-8222-222222222222",
+        "apiKeyId": "33333333-3333-4333-8333-333333333333",
+        "endUser": "synthetic_user-1",
+        "originalIdempotencyKey": "synthetic-request:1",
+        "expectedEndUserVersion": "9007199254740991",
+        "deadlineMs": "1796767200000",
+        "bodySha256": "b633560b2b5d7805d73fe25c9890e49b0ddfeed0c858585939ee5510df4482af"
+      },
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d3137393637363732303030303000000020b633560b2b5d7805d73fe25c9890e49b0ddfeed0c858585939ee5510df4482af",
+      "frameSha256": "7a90bc8a63aaf86712ce0b9293bb07ee4a0d7a07db4d3dc5af04bc67dc24bdb7",
+      "frameBytes": 326
+    },
+    {
+      "name": "json-key-order",
+      "bodyInput": {
+        "model": "synthetic-model",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Synthetic fixture only."
+          }
+        ],
+        "temperature": 0,
+        "maxTokens": 64
+      },
+      "prepared": false,
+      "body": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"max_tokens\":64,\"messages\":[{\"content\":\"Synthetic fixture only.\",\"role\":\"user\"}],\"model\":\"synthetic-model\",\"temperature\":0}}",
+      "bodyBytes": 177,
+      "bodySha256": "1e492ddef81cf117bedc1ec3385568497919d1ea45bf78ef3262590226e3b747",
+      "frameInput": {
+        "version": 1,
+        "method": "POST",
+        "operation": "chat.stream",
+        "deploymentIssuer": "synthetic-dev",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "serviceAccountId": "22222222-2222-4222-8222-222222222222",
+        "apiKeyId": "33333333-3333-4333-8333-333333333333",
+        "endUser": "synthetic_user-1",
+        "originalIdempotencyKey": "synthetic-request:1",
+        "expectedEndUserVersion": "9007199254740991",
+        "deadlineMs": "1796767200000",
+        "bodySha256": "1e492ddef81cf117bedc1ec3385568497919d1ea45bf78ef3262590226e3b747"
+      },
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000201e492ddef81cf117bedc1ec3385568497919d1ea45bf78ef3262590226e3b747",
+      "frameSha256": "cef4227c9e00413da9aa594da9290e08525172e315790fa05c9a6c7f54c901eb",
+      "frameBytes": 326
+    },
+    {
+      "name": "unicode-escape-spelling",
+      "bodyInput": {
+        "model": "synthetic-model",
+        "messages": [
+          {
+            "role": "developer",
+            "content": "Synthetic only: 🛰️ café\n\"quoted\" \\ path\tline\r\n LS:  PS: "
+          }
+        ],
+        "temperature": 0.25,
+        "maxTokens": 512
+      },
+      "prepared": false,
+      "body": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"model\":\"synthetic-model\",\"messages\":[{\"role\":\"developer\",\"content\":\"Synthetic only: 🛰️ caf\\u00e9\\n\\\"quoted\\\" \\\\ path\\tline\\r\\n LS:  PS: \"}],\"temperature\":0.25,\"max_tokens\":512}}",
+      "bodyBytes": 240,
+      "bodySha256": "9135a3624feba98c828e2aac6427ca59037ccaf11f375b57fcdc8c81234dc046",
+      "frameInput": {
+        "version": 1,
+        "method": "POST",
+        "operation": "chat.stream",
+        "deploymentIssuer": "synthetic-dev",
+        "organizationId": "11111111-1111-4111-8111-111111111111",
+        "serviceAccountId": "22222222-2222-4222-8222-222222222222",
+        "apiKeyId": "33333333-3333-4333-8333-333333333333",
+        "endUser": "synthetic_user-1",
+        "originalIdempotencyKey": "synthetic-request:1",
+        "expectedEndUserVersion": "9007199254740991",
+        "deadlineMs": "1796767200000",
+        "bodySha256": "9135a3624feba98c828e2aac6427ca59037ccaf11f375b57fcdc8c81234dc046"
+      },
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000209135a3624feba98c828e2aac6427ca59037ccaf11f375b57fcdc8c81234dc046",
+      "frameSha256": "7564cfe56fe494728bc1274494d84e617e40044d5e3a09490e811aeae7bd380f",
+      "frameBytes": 326
+    }
+  ],
+  "tamperVariants": [
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-prod",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000e73796e7468657469632d70726f640000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "570072ca0eb3f9ab7bf2d2495bac3da15ac1c79f090d670beac30fa4cfea9383",
+      "frameBytes": 327
+    },
+    {
+      "field": "organizationId",
+      "value": "44444444-4444-4444-8444-444444444444",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002434343434343434342d343434342d343434342d383434342d3434343434343434343434340000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "2a710a6425a07510f4444427b1d43e59ee5d589164e7e08aa5ba92276bb101e5",
+      "frameBytes": 326
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "44444444-4444-4444-8444-444444444444",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002434343434343434342d343434342d343434342d383434342d3434343434343434343434340000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "b216835b479eca69ec5f7ec84e15b1f303259444c919f2df78ed2878026e6fdd",
+      "frameBytes": 326
+    },
+    {
+      "field": "apiKeyId",
+      "value": "44444444-4444-4444-8444-444444444444",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002434343434343434342d343434342d343434342d383434342d3434343434343434343434340000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "edc2fcd837852e87b910e15b92756a24b1c0837689dd95890c3a9b6406a13d0c",
+      "frameBytes": 326
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-2",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d320000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "6da4ba48f7df57f072699c5217e51e2036bb66ee5cd304d3e650055f443d65da",
+      "frameBytes": 326
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:2",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3200000010393030373139393235343734303939310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "37397c62dbbfbe5554bd40c7578035b9cca808ad2edcc265083080094f064349",
+      "frameBytes": 326
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "1",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000001310000000d31373936373637323030303030000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "2c3310d9a637864e952d5643050face207f3b504cf51f7db81070133a32d6f3b",
+      "frameBytes": 311
+    },
+    {
+      "field": "deadlineMs",
+      "value": "9007199254740991",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000001039303037313939323534373430393931000000202a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6",
+      "frameSha256": "c33e000917ed5f2607d1cc8d1fe05a98125bddb5375ce2f5c8a9823eda40af8e",
+      "frameBytes": 329
+    },
+    {
+      "field": "bodySha256",
+      "value": "0000000000000000000000000000000000000000000000000000000000000000",
+      "frameHex": "00000029717563656c65726174652d676174657761792f6e61746976652d726571756573742d62696e64696e67000000013100000004504f53540000000b636861742e73747265616d0000000d73796e7468657469632d6465760000002431313131313131312d313131312d343131312d383131312d3131313131313131313131310000002432323232323232322d323232322d343232322d383232322d3232323232323232323232320000002433333333333333332d333333332d343333332d383333332d3333333333333333333333330000001073796e7468657469635f757365722d310000001373796e7468657469632d726571756573743a3100000010393030373139393235343734303939310000000d31373936373637323030303030000000200000000000000000000000000000000000000000000000000000000000000000",
+      "frameSha256": "ad1cbf7d1b6ed3673ff60cfc9cbb1c0c0226911ae39e92028c6e289114577dc6",
+      "frameBytes": 326
+    }
+  ],
+  "invalidFrames": [
+    {
+      "field": "version",
+      "value": 0
+    },
+    {
+      "field": "version",
+      "value": 2
+    },
+    {
+      "field": "version",
+      "value": -1
+    },
+    {
+      "field": "version",
+      "value": "1"
+    },
+    {
+      "field": "method",
+      "value": "GET"
+    },
+    {
+      "field": "method",
+      "value": "post"
+    },
+    {
+      "field": "operation",
+      "value": "chat"
+    },
+    {
+      "field": "operation",
+      "value": "CHAT_STREAM"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": ""
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "Synthetic"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "https://issuer"
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111111141118111111111111111"
+    },
+    {
+      "field": "organizationId",
+      "value": "ABCDEFAB-1111-4111-8111-111111111111"
+    },
+    {
+      "field": "organizationId",
+      "value": "not-uuid"
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "bad"
+    },
+    {
+      "field": "apiKeyId",
+      "value": "bad"
+    },
+    {
+      "field": "endUser",
+      "value": ""
+    },
+    {
+      "field": "endUser",
+      "value": "a@b"
+    },
+    {
+      "field": "endUser",
+      "value": "é"
+    },
+    {
+      "field": "endUser",
+      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": ""
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "with space"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "é"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "0"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "01"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "-1"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "+1"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "1.0"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740992"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": 1
+    },
+    {
+      "field": "deadlineMs",
+      "value": "0"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "01"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "-1"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "9007199254740992"
+    },
+    {
+      "field": "deadlineMs",
+      "value": 1
+    },
+    {
+      "field": "bodySha256",
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "field": "bodySha256",
+      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "field": "bodySha256",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "field": "bodySha256",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "field": "rawBearer",
+      "value": "synthetic-not-a-credential"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-dev\n"
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111-1111-4111-8111-111111111111\n"
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "22222222-2222-4222-8222-222222222222\n"
+    },
+    {
+      "field": "apiKeyId",
+      "value": "33333333-3333-4333-8333-333333333333\n"
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-1\n"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:1\n"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740991\n"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "1796767200000\n"
+    },
+    {
+      "field": "bodySha256",
+      "value": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6\n"
+    },
+    {
+      "field": "method",
+      "value": "POST\r"
+    },
+    {
+      "field": "method",
+      "value": "POST\n"
+    },
+    {
+      "field": "method",
+      "value": "POST "
+    },
+    {
+      "field": "method",
+      "value": "POST "
+    },
+    {
+      "field": "operation",
+      "value": "chat.stream\r"
+    },
+    {
+      "field": "operation",
+      "value": "chat.stream\n"
+    },
+    {
+      "field": "operation",
+      "value": "chat.stream "
+    },
+    {
+      "field": "operation",
+      "value": "chat.stream "
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-dev\r"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-dev "
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-dev "
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111-1111-4111-8111-111111111111\r"
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111-1111-4111-8111-111111111111 "
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111-1111-4111-8111-111111111111 "
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "22222222-2222-4222-8222-222222222222\r"
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "22222222-2222-4222-8222-222222222222 "
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "22222222-2222-4222-8222-222222222222 "
+    },
+    {
+      "field": "apiKeyId",
+      "value": "33333333-3333-4333-8333-333333333333\r"
+    },
+    {
+      "field": "apiKeyId",
+      "value": "33333333-3333-4333-8333-333333333333 "
+    },
+    {
+      "field": "apiKeyId",
+      "value": "33333333-3333-4333-8333-333333333333 "
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-1\r"
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-1 "
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-1 "
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:1\r"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:1 "
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:1 "
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740991\r"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740991 "
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740991 "
+    },
+    {
+      "field": "deadlineMs",
+      "value": "1796767200000\r"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "1796767200000 "
+    },
+    {
+      "field": "deadlineMs",
+      "value": "1796767200000 "
+    },
+    {
+      "field": "bodySha256",
+      "value": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6\r"
+    },
+    {
+      "field": "bodySha256",
+      "value": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6 "
+    },
+    {
+      "field": "bodySha256",
+      "value": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6 "
+    },
+    {
+      "field": "method",
+      "value": "POST\r\n"
+    },
+    {
+      "field": "operation",
+      "value": "chat.stream\r\n"
+    },
+    {
+      "field": "deploymentIssuer",
+      "value": "synthetic-dev\r\n"
+    },
+    {
+      "field": "organizationId",
+      "value": "11111111-1111-4111-8111-111111111111\r\n"
+    },
+    {
+      "field": "serviceAccountId",
+      "value": "22222222-2222-4222-8222-222222222222\r\n"
+    },
+    {
+      "field": "apiKeyId",
+      "value": "33333333-3333-4333-8333-333333333333\r\n"
+    },
+    {
+      "field": "endUser",
+      "value": "synthetic_user-1\r\n"
+    },
+    {
+      "field": "originalIdempotencyKey",
+      "value": "synthetic-request:1\r\n"
+    },
+    {
+      "field": "expectedEndUserVersion",
+      "value": "9007199254740991\r\n"
+    },
+    {
+      "field": "deadlineMs",
+      "value": "1796767200000\r\n"
+    },
+    {
+      "field": "bodySha256",
+      "value": "2a03cd2012419ded26bde648422c69f1681da541a75c006a4610ccce08319cd6\r\n"
+    }
+  ],
+  "bodyLimits": [
+    {
+      "repeatCount": 65382,
+      "bodyPrefix": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"model\":\"synthetic-model\",\"messages\":[{\"role\":\"user\",\"content\":\"",
+      "bodySuffix": "\"}],\"temperature\":0,\"max_tokens\":64}}",
+      "bodyBytes": 65536,
+      "bodySha256": "143e8ebab12bd2af059cc6841c224b061657eba3b141f81e36c7c0ae29c5d3a0",
+      "valid": true
+    },
+    {
+      "repeatCount": 65383,
+      "bodyPrefix": "{\"admission_contract\":\"native-binding-v1\",\"request\":{\"model\":\"synthetic-model\",\"messages\":[{\"role\":\"user\",\"content\":\"",
+      "bodySuffix": "\"}],\"temperature\":0,\"max_tokens\":64}}",
+      "bodyBytes": 65537,
+      "bodySha256": "84ca9252f2f03cec3aaba7625d0143c1efc5f017b0f0234ba1447ae9a3388176",
+      "valid": false
+    }
+  ]
+}

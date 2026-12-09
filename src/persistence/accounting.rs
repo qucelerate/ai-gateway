@@ -45,6 +45,12 @@ pub enum AccountingStoreError {
     RateLimited(RateLimitBreach),
     #[error("reservation is not claimable")]
     NotClaimable,
+    /// Admission was durably accepted, but its replayable accounting record was
+    /// purged. Never create another reservation or claim provider nonadmission.
+    #[error("accepted admission no longer has a replayable reservation")]
+    AdmissionReceiptRetained,
+    #[error("admission receipt storage capacity reached")]
+    AdmissionReceiptCapacity,
     #[error("reservation is not settleable")]
     NotSettleable,
     #[error("settlement conflicts with an already recorded settlement")]
@@ -57,6 +63,15 @@ pub enum AccountingStoreError {
     /// The end user has no plan and the service account has no default.
     #[error("the end user is not registered")]
     EndUserNotRegistered,
+    /// Permanent end-user tombstone; no new allowance or credit admission.
+    #[error("the end user is revoked")]
+    EndUserRevoked,
+    #[error("end-user admission constraints are required")]
+    AdmissionConstraintsRequired,
+    #[error("end-user version conflicts with the admission request")]
+    EndUserVersionConflict,
+    #[error("the admission deadline is expired or outside its permitted window")]
+    AdmissionDeadlineExpired,
     /// The end user's allowance and credits cannot cover the request.
     #[error("the end user's allowance and credits are used up")]
     EndUserQuotaExceeded(crate::domain::end_user::EndUserRefusal),
@@ -87,6 +102,25 @@ pub struct AccountingStore {
     /// is on.
     rate_leases: Option<Arc<RateLimitLeases>>,
 }
+pub(super) async fn lock_idempotency_key(
+    conn: &mut PgConnection,
+    scope: &QuotaScope,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "{}:{}:{}",
+            scope.organization_id.0,
+            scope
+                .service_account_id
+                .map_or_else(|| "-".to_owned(), |id| id.0.to_string()),
+            key
+        ))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 impl AccountingStore {
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -308,6 +342,8 @@ async fn active_leases(
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReservationRequest {
+    pub native_binding: Option<Arc<crate::domain::native_request::NativeRequestBinding>>,
+    pub admission_constraints: Option<crate::domain::end_user::EndUserAdmissionConstraints>,
     pub scope: QuotaScope,
     pub idempotency_key: String,
     pub fingerprint: [u8; 32],
@@ -377,7 +413,7 @@ pub(crate) struct RealtimeLink {
 impl ReservationRequest {
     /// Whether this is a realtime session's later response, which is not
     /// admitted again (D-039).
-    fn continues_session(&self) -> bool {
+    pub(super) fn continues_session(&self) -> bool {
         self.realtime.is_some_and(|link| link.response > 0)
     }
 }
@@ -725,26 +761,68 @@ impl AccountingStore {
         // A missing row cannot be locked by SELECT ... FOR UPDATE. Serialize
         // first use of each tenant/idempotency-key pair before checking for
         // an existing reservation so only one transaction can create it.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!(
-                "{}:{}:{}",
-                request.scope.organization_id.0,
-                request
-                    .scope
-                    .service_account_id
-                    .map_or_else(|| "-".to_owned(), |id| id.0.to_string()),
-                request.idempotency_key
-            ))
-            .execute(&mut *tx)
-            .await?;
+        if let Some(binding) = &request.native_binding {
+            if !binding.matches(
+                &request.scope,
+                request.end_user.as_deref(),
+                request.api_key_id,
+                request.admission_constraints,
+            ) {
+                return Err(AccountingStoreError::IdempotencyConflict);
+            }
+        }
+        let lock_key = request
+            .native_binding
+            .as_ref()
+            .map_or(request.idempotency_key.as_str(), |b| b.original_key());
+        lock_idempotency_key(&mut tx, &request.scope, lock_key).await?;
+        // Consult even when the incoming request drops constraints. Retention
+        // cannot make an admitted key available for a new request.
+        let retained = super::admission_receipts::existing(&mut tx, &request).await?;
         let existing = sqlx::query_as::<_, ReservationRow>(&format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND service_account_id IS NOT DISTINCT FROM $2 AND idempotency_key=$3 FOR UPDATE")).bind(request.scope.organization_id.0).bind(request.scope.service_account_id.map(|id| id.0)).bind(&request.idempotency_key).fetch_optional(&mut *tx).await?;
         if let Some(row) = existing {
             if row.fingerprint != request.fingerprint {
                 return Err(AccountingStoreError::IdempotencyConflict);
             }
+            if let Some(binding) = &request.native_binding {
+                let root = retained.ok_or(AccountingStoreError::IdempotencyConflict)?;
+                if binding.original_key() == request.idempotency_key {
+                    if root != row.id {
+                        return Err(AccountingStoreError::IdempotencyConflict);
+                    }
+                } else {
+                    // The immutable receipt identifies the original admission. A
+                    // generated retry key is valid only while its root ancestry
+                    // remains present; missing history never authorizes admission.
+                    let descends: bool = sqlx::query_scalar(
+                        "WITH RECURSIVE chain AS (SELECT id,failover_of,0 AS depth FROM gateway.accounting_reservation WHERE id=$1 AND organization_id=$2 AND service_account_id IS NOT DISTINCT FROM $3 UNION ALL SELECT r.id,r.failover_of,c.depth+1 FROM gateway.accounting_reservation r JOIN chain c ON c.failover_of=r.id WHERE r.organization_id=$2 AND r.service_account_id IS NOT DISTINCT FROM $3 AND c.depth<15) SELECT EXISTS(SELECT 1 FROM chain WHERE id=$4)",
+                    )
+                    .bind(row.id)
+                    .bind(request.scope.organization_id.0)
+                    .bind(request.scope.service_account_id.map(|id| id.0))
+                    .bind(root)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !descends {
+                        return Err(AccountingStoreError::AdmissionReceiptRetained);
+                    }
+                }
+            } else if retained.is_some_and(|id| id != row.id) {
+                return Err(AccountingStoreError::IdempotencyConflict);
+            }
             let result = ReserveResult::Existing(row.domain()?);
             tx.commit().await?;
             return Ok(result);
+        }
+        if retained.is_some() {
+            return Err(AccountingStoreError::AdmissionReceiptRetained);
+        }
+        if request
+            .native_binding
+            .as_ref()
+            .is_some_and(|b| b.original_key() != request.idempotency_key)
+        {
+            return Err(AccountingStoreError::IdempotencyConflict);
         }
         // Only a new reservation is admitted, so a replay above is never
         // limited. Policies (or a rate-limit lease's lock) lock before quota
@@ -829,6 +907,8 @@ impl AccountingStore {
             request.currency.as_str(),
             free,
             now,
+            request.admission_constraints,
+            !request.continues_session(),
         )
         .await?;
         // The plan's per-user rate limits, with the user's row locked; the
@@ -1012,6 +1092,14 @@ impl AccountingStore {
         for share in &end_user_shares {
             sqlx::query("INSERT INTO gateway.accounting_allocation (id,reservation_id,quota_bucket_id,organization_id,reserved_minor,state,draw_rank) VALUES ($1,$2,$3,$4,$5,'held',$6)").bind(Uuid::new_v4()).bind(id.0).bind(share.bucket).bind(request.scope.organization_id.0).bind(share.amount).bind(share.rank).execute(&mut *tx).await?;
         }
+        super::admission_receipts::record(&mut tx, &request, id.0, end_user_id).await?;
+        if !request.continues_session() {
+            crate::persistence::end_users::check_admission_deadline(
+                &mut tx,
+                request.admission_constraints,
+            )
+            .await?;
+        }
         holds.committing = true;
         rate_hold.committing = true;
         tx.commit().await?;
@@ -1125,6 +1213,8 @@ impl AccountingStore {
                 currency,
                 false,
                 now,
+                None,
+                true,
             )
             .await?;
             // A batch is one admission against its user's plan limits,
@@ -1504,6 +1594,34 @@ impl AccountingStore {
     ) -> Result<Option<Reservation>, AccountingStoreError> {
         let organization_id = failed.scope.organization_id;
         let mut tx = self.pool.begin().await?;
+        if let Some(binding) = &next.native_binding {
+            if !binding.matches(
+                &next.scope,
+                next.end_user.as_deref(),
+                next.api_key_id,
+                next.admission_constraints,
+            ) || next.scope != failed.scope
+            {
+                return Err(AccountingStoreError::IdempotencyConflict);
+            }
+            lock_idempotency_key(&mut tx, &next.scope, binding.original_key()).await?;
+            let root = super::admission_receipts::existing(&mut tx, &next)
+                .await?
+                .ok_or(AccountingStoreError::IdempotencyConflict)?;
+            let descends: bool = sqlx::query_scalar(
+                "WITH RECURSIVE chain AS (SELECT id,failover_of,0 AS depth FROM gateway.accounting_reservation WHERE id=$1 AND organization_id=$2 AND service_account_id IS NOT DISTINCT FROM $3 UNION ALL SELECT r.id,r.failover_of,c.depth+1 FROM gateway.accounting_reservation r JOIN chain c ON c.failover_of=r.id WHERE r.organization_id=$2 AND r.service_account_id IS NOT DISTINCT FROM $3 AND c.depth<15) SELECT EXISTS(SELECT 1 FROM chain WHERE id=$4)",
+            )
+            .bind(failed.id.0)
+            .bind(next.scope.organization_id.0)
+            .bind(next.scope.service_account_id.map(|id| id.0))
+            .bind(root)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !descends {
+                return Err(AccountingStoreError::AdmissionReceiptRetained);
+            }
+        }
+
         let row: Option<(
             String,
             i64,
@@ -1812,6 +1930,8 @@ impl AccountingStore {
                     request.currency.as_str(),
                     false,
                     now,
+                    request.admission_constraints,
+                    false,
                 )
                 .await?
             }

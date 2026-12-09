@@ -492,6 +492,11 @@ impl EndUserAdminService {
     ) -> Result<MutationOutcome<EndUserWrite<EndUserView>>, EndUserAdminError> {
         let external_id = end_user_path_id(external_id)?;
         let target_id = end_user::end_user_id(subject.service_account_id.0, &external_id);
+        // Preserve historical idempotency digests when revocation is omitted.
+        let mut body = serde_json::json!({ "end_user": external_id, "plan": input.plan });
+        if input.revoked {
+            body["revoked"] = serde_json::Value::Bool(true);
+        }
         let request = self.request(
             subject,
             &context,
@@ -504,7 +509,7 @@ impl EndUserAdminService {
                 target: AuditTargetResource::EndUser,
                 target_id,
             },
-            serde_json::json!({ "end_user": external_id, "plan": input.plan }),
+            body,
         )?;
         let mut mutation = match self.begin_or_replay(request).await? {
             Begun::Replay(outcome) => return Ok(outcome),
@@ -516,6 +521,7 @@ impl EndUserAdminService {
             subject.service_account_id.0,
             &external_id,
             input.plan.as_deref(),
+            input.revoked,
             chrono::Utc::now(),
         )
         .await?;

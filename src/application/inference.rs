@@ -1119,6 +1119,12 @@ impl InferenceFacade {
         correlation_id: CorrelationId,
         use_cache: bool,
     ) -> Result<Cached, InferenceFacadeError> {
+        // A short admission binding must not be consumed by a semantic-cache
+        // lookup's independent embedding request. Constrained requests use the
+        // ordinary reservation path in this first inactive slice.
+        if identity.admission_constraints.is_some() {
+            return Ok(Cached::Miss(None, None));
+        }
         let plan = if use_cache {
             self.cache_plan(identity, alias, resolved, request).await
         } else {
@@ -1387,6 +1393,10 @@ impl InferenceFacade {
         Ok(accounting.count_chat_input(&context, &request).await?)
     }
 
+    pub(crate) fn accounting_store(&self) -> &crate::persistence::AccountingStore {
+        self.accounting.store()
+    }
+
     pub async fn chat_stream(
         &self,
         identity: &VerifiedIdentity,
@@ -1405,6 +1415,60 @@ impl InferenceFacade {
         )
         .await
         .map(|(stream, _)| stream)
+    }
+
+    pub(crate) async fn chat_stream_native(
+        &self,
+        identity: &VerifiedIdentity,
+        alias: &str,
+        request: ChatRequest,
+        idempotency_key: &str,
+        correlation_id: CorrelationId,
+        binding: std::sync::Arc<crate::domain::native_request::NativeRequestBinding>,
+    ) -> Result<AccountedEventStream, InferenceFacadeError> {
+        let scope = crate::domain::accounting::QuotaScope::from_identity(identity)
+            .map_err(crate::persistence::AccountingStoreError::from)
+            .map_err(AccountingServiceError::from)?;
+        if !binding.matches(
+            &scope,
+            identity.end_user.as_deref(),
+            identity.api_key_id.map(|id| id.0),
+            identity.admission_constraints,
+        ) || binding.original_key() != idempotency_key
+        {
+            return Err(AccountingServiceError::Store(
+                crate::persistence::AccountingStoreError::IdempotencyConflict,
+            )
+            .into());
+        }
+        let resolved = self
+            .resolve(
+                identity,
+                alias,
+                PublicOperation::ChatStream,
+                Some(idempotency_key),
+            )
+            .await?;
+        check_capabilities(&resolved.alias, &request)?;
+        for fallback in &resolved.fallbacks {
+            check_capabilities(fallback, &request)?;
+        }
+        let admitted = self
+            .admitted(identity, resolved, correlation_id, idempotency_key)
+            .await?;
+        let accounting = admitted.accounting.with_native_binding(binding);
+        accounting.preflight(&admitted.context, Some(&request))?;
+        Ok(Box::pin(
+            accounting
+                .chat_stream_routed(
+                    identity,
+                    admitted.context,
+                    request,
+                    admitted.accounted,
+                    admitted.fallbacks,
+                )
+                .await?,
+        ))
     }
 
     /// [`Self::chat_cached`], streamed: a hit replays its answer as events;
@@ -1903,6 +1967,7 @@ mod tests {
         .expect("exact-count-mode chat route should resolve");
         let context = InferenceFacade::context(
             &VerifiedIdentity {
+                admission_constraints: None,
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -1938,6 +2003,7 @@ mod tests {
         .expect("unsupported-count-mode chat route should resolve");
         let context = InferenceFacade::context(
             &VerifiedIdentity {
+                admission_constraints: None,
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -1968,6 +2034,7 @@ mod tests {
         .expect("exact-count-mode stream route should resolve");
         let context = InferenceFacade::context(
             &VerifiedIdentity {
+                admission_constraints: None,
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -1992,6 +2059,7 @@ mod tests {
     #[test]
     fn provider_attempt_idempotency_key_is_scoped_by_identity_and_adapter() {
         let base_identity = VerifiedIdentity {
+            admission_constraints: None,
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId::new(),
             team_id: None,
@@ -2202,6 +2270,7 @@ mod tests {
             AccountingPolicy::for_tests(),
         ));
         let identity = |organization_id| VerifiedIdentity {
+            admission_constraints: None,
             organization_id,
             service_account_id: ServiceAccountId::new(),
             team_id: None,

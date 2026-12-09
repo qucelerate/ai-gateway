@@ -451,6 +451,53 @@ async fn gemini_live_sessions_are_translated_settled_and_guarded() {
     let page_secret = stack.mint(json!({"model": "voice", "origin": PAGE})).await;
     let other_secret = stack.mint(json!({"model": "voice-two"})).await;
 
+    for use_secret in [false, true] {
+        let mut request = stack
+            .client
+            .get(format!("{}{LIVE_PATH}", stack.base))
+            .header("Gateway-End-User-Version", "1")
+            .header("Gateway-Admission-Deadline", "1");
+        request = if use_secret {
+            request.query(&[("key", &server_grant)])
+        } else {
+            request.header("x-goog-api-key", &key)
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 422);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(
+            body["error"]["details"][0]["reason"],
+            "admission_constraints_unsupported"
+        );
+    }
+
+    sqlx::query("INSERT INTO gateway.end_user_setting (service_account_id, organization_id, id, currency, admission_constraints_required) SELECT id, organization_id, gen_random_uuid(), 'USD', TRUE FROM gateway.service_account WHERE organization_id = $1")
+        .bind(org.0).execute(&pool).await.unwrap();
+    for use_secret in [false, true] {
+        let mut socket = open(
+            &stack,
+            LIVE_PATH,
+            use_secret.then_some(server_grant.as_str()),
+            (!use_secret).then_some(key.as_str()),
+            None,
+        )
+        .await
+        .unwrap();
+        send(&mut socket, json!({"setup": {"model": "models/voice"}})).await;
+        let (code, reason) = next(&mut socket).await.err().unwrap();
+        assert_eq!(code, 1008);
+        assert!(
+            reason.starts_with("admission_constraints_required"),
+            "{reason}"
+        );
+    }
+    sqlx::query("DELETE FROM gateway.end_user_setting WHERE organization_id = $1")
+        .bind(org.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(stack.upstream.events().is_empty());
+
     // The Live path is its own route, not the prefix's wildcard: a plain
     // GET is told it takes an upgrade, in Google's error shape.
     let plain = stack

@@ -338,6 +338,7 @@ class StableContractTests(unittest.TestCase):
         "SpeechRequest",
         "RealtimeClientSecretRequest",
         "BrowserClientSecretRequest",
+        "NativeBoundStreamRequest",
     }
 
     @classmethod

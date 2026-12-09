@@ -235,6 +235,14 @@ mod tests {
                 ProblemCode::EndUserRequired => 39,
                 ProblemCode::EndUserInvalid => 40,
                 ProblemCode::EndUserNotRegistered => 41,
+                ProblemCode::EndUserRevoked => 67,
+                ProblemCode::AdmissionConstraintsInvalid => 68,
+                ProblemCode::AdmissionConstraintsRequired => 69,
+                ProblemCode::AdmissionConstraintsUnsupported => 70,
+                ProblemCode::EndUserVersionConflict => 71,
+                ProblemCode::AdmissionDeadlineExpired => 72,
+                ProblemCode::IdentityRequestInvalid => 73,
+                ProblemCode::IdentityUnavailable => 74,
                 ProblemCode::RoutingPolicyDenied => 42,
                 ProblemCode::ChatToolsInvalid => 43,
                 ProblemCode::ToolsUnsupported => 44,
@@ -330,6 +338,14 @@ mod tests {
             ProblemCode::McpServerUnavailable,
             ProblemCode::McpServerTimeout,
             ProblemCode::McpServerNotPermitted,
+            ProblemCode::EndUserRevoked,
+            ProblemCode::AdmissionConstraintsInvalid,
+            ProblemCode::AdmissionConstraintsRequired,
+            ProblemCode::AdmissionConstraintsUnsupported,
+            ProblemCode::EndUserVersionConflict,
+            ProblemCode::AdmissionDeadlineExpired,
+            ProblemCode::IdentityRequestInvalid,
+            ProblemCode::IdentityUnavailable,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -401,8 +417,23 @@ mod tests {
         let models = [MODELS_PATH, MODEL_PATH];
         assert_eq!(
             paths.len(),
-            expected.len() + batches.len() + realtime.len() + models.len()
+            expected.len() + batches.len() + realtime.len() + models.len() + 2
         );
+        let native = &paths[crate::transport::native_stream::PATH]["post"];
+        assert_eq!(
+            native["security"][0]["gatewayApiKey"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            native["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/NativeBoundStreamRequest"
+        );
+        let identity = &paths[crate::transport::inference_identity::PATH]["get"];
+        assert_eq!(
+            identity["security"][0]["gatewayApiKey"],
+            serde_json::json!([])
+        );
+        assert!(identity.get("requestBody").is_none());
         for path in models {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");
             assert!(paths[path].get("get").is_some(), "{path} is a GET");
@@ -616,6 +647,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_acceptance_is_a_fixed_terminal_refusal_not_a_retry_or_proof() {
+        let response = accounting_error(
+            InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
+                crate::persistence::AccountingStoreError::AdmissionReceiptRetained,
+            )),
+            CHAT_PATH,
+            "request-id",
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key("retry-after"));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "idempotency_terminal");
+        assert_eq!(body["status"], 409);
+        assert_eq!(body["detail"], "idempotent request is already terminal");
+        assert!(body.get("request_fingerprint").is_none());
+        assert!(body.get("admitted").is_none());
+        assert!(body.get("nonadmitted").is_none());
+    }
+
+    #[tokio::test]
+    async fn receipt_capacity_is_a_redacted_operational_failure_not_a_billing_or_admission_verdict()
+    {
+        for store in [
+            crate::persistence::AccountingStoreError::AdmissionReceiptCapacity,
+            crate::persistence::AccountingStoreError::Database(sqlx::Error::Protocol(
+                "private-counter-detail".into(),
+            )),
+        ] {
+            let response = accounting_error(
+                InferenceFacadeError::Accounting(
+                    crate::application::AccountingServiceError::Store(store),
+                ),
+                CHAT_PATH,
+                "request-id",
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "inference_unavailable");
+            assert_eq!(body["detail"], "inference service unavailable");
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-counter-detail"));
+            assert!(body.get("admitted").is_none());
+            assert!(body.get("nonadmitted").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn accounting_input_bound_exceeded_is_an_unprocessable_problem() {
         let response = accounting_error(
             InferenceFacadeError::Accounting(
@@ -713,6 +792,8 @@ pub(crate) enum ProblemCode {
     ProviderInvalidRequest,
     InferenceUnavailable,
     AuthenticationUnavailable,
+    IdentityRequestInvalid,
+    IdentityUnavailable,
     ChatRequestOutOfBounds,
     ChatRoleInvalid,
     ChatInputBoundExceeded,
@@ -800,6 +881,13 @@ pub(crate) enum ProblemCode {
     /// The server's access policy does not name the key's service account
     /// or its team (D-044).
     McpServerNotPermitted,
+    /// This service account permanently revoked the end user.
+    EndUserRevoked,
+    AdmissionConstraintsInvalid,
+    AdmissionConstraintsRequired,
+    AdmissionConstraintsUnsupported,
+    EndUserVersionConflict,
+    AdmissionDeadlineExpired,
 }
 
 impl ProblemCode {
@@ -831,6 +919,8 @@ impl ProblemCode {
             Self::ProviderInvalidRequest => "provider_invalid_request",
             Self::InferenceUnavailable => "inference_unavailable",
             Self::AuthenticationUnavailable => "authentication_unavailable",
+            Self::IdentityRequestInvalid => "identity_request_invalid",
+            Self::IdentityUnavailable => "identity_unavailable",
             Self::ChatRequestOutOfBounds => "chat_request_out_of_bounds",
             Self::ChatRoleInvalid => "chat_role_invalid",
             Self::ChatInputBoundExceeded => "chat_input_bound_exceeded",
@@ -847,6 +937,12 @@ impl ProblemCode {
             Self::EndUserRequired => "end_user_required",
             Self::EndUserInvalid => "end_user_invalid",
             Self::EndUserNotRegistered => "end_user_not_registered",
+            Self::EndUserRevoked => "end_user_revoked",
+            Self::AdmissionConstraintsInvalid => "admission_constraints_invalid",
+            Self::AdmissionConstraintsRequired => "admission_constraints_required",
+            Self::AdmissionConstraintsUnsupported => "admission_constraints_unsupported",
+            Self::EndUserVersionConflict => "end_user_version_conflict",
+            Self::AdmissionDeadlineExpired => "admission_deadline_expired",
             Self::RoutingPolicyDenied => "routing_policy_denied",
             Self::ChatToolsInvalid => "chat_tools_invalid",
             Self::ToolsUnsupported => "tools_unsupported",
@@ -905,6 +1001,8 @@ impl ProblemCode {
             Self::ProviderInvalidRequest => "provider rejected request",
             Self::InferenceUnavailable => "inference service unavailable",
             Self::AuthenticationUnavailable => "authentication service unavailable",
+            Self::IdentityRequestInvalid => "identity requests take no query parameters",
+            Self::IdentityUnavailable => "identity metadata unavailable",
             Self::ChatRequestOutOfBounds => "chat request is outside the supported bounds",
             Self::ChatRoleInvalid => "chat message role is invalid",
             Self::ChatInputBoundExceeded => "chat request exceeds the input bound",
@@ -925,6 +1023,20 @@ impl ProblemCode {
             }
             Self::EndUserInvalid => {
                 "the end-user ID must be 1 to 256 bytes of visible UTF-8, with no surrounding whitespace"
+            }
+            Self::EndUserRevoked => "the end user is revoked; new requests are not admitted",
+            Self::AdmissionConstraintsInvalid => {
+                "paired canonical admission constraints and an explicit end-user header are required"
+            }
+            Self::AdmissionConstraintsRequired => {
+                "this service account requires end-user admission constraints"
+            }
+            Self::AdmissionConstraintsUnsupported => {
+                "this operation does not support end-user admission constraints"
+            }
+            Self::EndUserVersionConflict => "the end-user version changed before admission",
+            Self::AdmissionDeadlineExpired => {
+                "the admission deadline expired or exceeds the permitted window"
             }
             Self::EndUserNotRegistered => {
                 "the end user has no plan and this service account has no default plan"
@@ -1374,6 +1486,18 @@ pub(crate) async fn authenticate(
     id: &str,
     path: &str,
 ) -> Result<VerifiedIdentity, Response> {
+    let mut identity = authenticate_bearer(state, headers, scopes, id, path).await?;
+    identity.admission_constraints = admission_constraints(headers, path, id)?;
+    Ok(identity)
+}
+
+pub(crate) async fn authenticate_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+    scopes: &[ApiKeyScope],
+    id: &str,
+    path: &str,
+) -> Result<VerifiedIdentity, Response> {
     let Some(value) = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -1407,6 +1531,119 @@ pub(crate) async fn authenticate(
             path,
             id,
         )),
+    }
+}
+/// Optional on these native operations only. Other protocols fail closed when
+/// constraints are requested instead of silently dropping the request binding.
+pub(crate) fn admission_constraints(
+    headers: &HeaderMap,
+    path: &str,
+    id: &str,
+) -> Result<Option<crate::domain::end_user::EndUserAdmissionConstraints>, Response> {
+    use crate::domain::end_user::{
+        ADMISSION_DEADLINE_HEADER, END_USER_HEADER, END_USER_VERSION_HEADER,
+        EndUserAdmissionConstraints,
+    };
+    if !headers.contains_key(END_USER_VERSION_HEADER)
+        && !headers.contains_key(ADMISSION_DEADLINE_HEADER)
+    {
+        return Ok(None);
+    }
+    if ![CHAT_PATH, STREAM_PATH, EMBEDDINGS_PATH].contains(&path) {
+        return Err(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::AdmissionConstraintsUnsupported,
+            path,
+            id,
+        ));
+    }
+    let invalid = || {
+        problem(
+            StatusCode::BAD_REQUEST,
+            ProblemCode::AdmissionConstraintsInvalid,
+            path,
+            id,
+        )
+    };
+    if headers.get_all(END_USER_VERSION_HEADER).iter().count() != 1
+        || headers.get_all(ADMISSION_DEADLINE_HEADER).iter().count() != 1
+        || headers.get_all(END_USER_HEADER).iter().count() != 1
+    {
+        return Err(invalid());
+    }
+    end_user(headers, None, path, id)?.ok_or_else(invalid)?;
+    let version = headers
+        .get(END_USER_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(invalid)?;
+    let deadline = headers
+        .get(ADMISSION_DEADLINE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(invalid)?;
+    EndUserAdmissionConstraints::parse(version, deadline)
+        .map(Some)
+        .ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod admission_constraint_tests {
+    use super::*;
+    use crate::domain::end_user::{ADMISSION_DEADLINE_HEADER, END_USER_VERSION_HEADER};
+    #[test]
+    fn constraints_are_paired_explicit_and_not_accepted_on_unsupported_protocols() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            admission_constraints(&headers, CHAT_PATH, "r").unwrap(),
+            None
+        );
+        headers.insert(END_USER_VERSION_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(
+            admission_constraints(&headers, CHAT_PATH, "r")
+                .unwrap_err()
+                .status(),
+            400
+        );
+        headers.insert(
+            ADMISSION_DEADLINE_HEADER,
+            HeaderValue::from_static("1796760000000"),
+        );
+        assert_eq!(
+            admission_constraints(&headers, CHAT_PATH, "r")
+                .unwrap_err()
+                .status(),
+            400
+        );
+        headers.insert("gateway-end-user", HeaderValue::from_static("opaque-user"));
+        assert_eq!(
+            admission_constraints(&headers, CHAT_PATH, "r")
+                .unwrap()
+                .unwrap()
+                .expected_version,
+            1
+        );
+        assert!(
+            admission_constraints(&headers, STREAM_PATH, "r")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            admission_constraints(&headers, EMBEDDINGS_PATH, "r")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            admission_constraints(&headers, IMAGE_GENERATIONS_PATH, "r")
+                .unwrap_err()
+                .status(),
+            422
+        );
+        headers.append(END_USER_VERSION_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(
+            admission_constraints(&headers, CHAT_PATH, "r")
+                .unwrap_err()
+                .status(),
+            400
+        );
     }
 }
 pub(crate) fn idempotency(headers: &HeaderMap, id: &str, path: &str) -> Result<String, Response> {
@@ -1589,7 +1826,8 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
             id,
         ),
         InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
-            crate::persistence::AccountingStoreError::NotClaimable,
+            crate::persistence::AccountingStoreError::NotClaimable
+            | crate::persistence::AccountingStoreError::AdmissionReceiptRetained,
         )) => problem(
             StatusCode::CONFLICT,
             ProblemCode::IdempotencyTerminal,
@@ -1604,6 +1842,33 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         )) => problem(
             StatusCode::BAD_REQUEST,
             ProblemCode::EndUserRequired,
+            path,
+            id,
+        ),
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
+            crate::persistence::AccountingStoreError::EndUserRevoked,
+        )) => problem(StatusCode::FORBIDDEN, ProblemCode::EndUserRevoked, path, id),
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
+            crate::persistence::AccountingStoreError::AdmissionConstraintsRequired,
+        )) => problem(
+            StatusCode::FORBIDDEN,
+            ProblemCode::AdmissionConstraintsRequired,
+            path,
+            id,
+        ),
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
+            crate::persistence::AccountingStoreError::EndUserVersionConflict,
+        )) => problem(
+            StatusCode::CONFLICT,
+            ProblemCode::EndUserVersionConflict,
+            path,
+            id,
+        ),
+        InferenceFacadeError::Accounting(crate::application::AccountingServiceError::Store(
+            crate::persistence::AccountingStoreError::AdmissionDeadlineExpired,
+        )) => problem(
+            StatusCode::CONFLICT,
+            ProblemCode::AdmissionDeadlineExpired,
             path,
             id,
         ),
@@ -2336,6 +2601,29 @@ pub async fn chat_stream(
         .headers_mut()
         .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
     set_cache_header(&mut response, &cache);
+    response
+}
+
+pub(crate) fn native_stream_response(
+    stream: crate::application::inference::AccountedEventStream,
+    alias: String,
+    id: String,
+) -> Response {
+    let stream = CountedStream {
+        inner: stream,
+        counted: false,
+    }
+    .map(move |event| Ok::<Bytes, Infallible>(Bytes::from(sse_event_with(event, &alias, None))));
+    let mut response = Response::new(Body::from_stream(stream));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
     response
 }
 

@@ -37,3 +37,60 @@ A budget is not a ceiling on your provider's invoice. The provider bills from it
 - Compare the gateway's usage reports with your provider invoices.
 
 > **Scoped:** this page describes budget behavior; it makes no promise about provider billing, which each provider's own terms govern.
+
+
+### Revoking an app user
+
+Versioned `PUT …/service-accounts/{id}/end-users/{end_user}` accepts
+`revoked: true` alongside `plan` (which may be null). It permanently blocks new
+admissions, including free requests and purchased-credit spending. The first
+`revoked_at` time stays set when later requests omit revocation or send false.
+For an unseen ID, use `If-Match: "v0"`; otherwise use the observed version.
+
+This is an API operation; it does not add an admin-console control. Balances,
+purchase/refund references and usage records stay available. Previously accepted
+reservations and batches may finish and settle. The owning application must stop
+issuing new work for the deleted account and apply its retention policy.
+
+### Binding new admissions to a user version and deadline
+
+Backend clients may send both `Gateway-End-User-Version` and
+`Gateway-Admission-Deadline` on native chat, streaming chat and embeddings, with
+an explicit `Gateway-End-User` header. Each value is a canonical positive decimal
+integer at most `9007199254740991`. Versions name an already registered user;
+the deadline is UTC epoch milliseconds. A new admission requires the exact user
+version under the end-user row lock and a deadline in the future, at most
+10,000 milliseconds ahead of the database clock. The deadline is checked again
+at the final reservation decision after lock waits. Constrained chat bypasses
+the response cache in this initial implementation.
+
+An authorized settings API write can set `admission_constraints_required: true`.
+The default is false; this change activates no service account. Required mode
+activation through the settings API serializes with undecided admissions,
+including when the settings row is first created. It does not cancel work
+already accepted. Required mode
+refuses missing constraints for every new admission, including free calls and
+purchased-credit spending. Unsupported protocols cannot start new work in this
+mode: do not enable it for an account that needs new batches, realtime or MCP
+work. Previously accepted requests, failover and realtime continuations retain
+their existing settlement, refund and revocation rules. Settings PUT replaces
+the whole object: omission of the new boolean means false. Older consoles and
+clients do not preserve it; use an aware settings API client for an enforced
+service account.
+
+The exact header pair is included in the idempotency fingerprint. Resolve an
+ambiguous outcome using the same key, body, user, version and deadline. An exact
+accepted replay keeps its existing in-progress or terminal outcome even after
+expiry or revocation; it creates no new reservation. Changing the binding under
+the same key conflicts. The new errors request no automatic retry: do not
+silently renew a deadline or key. A new admission's deadline failure rolls back
+its reservation and holds.
+
+This is a gateway primitive, not complete application authorization. Apps still
+need authoritative entitlement checks, durable request/lease/body binding and
+an account-mutation fence that survives crashes and unknown outcomes. Successful
+stream headers confirm admission after the provider stream was acquired; a
+missing response proves nothing. Application and database clocks need a
+monitored, bounded skew, included when resolving unknown work by deadline.
+Rehearse the deployed contract and drain older gateway binaries before enabling
+required mode: older binaries do not enforce the new settings or headers.

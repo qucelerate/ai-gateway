@@ -234,6 +234,68 @@ fn write(key: &str) -> Vec<(&str, &str)> {
     vec![("idempotency-key", key), ("if-match", "*")]
 }
 
+#[tokio::test]
+async fn admission_policy_is_opt_in_versioned_and_old_settings_replays_do_not_disable_it() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("admission-policy").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    let path = uri(org, app, "/end-user-settings");
+    let (status, old, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("old-policy"),
+            Some(&json!({"currency":"USD"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    assert_eq!(old["admission_constraints_required"], false);
+    let (status, enabled, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("enable-policy"),
+            Some(&json!({"currency":"USD","admission_constraints_required":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["admission_constraints_required"], true);
+    let (status, replay, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("old-policy"),
+            Some(&json!({"currency":"USD"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, old);
+    let (_, current, _) = h.get(&path, &owner).await;
+    assert_eq!(current["admission_constraints_required"], true);
+    // Settings PUT is a whole-object replacement: a fresh legacy client write
+    // defaults the policy off, as documented; it is not an implicit patch.
+    let (status, disabled, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("replace-policy"),
+            Some(&json!({"currency":"USD"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["admission_constraints_required"], false);
+}
+
 async fn audit_actions(pool: &PgPool, org: OrganizationId) -> Vec<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT action FROM gateway.audit_event
@@ -982,4 +1044,175 @@ async fn plans_carry_periods_and_rate_limits_and_report_their_users_and_spend() 
     let (_, body, _) = h.get(&uri(org, app, "/end-users/u-pro"), &owner).await;
     assert_eq!(body["period_start"], json!(start));
     assert_eq!(body["spent_minor"], 70);
+}
+
+#[tokio::test]
+async fn revocation_is_irreversible_versioned_and_preserves_credit_records() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revoked-users").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    let (status, body, _) = h
+        .send(
+            Method::PUT,
+            &uri(org, app, "/end-user-settings"),
+            Some(&owner),
+            &write("revoked-settings"),
+            Some(&json!({"currency":"USD"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body, _) = h
+        .send(
+            Method::PUT,
+            &uri(org, app, "/end-user-plans/pro"),
+            Some(&owner),
+            &write("revoked-plan"),
+            Some(&json!({"allowance_minor":1000})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let path = uri(org, app, "/end-users/alice");
+    let (status, original, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("revoked-alice"),
+            Some(&json!({"plan":"pro"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(original["revoked_at"], Value::Null);
+    // Historical successful mutations predate revoked_at in their snapshots.
+    let changed = sqlx::query("UPDATE gateway.admin_idempotency_record SET response_metadata = response_metadata #- '{snapshot,revoked_at}' WHERE organization_id=$1 AND idempotency_key='revoked-alice'")
+        .bind(org.0).execute(&h.pool).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let (status, historical, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("revoked-alice"),
+            Some(&json!({"plan":"pro"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{historical}");
+    assert_eq!(historical["id"], original["id"]);
+    assert_eq!(historical["revoked_at"], Value::Null);
+
+    let (status, grant, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/alice/credit-grants"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reference":"revoked-order","amount_minor":60})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let headers = [("idempotency-key", "revoke-alice"), ("if-match", "\"v1\"")];
+    let body = json!({"plan":"pro","revoked":true});
+    let (status, revoked, _) = h
+        .send(Method::PUT, &path, Some(&owner), &headers, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert!(revoked["revoked_at"].is_string());
+    assert_eq!(revoked["credit_balance_minor"], 60);
+    let (_, replay, _) = h
+        .send(Method::PUT, &path, Some(&owner), &headers, Some(&body))
+        .await;
+    assert_eq!(replay, revoked);
+    let (status, _, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &[("idempotency-key", "late-v1"), ("if-match", "\"v1\"")],
+            Some(&json!({"plan":"pro"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, later, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("try-reactivate"),
+            Some(&json!({"plan":"pro","revoked":false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(later["revoked_at"], revoked["revoked_at"]);
+    assert_eq!(later["credit_balance_minor"], 60);
+    let reversal = format!(
+        "/end-users/alice/credit-grants/{}/reversals",
+        grant["id"].as_str().unwrap()
+    );
+    let (status, reversed, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, &reversal),
+            Some(&owner),
+            &[],
+            Some(&json!({"reference":"revoked-refund","amount_minor":20,"reason":"refund"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reversed}");
+    let (_, actual, _) = h.get(&path, &owner).await;
+    assert_eq!(actual["credit_balance_minor"], 40);
+    assert_eq!(actual["revoked_at"], revoked["revoked_at"]);
+}
+
+#[tokio::test]
+async fn unseen_revoked_user_is_a_scoped_tombstone_before_registration() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revoked-unseen").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    let path = uri(org, app, "/end-users/unseen");
+    let (status, revoked, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &[("idempotency-key", "unseen-revoke"), ("if-match", "\"v0\"")],
+            Some(&json!({"plan":null,"revoked":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{revoked}");
+    assert!(revoked["revoked_at"].is_string());
+    let (status, actual, _) = h
+        .send(
+            Method::PUT,
+            &path,
+            Some(&owner),
+            &write("unseen-old-writer"),
+            Some(&json!({"plan":null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(actual["revoked_at"], revoked["revoked_at"]);
+    let other = h.app(org, owner_id).await;
+    let (status, active, _) = h
+        .send(
+            Method::PUT,
+            &uri(org, other, "/end-users/unseen"),
+            Some(&owner),
+            &write("different-service-account"),
+            Some(&json!({"plan":null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(active["revoked_at"], Value::Null);
 }

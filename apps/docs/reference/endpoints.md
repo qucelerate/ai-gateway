@@ -4,6 +4,25 @@
 
 Every documented endpoint requires `Authorization: Bearer <key>` and `Idempotency-Key: <opaque-id>`. `X-Request-Id` is optional. Send `Content-Type: application/json` for JSON requests.
 
+## Observe an inference key's identity
+
+`GET /api/inference/v1/identity` uses the actual inference API key, with
+`inference` scope. It returns verified organization, service-account and API-key
+UUIDs, sorted scopes and the independently configured deployment issuer. It
+accepts no query/account selector and returns `Cache-Control: no-store`.
+
+Set `GATEWAY_IDENTITY_ISSUER` to a stable, deployment-specific value matching
+`[a-z][a-z0-9-]{0,63}`. There is no hostname/Host fallback; when unset, this
+endpoint returns 503 after authentication while existing inference stays enabled.
+Admin/browser credentials are not substitutes. No provider, reservation or
+inference trace is created; existing throttled key last-used telemetry remains.
+
+This is a point-in-time observation, not admission permission. Probe and dispatch
+must use the same resolved bearer/base URL; compare the actual key/account and
+deployment IDs. Rotation changes key ID without automatically revoking the old
+key, and must not reset the service-account idempotency namespace. Never store
+or return the bearer in application intent or control metadata.
+
 ## Chat
 
 `POST /api/inference/v1/chat/completions` accepts `model` and `messages` and returns JSON. Use the stream variant when you need incremental output. A request may also define `tools` the model can call, with `tool_choice` and `parallel_tool_calls`; see [tool calling](/quickstarts/tools.md).

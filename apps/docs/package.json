@@ -1,6 +1,6 @@
 {
   "name": "@gateway/docs",
-  "version": "2026.12.9",
+  "version": "2026.12.10",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "check:contract": "node scripts/generate-errors.mjs --check && node scripts/check-contract.mjs",
     "generate:errors": "node scripts/generate-errors.mjs",
     "check:a11y": "node scripts/check-accessibility.mjs",
-    "test": "node --test scripts/llms.test.mjs"
+    "test": "node --test scripts/*.test.mjs"
   },
   "devDependencies": {
     "@apidevtools/swagger-parser": "13.1.0",

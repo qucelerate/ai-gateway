@@ -426,6 +426,7 @@ pub struct AccountingService {
     policy: AccountingPolicy,
     /// Records traced chat requests; none means nothing is traced.
     capture: Option<TraceCapture>,
+    native_binding: Option<Arc<crate::domain::native_request::NativeRequestBinding>>,
 }
 
 impl AccountingService {
@@ -439,6 +440,7 @@ impl AccountingService {
             provider,
             policy,
             capture: None,
+            native_binding: None,
         }
     }
 
@@ -446,6 +448,14 @@ impl AccountingService {
     /// `capture`.
     pub fn with_capture(mut self, capture: TraceCapture) -> Self {
         self.capture = Some(capture);
+        self
+    }
+
+    pub(crate) fn with_native_binding(
+        mut self,
+        binding: Arc<crate::domain::native_request::NativeRequestBinding>,
+    ) -> Self {
+        self.native_binding = Some(binding);
         self
     }
 
@@ -459,6 +469,7 @@ impl AccountingService {
             provider: self.provider.clone(),
             policy,
             capture: self.capture.clone(),
+            native_binding: self.native_binding.clone(),
         }
     }
 
@@ -468,6 +479,7 @@ impl AccountingService {
             provider,
             policy: self.policy.clone(),
             capture: self.capture.clone(),
+            native_binding: self.native_binding.clone(),
         }
     }
 
@@ -664,6 +676,8 @@ impl AccountingService {
             _ => None,
         };
         Ok(ReservationRequest {
+            native_binding: self.native_binding.clone(),
+            admission_constraints: identity.admission_constraints,
             scope,
             idempotency_key: idempotency_key.to_owned(),
             fingerprint: self.fingerprint(
@@ -746,6 +760,11 @@ impl AccountingService {
             frame(&mut mac, b"end-user");
             frame(&mut mac, end_user.as_bytes());
         }
+        if let Some(constraints) = identity.admission_constraints {
+            frame(&mut mac, b"end-user-admission-v1");
+            frame(&mut mac, &constraints.expected_version.to_be_bytes());
+            frame(&mut mac, &constraints.deadline_ms.to_be_bytes());
+        }
         if let Some(team) = identity.team_id {
             frame(&mut mac, team.0.as_bytes());
         } else {
@@ -780,6 +799,8 @@ impl AccountingService {
         }
         let trace_id = TraceId::new();
         Ok(ReservationRequest {
+            native_binding: None,
+            admission_constraints: identity.admission_constraints,
             scope: QuotaScope::from_identity(identity)?,
             idempotency_key: idempotency_key.to_owned(),
             fingerprint: mac.finalize().into_bytes().into(),
@@ -882,6 +903,11 @@ impl AccountingService {
             frame(&mut mac, b"end-user");
             frame(&mut mac, end_user.as_bytes());
         }
+        if let Some(constraints) = identity.admission_constraints {
+            frame(&mut mac, b"end-user-admission-v1");
+            frame(&mut mac, &constraints.expected_version.to_be_bytes());
+            frame(&mut mac, &constraints.deadline_ms.to_be_bytes());
+        }
         if let Some(team) = identity.team_id {
             frame(&mut mac, team.0.as_bytes());
         } else {
@@ -926,6 +952,8 @@ impl AccountingService {
         frame(&mut mac, request.prompt.as_bytes());
         let trace_id = TraceId::new();
         Ok(ReservationRequest {
+            native_binding: None,
+            admission_constraints: identity.admission_constraints,
             scope: QuotaScope::from_identity(identity)?,
             idempotency_key: idempotency_key.to_owned(),
             fingerprint: mac.finalize().into_bytes().into(),
@@ -981,6 +1009,11 @@ impl AccountingService {
         if let Some(end_user) = &identity.end_user {
             frame(&mut mac, b"end-user");
             frame(&mut mac, end_user.as_bytes());
+        }
+        if let Some(constraints) = identity.admission_constraints {
+            frame(&mut mac, b"end-user-admission-v1");
+            frame(&mut mac, &constraints.expected_version.to_be_bytes());
+            frame(&mut mac, &constraints.deadline_ms.to_be_bytes());
         }
         if let Some(team) = identity.team_id {
             frame(&mut mac, team.0.as_bytes());
@@ -1211,6 +1244,8 @@ impl AccountingService {
         characters: u64,
     ) -> Result<ReservationRequest, AccountingServiceError> {
         Ok(ReservationRequest {
+            native_binding: None,
+            admission_constraints: identity.admission_constraints,
             scope: QuotaScope::from_identity(identity)?,
             idempotency_key: idempotency_key.to_owned(),
             fingerprint: mac.finalize().into_bytes().into(),
@@ -1450,9 +1485,16 @@ impl AccountingService {
             let mut digest = Sha256::new();
             digest.update(b"gateway-accounting-mcp-call-v1");
             digest.update(call_id.as_bytes());
+            if let Some(constraints) = identity.admission_constraints {
+                digest.update(b"end-user-admission-v1");
+                digest.update(constraints.expected_version.to_be_bytes());
+                digest.update(constraints.deadline_ms.to_be_bytes());
+            }
             digest.finalize().into()
         };
         Ok(ReservationRequest {
+            native_binding: None,
+            admission_constraints: identity.admission_constraints,
             scope: QuotaScope::from_identity(identity)?,
             idempotency_key: format!("mcp-call:{call_id}"),
             fingerprint,
@@ -2031,12 +2073,22 @@ impl AccountingService {
         let mut mac = HmacSha256::new_from_slice(&self.policy.fingerprint_key)
             .map_err(|_| AccountingServiceError::InvalidPolicy)?;
         frame(&mut mac, b"gateway-accounting-v1");
+        if let Some(binding) = &self.native_binding {
+            frame(&mut mac, b"gateway-native-binding-v1");
+            frame(&mut mac, binding.frame_sha());
+            frame(&mut mac, binding.body_sha());
+        }
         frame(&mut mac, identity.organization_id.0.as_bytes());
         frame(&mut mac, identity.service_account_id.0.as_bytes());
         // Only where named, so requests without one keep their fingerprints.
         if let Some(end_user) = &identity.end_user {
             frame(&mut mac, b"end-user");
             frame(&mut mac, end_user.as_bytes());
+        }
+        if let Some(constraints) = identity.admission_constraints {
+            frame(&mut mac, b"end-user-admission-v1");
+            frame(&mut mac, &constraints.expected_version.to_be_bytes());
+            frame(&mut mac, &constraints.deadline_ms.to_be_bytes());
         }
         if let Some(team) = identity.team_id {
             frame(&mut mac, team.0.as_bytes());
@@ -2459,6 +2511,10 @@ impl AccountingService {
         // with its provider) stays within the request's deadline too.
         let found = tokio::time::timeout(remaining(failed), async {
             while let Some((next, context)) = fallbacks.next().await {
+                let next = match &self.native_binding {
+                    Some(binding) => next.with_native_binding(binding.clone()),
+                    None => next,
+                };
                 // A deployment that cannot take this request is passed over.
                 if let Ok((plan, input_bound)) =
                     next.plan_attempt(identity, &context, &attempt, &key).await

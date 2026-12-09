@@ -772,7 +772,7 @@
       "put": {
         "operationId": "putEndUser",
         "summary": "Assign an end user's plan",
-        "description": "Permission `end_user_write` (owner, admin, operator). Audited as `end_user.set`. Creates the user if never seen. Applies from the next request; this period's spend is kept.",
+        "description": "Permission `end_user_write` (owner, admin, operator). Audited as `end_user.set`. Creates the user if never seen. Applies from the next request; this period's spend is kept. Optional revoked=true permanently denies new admissions. It can create a revoked tombstone before first use; later plan writes cannot reactivate it. Previously accepted reservations may finish and settle. Credits and financial records are preserved.",
         "parameters": [
           {
             "name": "org",
@@ -1446,6 +1446,11 @@
             ],
             "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
             "description": "The plan of a user the app never assigned one; `null` refuses such users (403 `end_user_not_registered`). Must name an existing plan."
+          },
+          "admission_constraints_required": {
+            "type": "boolean",
+            "default": false,
+            "description": "Opt-in; every new end-user admission must carry an exact registered user version and a deadline no more than ten seconds ahead. Unsupported protocols fail closed. Omission on a full settings PUT disables this requirement; existing accepted work remains settleable."
           }
         }
       },
@@ -1493,6 +1498,11 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "admission_constraints_required": {
+            "type": "boolean",
+            "default": false,
+            "description": "Opt-in; every new end-user admission must carry an exact registered user version and a deadline no more than ten seconds ahead. Unsupported protocols fail closed. Omission on a full settings PUT disables this requirement; existing accepted work remains settleable."
           }
         }
       },
@@ -1694,6 +1704,11 @@
               "null"
             ],
             "description": "The user's plan; `null` puts them on the default plan."
+          },
+          "revoked": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, permanently deny new admissions for this service-account-scoped end-user ID, including free requests and purchased-credit spending. False or omission never restores a revoked user. Balances, existing accepted reservations and accounting records are retained."
           }
         }
       },
@@ -1715,7 +1730,8 @@
           "spent_currency",
           "version",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "revoked_at"
         ],
         "properties": {
           "id": {
@@ -1810,6 +1826,14 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The first revocation time. Null while active; plan writes cannot clear it."
           }
         }
       },

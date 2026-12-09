@@ -219,6 +219,17 @@ fn batch_error(error: BatchError, path: &str, id: &str) -> Response {
                 id,
             )
         }
+        BatchError::Store(BatchStoreError::Accounting(AccountingStoreError::EndUserRevoked)) => {
+            problem(StatusCode::FORBIDDEN, ProblemCode::EndUserRevoked, path, id)
+        }
+        BatchError::Store(BatchStoreError::Accounting(
+            AccountingStoreError::AdmissionConstraintsRequired,
+        )) => problem(
+            StatusCode::FORBIDDEN,
+            ProblemCode::AdmissionConstraintsRequired,
+            path,
+            id,
+        ),
         BatchError::Store(BatchStoreError::Accounting(
             AccountingStoreError::EndUserNotRegistered,
         )) => problem(

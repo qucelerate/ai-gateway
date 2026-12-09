@@ -165,6 +165,7 @@ async fn caller(
     query: Option<&str>,
     id: &str,
 ) -> Result<Caller, Response> {
+    super::inference::admission_constraints(headers, PROBLEM_PATH, id)?;
     let scopes = [ApiKeyScope::Inference];
     let secret = |token: String| async move {
         browser_secret(state, headers, &token, &scopes, id, PROBLEM_PATH)

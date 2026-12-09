@@ -1067,6 +1067,18 @@ async fn admit(
                 reason: "budget_exceeded",
                 retry_after_seconds: None,
             },
+            AccountingStoreError::EndUserRevoked => CallRefusal {
+                code: codes::NOT_ADMITTED,
+                message: "the end user is revoked".into(),
+                reason: "end_user_revoked",
+                retry_after_seconds: None,
+            },
+            AccountingStoreError::AdmissionConstraintsRequired => CallRefusal {
+                code: codes::NOT_ADMITTED,
+                message: "this service account requires admission constraints; MCP cannot start new calls in that mode".into(),
+                reason: "admission_constraints_required",
+                retry_after_seconds: None,
+            },
             AccountingStoreError::EndUserNotRegistered => CallRefusal {
                 code: codes::NOT_ADMITTED,
                 message: "the end user is not registered".into(),

@@ -16,6 +16,82 @@ use uuid::Uuid;
 
 /// The request header naming the end user.
 pub const END_USER_HEADER: &str = "gateway-end-user";
+pub const END_USER_VERSION_HEADER: &str = "gateway-end-user-version";
+pub const ADMISSION_DEADLINE_HEADER: &str = "gateway-admission-deadline";
+/// Maximum permitted future deadline at the database admission decision.
+pub const MAX_ADMISSION_WINDOW_MS: i64 = 10_000;
+pub const MAX_ADMISSION_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// A new reservation must observe this exact user version before this UTC
+/// epoch-millisecond deadline. These are not a reusable spending reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EndUserAdmissionConstraints {
+    pub expected_version: i64,
+    pub deadline_ms: i64,
+}
+
+#[cfg(test)]
+mod admission_constraint_tests {
+    use super::*;
+    #[test]
+    fn only_canonical_safe_positive_integers_are_accepted() {
+        assert_eq!(
+            EndUserAdmissionConstraints::parse("1", "9007199254740991"),
+            Some(EndUserAdmissionConstraints {
+                expected_version: 1,
+                deadline_ms: MAX_ADMISSION_INTEGER
+            })
+        );
+        for invalid in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            "1.0",
+            "1e3",
+            " 1",
+            "1 ",
+            "9007199254740992",
+            "99999999999999999",
+        ] {
+            assert!(EndUserAdmissionConstraints::parse(invalid, "1").is_none());
+            assert!(EndUserAdmissionConstraints::parse("1", invalid).is_none());
+        }
+    }
+    #[test]
+    fn absent_constraints_preserve_the_historical_settings_digest_shape() {
+        let input: EndUserSettingsInput =
+            serde_json::from_value(serde_json::json!({"currency":"USD"})).unwrap();
+        assert!(!input.admission_constraints_required);
+        assert_eq!(
+            serde_json::to_value(input).unwrap(),
+            serde_json::json!({"requirement":"optional","currency":"USD","default_plan":null})
+        );
+    }
+}
+impl EndUserAdmissionConstraints {
+    /// Canonical positive decimals only; avoid rounding or alternate spellings
+    /// in request fingerprints and across JavaScript/Rust clients.
+    pub fn parse(version: &str, deadline: &str) -> Option<Self> {
+        let integer = |raw: &str| -> Option<i64> {
+            if raw.is_empty()
+                || raw.starts_with('0')
+                || raw.len() > 16
+                || !raw.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            raw.parse()
+                .ok()
+                .filter(|value| *value > 0 && *value <= MAX_ADMISSION_INTEGER)
+        };
+        Some(Self {
+            expected_version: integer(version)?,
+            deadline_ms: integer(deadline)?,
+        })
+    }
+}
 
 /// The longest end-user ID, in bytes.
 pub const MAX_END_USER_ID_BYTES: usize = 256;
@@ -496,11 +572,17 @@ pub enum EndUserInputError {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndUserSettingsInput {
+    // Keep historical admin mutation request digests unchanged when disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub admission_constraints_required: bool,
     #[serde(default)]
     pub requirement: EndUserRequirement,
     pub currency: String,
     #[serde(default)]
     pub default_plan: Option<String>,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl EndUserSettingsInput {
@@ -574,6 +656,10 @@ impl PlanInput {
 #[serde(deny_unknown_fields)]
 pub struct EndUserInput {
     pub plan: Option<String>,
+    /// Monotonic: true permanently denies new admissions. False/omitted never
+    /// reactivates an account; retained credit and usage records are unchanged.
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -644,6 +730,9 @@ fn valid_reference(reference: &str) -> bool {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EndUserSettingsView {
+    // Responses recorded before admission constraints still replay.
+    #[serde(default)]
+    pub admission_constraints_required: bool,
     pub service_account_id: Uuid,
     pub requirement: EndUserRequirement,
     pub currency: String,
@@ -690,6 +779,9 @@ pub struct PlanView {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EndUserView {
+    /// Retained tombstone; old recorded mutation snapshots omit this field.
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
     /// The app's ID, as sent.
     pub id: String,
     pub plan: Option<String>,
@@ -1001,6 +1093,7 @@ mod tests {
         assert!(grant(1, Some(now)).expired(now));
         assert!(!grant(1, None).expired(now));
         let settings = EndUserSettingsInput {
+            admission_constraints_required: false,
             requirement: EndUserRequirement::Required,
             currency: "usd".into(),
             default_plan: None,

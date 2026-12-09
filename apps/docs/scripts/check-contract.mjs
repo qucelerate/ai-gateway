@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process';
 import SwaggerParser from '@apidevtools/swagger-parser';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
+import { publishedInferenceVersions, inferenceReferenceErrors } from './inference-versions.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname;
 const SPEC_PATH = join(ROOT, 'public/openapi/inference-v1.json');
@@ -45,10 +46,14 @@ for (const name of Object.keys(raw.components.schemas)) {
 const resolve = node => (node?.$ref ? resolve(node.$ref.split('/').slice(1).reduce((at, key) => at[key], raw)) : node);
 const errorsOf = validate => ajv.errorsText(validate.errors, { dataVar: 'example' });
 
-// The version the published paths carry.
-const versions = new Set(Object.keys(raw.paths).map(path => /^\/api\/inference\/(v\d+)\//.exec(path)?.[1]).filter(Boolean));
-if (versions.size !== 1) fail('public/openapi/inference-v1.json', `paths carry versions ${[...versions].join(', ') || 'none'}, expected one`);
-const [VERSION] = versions;
+// A mixed-version contract retains exact path, operation and schema checks.
+let versions = new Set();
+try {
+  versions = publishedInferenceVersions(raw.paths);
+} catch (error) {
+  fail('public/openapi/inference-v1.json', error.message);
+}
+const VERSION = [...versions].join(', ');
 
 const pages = execFileSync('git', ['ls-files', '*.md'], { cwd: ROOT, encoding: 'utf8' })
   .split('\n')
@@ -60,11 +65,9 @@ for (const page of pages) {
 
   // Versioned references: the inference prefix and the OpenAPI artifact.
   lines.forEach((line, index) => {
-    for (const match of line.matchAll(/\/api\/inference\/(v\d+)\b/g)) {
-      if (match[1] !== VERSION) fail(`${page}:${index + 1}`, `names /api/inference/${match[1]}, but the published contract is ${VERSION}`);
-    }
-    for (const match of line.matchAll(/\/openapi\/([\w.-]+\.json)/g)) {
-      if (!existsSync(join(ROOT, 'public/openapi', match[1]))) fail(`${page}:${index + 1}`, `links /openapi/${match[1]}, which is not published`);
+    for (const error of inferenceReferenceErrors(line, versions,
+      name => existsSync(join(ROOT, 'public/openapi', name)))) {
+      fail(`${page}:${index + 1}`, error);
     }
   });
 

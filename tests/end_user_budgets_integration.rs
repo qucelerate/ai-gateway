@@ -50,7 +50,10 @@ async fn pool() -> Option<PgPool> {
 
 /// Uses 1 input and 1 output token: each request reserves 5 (1 input
 /// counted, 4 output) at a price of 1 per token and settles at 2.
-struct TwoTokenProvider;
+#[derive(Default)]
+struct TwoTokenProvider {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
 
 #[async_trait::async_trait]
 impl InferenceProviderAdapter for TwoTokenProvider {
@@ -67,6 +70,7 @@ impl InferenceProviderAdapter for TwoTokenProvider {
         _: InferenceContext,
         _: ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Hold the reservation a moment, so concurrent requests overlap.
         tokio::time::sleep(StdDuration::from_millis(20)).await;
         let usage = Usage::complete(
@@ -106,10 +110,732 @@ impl InferenceProviderAdapter for TwoTokenProvider {
 
 struct App {
     pool: PgPool,
+    generations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     service: AccountingService,
     identity: VerifiedIdentity,
     organization: Uuid,
     service_account: Uuid,
+}
+
+async fn constrained_user(app: &App, name: &str) -> (Uuid, VerifiedIdentity) {
+    app.settings("required").await;
+    let plan = app.plan("constrained", 1000).await;
+    let user = app.user(name, Some(plan)).await;
+    sqlx::query("INSERT INTO gateway.admin_resource_version (organization_id, resource_type, resource_id) VALUES ($1, 'end_user', $2)")
+        .bind(app.organization).bind(user).execute(&app.pool).await.unwrap();
+    sqlx::query("UPDATE gateway.end_user_setting SET admission_constraints_required=true WHERE service_account_id=$1")
+        .bind(app.service_account).execute(&app.pool).await.unwrap();
+    let mut identity = app.as_user(Some(name));
+    identity.admission_constraints = Some(gateway::domain::end_user::EndUserAdmissionConstraints {
+        expected_version: 1,
+        deadline_ms: (Utc::now() + Duration::seconds(8)).timestamp_millis(),
+    });
+    (user, identity)
+}
+async fn bound_chat(
+    app: &App,
+    identity: &VerifiedIdentity,
+    key: &str,
+) -> Result<(), AccountingServiceError> {
+    app.service
+        .chat(
+            identity,
+            context(),
+            request(),
+            AccountedChatRequest::new(key),
+        )
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn constrained_new_admissions_fail_closed_and_exact_accepted_replay_is_not_readmitted() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (user, identity) = constrained_user(&app, "constrained-owner").await;
+    assert!(matches!(
+        app.chat(Some("constrained-owner")).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionConstraintsRequired
+        ))
+    ));
+    assert!(matches!(
+        app.chat(None).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionConstraintsRequired
+        ))
+    ));
+    for (version, deadline, expired) in [
+        (2, Utc::now().timestamp_millis() + 8000, false),
+        (1, 1, true),
+        (1, Utc::now().timestamp_millis() + 60000, true),
+    ] {
+        let mut invalid = identity.clone();
+        invalid.admission_constraints =
+            Some(gateway::domain::end_user::EndUserAdmissionConstraints {
+                expected_version: version,
+                deadline_ms: deadline,
+            });
+        let error = bound_chat(&app, &invalid, &Uuid::new_v4().to_string())
+            .await
+            .unwrap_err();
+        assert!(if expired {
+            matches!(
+                error,
+                AccountingServiceError::Store(AccountingStoreError::AdmissionDeadlineExpired)
+            )
+        } else {
+            matches!(
+                error,
+                AccountingServiceError::Store(AccountingStoreError::EndUserVersionConflict)
+            )
+        });
+    }
+    assert_eq!(app.service_account_consumed().await, 0);
+    let key = Uuid::new_v4().to_string();
+    bound_chat(&app, &identity, &key).await.unwrap();
+    assert_eq!(app.allowance(user).await.0, 2);
+    let mut changed = identity.clone();
+    changed.admission_constraints.as_mut().unwrap().deadline_ms += 1;
+    assert!(matches!(
+        bound_chat(&app, &changed, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::IdempotencyConflict
+        ))
+    ));
+    sqlx::query("UPDATE gateway.end_user SET revoked_at=CURRENT_TIMESTAMP WHERE id=$1")
+        .bind(user)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    // Existing terminal reservations stay terminal, rather than being checked as
+    // a new admission or invoking the provider/charging again after revocation.
+    assert!(matches!(
+        bound_chat(&app, &identity, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::NotClaimable
+        ))
+    ));
+    assert_eq!(app.allowance(user).await.0, 2);
+    assert!(matches!(
+        bound_chat(&app, &identity, &Uuid::new_v4().to_string()).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn admission_version_is_checked_after_waiting_for_the_user_lock() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (user, identity) = constrained_user(&app, "version-waiter").await;
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM gateway.end_user WHERE id=$1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let key = Uuid::new_v4().to_string();
+    let waiting = bound_chat(&app, &identity, &key);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(StdDuration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE gateway.admin_resource_version SET version=2 WHERE organization_id=$1 AND resource_type='end_user' AND resource_id=$2")
+        .bind(app.organization).bind(user).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        waiting.await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserVersionConflict
+        ))
+    ));
+    assert_eq!(app.service_account_consumed().await, 0);
+}
+
+#[tokio::test]
+async fn admission_deadline_uses_database_clock_after_user_lock_waits() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (user, mut identity) = constrained_user(&app, "deadline-waiter").await;
+    identity.admission_constraints.as_mut().unwrap().deadline_ms =
+        Utc::now().timestamp_millis() + 200;
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM gateway.end_user WHERE id=$1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let key = Uuid::new_v4().to_string();
+    let waiting = bound_chat(&app, &identity, &key);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(StdDuration::from_millis(350), &mut waiting)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        waiting.await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionDeadlineExpired
+        ))
+    ));
+    assert_eq!(app.service_account_consumed().await, 0);
+}
+
+#[tokio::test]
+async fn expiry_at_the_final_reservation_decision_rolls_back_all_holds() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, mut identity) = constrained_user(&app, "late-insert").await;
+    let capacity_before: i64 =
+        sqlx::query_scalar("SELECT receipts FROM gateway.admission_receipt_global_capacity")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    sqlx::raw_sql(&format!("CREATE FUNCTION gateway.test_admission_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.organization_id='{}'::uuid THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$; CREATE TRIGGER test_admission_delay BEFORE INSERT ON gateway.accounting_reservation FOR EACH ROW EXECUTE FUNCTION gateway.test_admission_delay();", app.organization)).execute(&app.pool).await.unwrap();
+    identity.admission_constraints.as_mut().unwrap().deadline_ms =
+        Utc::now().timestamp_millis() + 200;
+    let result = bound_chat(&app, &identity, &Uuid::new_v4().to_string()).await;
+    sqlx::raw_sql("DROP TRIGGER test_admission_delay ON gateway.accounting_reservation; DROP FUNCTION gateway.test_admission_delay();").execute(&app.pool).await.unwrap();
+    assert!(matches!(
+        result,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionDeadlineExpired
+        ))
+    ));
+    let reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(reservations, 0);
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.end_user_admission_receipt WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, 0);
+    let capacity_after: i64 =
+        sqlx::query_scalar("SELECT receipts FROM gateway.admission_receipt_global_capacity")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(capacity_after, capacity_before);
+    let org_capacity: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.admission_receipt_org_capacity WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(org_capacity, 0);
+    assert_eq!(app.service_account_consumed().await, 0);
+}
+
+#[tokio::test]
+async fn expired_exact_accepted_key_keeps_its_original_idempotency_outcome() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, mut identity) = constrained_user(&app, "replay-owner").await;
+    identity.admission_constraints.as_mut().unwrap().deadline_ms =
+        Utc::now().timestamp_millis() + 300;
+    let key = Uuid::new_v4().to_string();
+    bound_chat(&app, &identity, &key).await.unwrap();
+    tokio::time::sleep(StdDuration::from_millis(350)).await;
+    assert!(matches!(
+        bound_chat(&app, &identity, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::NotClaimable
+        ))
+    ));
+    assert_eq!(app.service_account_consumed().await, 2);
+}
+
+#[tokio::test]
+async fn required_constraints_cover_unpriced_mcp_calls_and_missing_settings_do_not_ignore_supplied_bindings()
+ {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    constrained_user(&app, "unpriced-owner").await;
+    let refused = app
+        .service
+        .hold_mcp_call(
+            &app.as_user(Some("unpriced-owner")),
+            Uuid::new_v4(),
+            "local",
+            "tool",
+            &gateway::domain::mcp_policy::CallPrice {
+                currency: "USD".into(),
+                minor: 0,
+            },
+            "unpriced",
+            StdDuration::from_secs(30),
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionConstraintsRequired
+        ))
+    ));
+    assert_eq!(app.service_account_consumed().await, 0);
+    let Some(bare) = self::app(1000).await else {
+        return;
+    };
+    let mut identity = bare.as_user(Some("unregistered"));
+    identity.admission_constraints = Some(gateway::domain::end_user::EndUserAdmissionConstraints {
+        expected_version: 1,
+        deadline_ms: Utc::now().timestamp_millis() + 8000,
+    });
+    assert!(matches!(
+        bound_chat(&bare, &identity, &Uuid::new_v4().to_string()).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserVersionConflict
+        ))
+    ));
+    let users: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM gateway.end_user WHERE service_account_id=$1")
+            .bind(bare.service_account)
+            .fetch_one(&bare.pool)
+            .await
+            .unwrap();
+    assert_eq!(users, 0);
+}
+
+fn capacity_owner_fixture() {
+    let url = url::Url::parse(&env::var("GATEWAY_TEST_DATABASE_URL").unwrap()).unwrap();
+    let owned = (url.port() == Some(55462)
+        && url.path() == "/gateway_admission_receipts_test"
+        && url.username() == "gateway_admission_app")
+        || (url.port() == Some(55432)
+            && url.path() == "/gateway"
+            && url.username() == "gateway_app");
+    assert!(
+        matches!(url.scheme(), "postgres" | "postgresql")
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+            && owned
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "explicit_owned_capacity_fixture_required"
+    );
+}
+async fn capacity_fixture(app: &App, seed: Option<(i64, Option<(Uuid, i64)>)>) {
+    capacity_owner_fixture();
+    let mut tx = app.pool.begin().await.unwrap();
+    // Explicit disposable table-owner DDL; failure restores guards by rollback.
+    sqlx::raw_sql("ALTER TABLE gateway.admission_receipt_global_capacity DISABLE TRIGGER admission_receipt_global_capacity_guard; ALTER TABLE gateway.admission_receipt_org_capacity DISABLE TRIGGER admission_receipt_org_capacity_guard;").execute(&mut *tx).await.unwrap();
+    if let Some((global, org)) = seed {
+        sqlx::query("UPDATE gateway.admission_receipt_global_capacity SET receipts=$1")
+            .bind(global)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        if let Some((id, count)) = org {
+            sqlx::query("INSERT INTO gateway.admission_receipt_org_capacity VALUES ($1,$2) ON CONFLICT (organization_id) DO UPDATE SET receipts=EXCLUDED.receipts").bind(id).bind(count).execute(&mut *tx).await.unwrap();
+        }
+    } else {
+        // Restore counters from the retained receipts, never delete evidence.
+        sqlx::raw_sql("INSERT INTO gateway.admission_receipt_global_capacity SELECT TRUE,count(*) FROM gateway.end_user_admission_receipt ON CONFLICT(singleton) DO UPDATE SET receipts=EXCLUDED.receipts; DELETE FROM gateway.admission_receipt_org_capacity; INSERT INTO gateway.admission_receipt_org_capacity SELECT organization_id,count(*) FROM gateway.end_user_admission_receipt GROUP BY organization_id;").execute(&mut *tx).await.unwrap();
+    }
+    sqlx::raw_sql("ALTER TABLE gateway.admission_receipt_global_capacity ENABLE TRIGGER admission_receipt_global_capacity_guard; ALTER TABLE gateway.admission_receipt_org_capacity ENABLE TRIGGER admission_receipt_org_capacity_guard;").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+async fn receipt_count(app: &App) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.end_user_admission_receipt WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap()
+}
+async fn assert_capacity_refused_without_work(app: &App, identity: &VerifiedIdentity) {
+    let key = Uuid::new_v4().to_string();
+    assert!(matches!(
+        bound_chat(app, identity, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionReceiptCapacity
+        ))
+    ));
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(app.service_account_consumed().await, 0);
+    let held:i64=sqlx::query_scalar("SELECT COALESCE(sum(reserved_minor),0)::bigint FROM gateway.quota_bucket WHERE organization_id=$1").bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(held, 0);
+    assert_eq!(receipt_count(app).await, 0);
+}
+
+#[tokio::test]
+async fn receipt_capacity_refuses_new_admission_but_preserves_exact_existing_replay() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-replay").await;
+    let key = Uuid::new_v4().to_string();
+    bound_chat(&app, &identity, &key).await.unwrap();
+    let Some(other) = self::app(1000).await else {
+        return;
+    };
+    let (_, other_identity) = constrained_user(&other, "capacity-new").await;
+    capacity_fixture(&app, Some((100000, None))).await;
+    assert!(matches!(
+        bound_chat(&app, &identity, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::NotClaimable
+        ))
+    ));
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_capacity_refused_without_work(&other, &other_identity).await;
+    let orgs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.admission_receipt_org_capacity WHERE organization_id=$1",
+    )
+    .bind(other.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(orgs, 0);
+    capacity_fixture(&app, None).await;
+}
+
+#[tokio::test]
+async fn receipt_capacity_serializes_competing_admissions_at_the_last_global_slot() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-race-a").await;
+    let Some(other) = self::app(1000).await else {
+        return;
+    };
+    let (_, other_identity) = constrained_user(&other, "capacity-race-b").await;
+    capacity_fixture(&app, Some((99999, None))).await;
+    let akey = Uuid::new_v4().to_string();
+    let bkey = Uuid::new_v4().to_string();
+    let (a, b) = tokio::join!(
+        bound_chat(&app, &identity, &akey),
+        bound_chat(&other, &other_identity, &bkey)
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let error = if a.is_err() {
+        a.unwrap_err()
+    } else {
+        b.unwrap_err()
+    };
+    assert!(matches!(
+        error,
+        AccountingServiceError::Store(AccountingStoreError::AdmissionReceiptCapacity)
+    ));
+    assert_eq!(receipt_count(&app).await + receipt_count(&other).await, 1);
+    assert_eq!(
+        app.generations.load(std::sync::atomic::Ordering::SeqCst)
+            + other.generations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let total: i64 =
+        sqlx::query_scalar("SELECT receipts FROM gateway.admission_receipt_global_capacity")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(total, 100000);
+    capacity_fixture(&app, None).await;
+}
+
+#[tokio::test]
+async fn receipt_per_organization_cap_does_not_exhaust_another_organizations_capacity() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-limited").await;
+    let Some(other) = self::app(1000).await else {
+        return;
+    };
+    let (_, other_identity) = constrained_user(&other, "capacity-independent").await;
+    capacity_fixture(&app, Some((10000, Some((app.organization, 10000))))).await;
+    assert_capacity_refused_without_work(&app, &identity).await;
+    bound_chat(&other, &other_identity, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    assert_eq!(receipt_count(&other).await, 1);
+    capacity_fixture(&app, None).await;
+}
+
+#[tokio::test]
+async fn missing_and_inconsistent_receipt_counters_fail_closed_without_provider_work() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-corruption").await;
+    capacity_owner_fixture();
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::raw_sql("ALTER TABLE gateway.admission_receipt_global_capacity DISABLE TRIGGER admission_receipt_global_capacity_guard; DELETE FROM gateway.admission_receipt_global_capacity; ALTER TABLE gateway.admission_receipt_global_capacity ENABLE TRIGGER admission_receipt_global_capacity_guard;").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let error = bound_chat(&app, &identity, &Uuid::new_v4().to_string())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AccountingServiceError::Store(AccountingStoreError::Database(_))
+    ));
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(app.service_account_consumed().await, 0);
+    assert_eq!(receipt_count(&app).await, 0);
+    capacity_fixture(&app, None).await;
+    capacity_fixture(&app, Some((0, Some((app.organization, 1))))).await;
+    assert!(matches!(
+        bound_chat(&app, &identity, &Uuid::new_v4().to_string()).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::Database(_)
+        ))
+    ));
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    capacity_fixture(&app, None).await;
+    bound_chat(&app, &identity, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::raw_sql("ALTER TABLE gateway.admission_receipt_org_capacity DISABLE TRIGGER admission_receipt_org_capacity_guard;").execute(&mut *tx).await.unwrap();
+    sqlx::query("DELETE FROM gateway.admission_receipt_org_capacity WHERE organization_id=$1")
+        .bind(app.organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::raw_sql("ALTER TABLE gateway.admission_receipt_org_capacity ENABLE TRIGGER admission_receipt_org_capacity_guard;").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        bound_chat(&app, &identity, &Uuid::new_v4().to_string()).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::Database(_)
+        ))
+    ));
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(receipt_count(&app).await, 1);
+    capacity_fixture(&app, None).await;
+}
+
+#[tokio::test]
+async fn private_receipt_counters_reject_direct_mutation_or_truncation() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-guard").await;
+    bound_chat(&app, &identity, &Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE gateway.admission_receipt_global_capacity SET receipts=receipts+1",
+        "DELETE FROM gateway.admission_receipt_global_capacity",
+        "TRUNCATE gateway.admission_receipt_global_capacity",
+        "UPDATE gateway.admission_receipt_org_capacity SET receipts=receipts+1",
+        "DELETE FROM gateway.admission_receipt_org_capacity",
+        "TRUNCATE gateway.admission_receipt_org_capacity",
+    ] {
+        assert!(sqlx::query(sql).execute(&app.pool).await.is_err(), "{sql}");
+    }
+}
+
+// Accepted receipts are independent of retention's financial/trace graph.
+async fn purge_receipt_test_accounting(app: &App) {
+    sqlx::query("INSERT INTO gateway.organization_retention_policy (organization_id,id,trace_days,usage_days) VALUES ($1,$2,7,30)")
+        .bind(app.organization).bind(Uuid::new_v4()).execute(&app.pool).await.unwrap();
+    let purged = gateway::persistence::retention::RetentionStore::new(app.pool.clone())
+        .purge(
+            gateway::domain::retention::RetentionKind::Usage,
+            app.organization,
+            Utc::now() + Duration::days(31),
+            100,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(purged.reservations, 1);
+}
+
+#[tokio::test]
+async fn durable_accepted_receipt_survives_real_retention_and_blocks_key_reuse() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (user, identity) = constrained_user(&app, "receipt-owner").await;
+    let key = Uuid::new_v4().to_string();
+    bound_chat(&app, &identity, &key).await.unwrap();
+    let receipt: (Uuid,Uuid,i64,i64,Vec<u8>) = sqlx::query_as("SELECT reservation_id,end_user_id,expected_version,deadline_ms,request_fingerprint FROM gateway.end_user_admission_receipt WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3")
+        .bind(app.organization).bind(app.service_account).bind(&key).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(receipt.1, user);
+    assert_eq!(receipt.2, 1);
+    assert_eq!(
+        receipt.3,
+        identity.admission_constraints.unwrap().deadline_ms
+    );
+    assert_eq!(receipt.4.len(), 32);
+    purge_receipt_test_accounting(&app).await;
+    assert!(
+        AccountingStore::new(app.pool.clone())
+            .find_reservation(
+                app.identity.organization_id,
+                gateway::domain::accounting::ReservationId(receipt.0)
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        bound_chat(&app, &identity, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionReceiptRetained
+        ))
+    ));
+    let mut changed = identity.clone();
+    changed.admission_constraints.as_mut().unwrap().deadline_ms += 1;
+    assert!(matches!(
+        bound_chat(&app, &changed, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::IdempotencyConflict
+        ))
+    ));
+    let mut dropped = identity.clone();
+    dropped.admission_constraints = None;
+    assert!(matches!(
+        bound_chat(&app, &dropped, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::IdempotencyConflict
+        ))
+    ));
+    let mut other = identity.clone();
+    other.end_user = Some("another-user".into());
+    assert!(matches!(
+        bound_chat(&app, &other, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::IdempotencyConflict
+        ))
+    ));
+    let mut rotated = identity.clone();
+    rotated.api_key_id = Some(Uuid::new_v4().into());
+    assert!(matches!(
+        bound_chat(&app, &rotated, &key).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::AdmissionReceiptRetained
+        ))
+    ));
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.end_user_admission_receipt WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let reservations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, 1);
+    assert_eq!(reservations, 0);
+}
+
+#[tokio::test]
+async fn admission_receipt_is_append_only_even_for_retention_and_cannot_be_truncated() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "immutable-receipt").await;
+    let key = Uuid::new_v4().to_string();
+    bound_chat(&app, &identity, &key).await.unwrap();
+    assert!(sqlx::query("UPDATE gateway.end_user_admission_receipt SET deadline_ms=deadline_ms+1 WHERE organization_id=$1").bind(app.organization).execute(&app.pool).await.is_err());
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL gateway.retention_purge = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("DELETE FROM gateway.end_user_admission_receipt WHERE organization_id=$1")
+            .bind(app.organization)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    assert!(
+        sqlx::query("TRUNCATE gateway.end_user_admission_receipt")
+            .execute(&app.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("TRUNCATE gateway.end_user_admission_receipt CASCADE")
+            .execute(&app.pool)
+            .await
+            .is_err()
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.end_user_admission_receipt WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn concurrent_exact_constrained_admission_records_one_receipt_and_one_charge() {
+    let _guard = database_guard();
+    let Some(app) = app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "concurrent-receipt").await;
+    let key = Uuid::new_v4().to_string();
+    let (a, b) = tokio::join!(
+        bound_chat(&app, &identity, &key),
+        bound_chat(&app, &identity, &key)
+    );
+    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let error = if a.is_err() {
+        a.unwrap_err()
+    } else {
+        b.unwrap_err()
+    };
+    assert!(matches!(
+        error,
+        AccountingServiceError::AlreadyClaimed
+            | AccountingServiceError::Store(AccountingStoreError::NotClaimable)
+    ));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.end_user_admission_receipt WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(app.service_account_consumed().await, 2);
 }
 
 impl App {
@@ -332,10 +1058,17 @@ async fn app(budget: i64) -> Option<App> {
     )
     .unwrap()
     .with_chat_input_count_mode(gateway::domain::catalog::ChatInputCountMode::ProviderApiExact);
+    let generations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Some(App {
         pool,
-        service: AccountingService::new(store, std::sync::Arc::new(TwoTokenProvider), policy),
+        generations: generations.clone(),
+        service: AccountingService::new(
+            store,
+            std::sync::Arc::new(TwoTokenProvider { calls: generations }),
+            policy,
+        ),
         identity: VerifiedIdentity {
+            admission_constraints: None,
             organization_id: org.id,
             service_account_id: account.id,
             team_id: None,
@@ -605,4 +1338,88 @@ async fn concurrent_requests_of_one_user_never_overspend_their_credits() {
     assert!(served >= 1);
     // The allowance of a credits-only plan is never spent.
     assert_eq!(app.allowance(gina).await.0, 0);
+}
+
+#[tokio::test]
+async fn revoked_users_cannot_spend_retained_credits_even_without_budget_settings() {
+    let _guard = database_guard();
+    let Some(app) = app(1_000).await else {
+        return;
+    };
+    app.settings("optional").await;
+    let plan = app.plan("zero", 0).await;
+    let user = app.user("revoked-credit-owner", Some(plan)).await;
+    let grant = app.grant(user, 50, None).await;
+    app.chat(Some("revoked-credit-owner")).await.unwrap();
+    assert_eq!(app.credit(grant).await, (2, 0));
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM gateway.end_user WHERE id=$1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let pending_chat = app.chat(Some("revoked-credit-owner"));
+    tokio::pin!(pending_chat);
+    assert!(
+        tokio::time::timeout(StdDuration::from_millis(50), &mut pending_chat)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE gateway.end_user SET revoked_at=CURRENT_TIMESTAMP WHERE id=$1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        pending_chat.await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+    assert_eq!(app.credit(grant).await, (2, 0));
+    assert_eq!(app.service_account_consumed().await, 2);
+    let free_policy = AccountingPolicy::new(
+        1024,
+        std::num::NonZeroU32::new(4).unwrap(),
+        StdDuration::from_secs(60),
+        PriceSnapshot::new(0, 0, 0).unwrap(),
+        Currency::new("CRD").unwrap(),
+        [7; 32],
+    )
+    .unwrap()
+    .with_chat_input_count_mode(gateway::domain::catalog::ChatInputCountMode::ProviderApiExact);
+    let free_service = AccountingService::new(
+        AccountingStore::new(app.pool.clone()),
+        std::sync::Arc::new(TwoTokenProvider::default()),
+        free_policy,
+    );
+    assert!(matches!(
+        free_service
+            .chat(
+                &app.as_user(Some("revoked-credit-owner")),
+                context(),
+                request(),
+                AccountedChatRequest::new(Uuid::new_v4().to_string())
+            )
+            .await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+    let without_settings = self::app(1_000).await.unwrap();
+    let unseen = without_settings.user("revoked-no-settings", None).await;
+    sqlx::query("UPDATE gateway.end_user SET revoked_at=CURRENT_TIMESTAMP WHERE id=$1")
+        .bind(unseen)
+        .execute(&without_settings.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        without_settings.chat(Some("revoked-no-settings")).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+    assert_eq!(app.credit(grant).await, (2, 0));
+    assert_eq!(app.service_account_consumed().await, 2);
 }

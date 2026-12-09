@@ -2291,6 +2291,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         .accounting()
         .hold_mcp_call(
             &gateway::domain::identity::VerifiedIdentity {
+                admission_constraints: None,
                 organization_id: org,
                 service_account_id: named,
                 team_id: None,
@@ -2345,6 +2346,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
     // finished unsent (clearing `sent_at`) before the release, and when the
     // process stops before releasing, the worker does.
     let identity = gateway::domain::identity::VerifiedIdentity {
+        admission_constraints: None,
         organization_id: org,
         service_account_id: named,
         team_id: None,
@@ -2391,6 +2393,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
     .await
     .unwrap();
     let euro_user = gateway::domain::identity::VerifiedIdentity {
+        admission_constraints: None,
         organization_id: org,
         service_account_id: euro,
         team_id: None,

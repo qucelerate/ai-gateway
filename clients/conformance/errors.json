@@ -191,6 +191,20 @@
       "description": "The gateway could not check the credential."
     },
     {
+      "code": "identity_request_invalid",
+      "status": 400,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The zero-inference identity endpoint does not accept query parameters."
+    },
+    {
+      "code": "identity_unavailable",
+      "status": 503,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The zero-inference key identity metadata is unavailable, for example because the stable deployment issuer is unconfigured."
+    },
+    {
       "code": "provider_rate_limited",
       "status": 429,
       "reserved": true,
@@ -296,6 +310,13 @@
       "description": "The end user has no plan and the service account has no default plan; the app assigns one first."
     },
     {
+      "code": "end_user_revoked",
+      "status": 403,
+      "reserved": false,
+      "retry": "fix",
+      "description": "This service account permanently revoked the end-user ID. No new allowance or credit reservation was admitted. Plan changes cannot reactivate it; do not automatically retry."
+    },
+    {
       "code": "routing_policy_denied",
       "status": 403,
       "reserved": false,
@@ -358,7 +379,6 @@
       "retry": "fix",
       "description": "The request asks for a reasoning_effort that not every deployment the model alias routes to is set to take."
     },
-
     {
       "code": "browser_credential_refused",
       "status": 403,
@@ -470,6 +490,41 @@
       "reserved": false,
       "retry": "none",
       "description": "The MCP server's access policy names neither the API key's service account nor its team, so the key may not use the server. An administrator grants it in the server's policy."
+    },
+    {
+      "code": "admission_constraints_invalid",
+      "status": 400,
+      "reserved": false,
+      "retry": "none",
+      "description": "Paired canonical admission constraints and an explicit Gateway-End-User are required."
+    },
+    {
+      "code": "admission_constraints_required",
+      "status": 403,
+      "reserved": false,
+      "retry": "none",
+      "description": "The service account requires constraints for every new end-user admission."
+    },
+    {
+      "code": "admission_constraints_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "none",
+      "description": "The operation cannot carry admission constraints; no new admission is allowed."
+    },
+    {
+      "code": "end_user_version_conflict",
+      "status": 409,
+      "reserved": false,
+      "retry": "none",
+      "description": "The locked end-user version no longer matches the admission binding."
+    },
+    {
+      "code": "admission_deadline_expired",
+      "status": 409,
+      "reserved": false,
+      "retry": "none",
+      "description": "The database-clock admission deadline expired or is over ten seconds in the future."
     }
   ]
 }

@@ -289,7 +289,7 @@ pub fn partition(scope: CacheScope, identity: &VerifiedIdentity) -> String {
 /// the database alone confirms no guessed prompt.
 pub fn derive_key(fingerprint_key: &[u8; 32]) -> [u8; 32] {
     let hkdf = hkdf::Hkdf::<Sha256>::new(None, fingerprint_key);
-    let mut key = [0_u8; 32];
+    let mut key = <[u8; 32]>::default();
     hkdf.expand(KEY_INFO, &mut key)
         .expect("HKDF-SHA256 supports a 32-byte output");
     key
@@ -694,6 +694,7 @@ mod tests {
 
     fn identity(end_user: Option<&str>) -> VerifiedIdentity {
         VerifiedIdentity {
+            admission_constraints: None,
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId(Uuid::new_v4()),
             team_id: Some(TeamId(Uuid::new_v4())),

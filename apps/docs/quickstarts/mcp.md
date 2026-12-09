@@ -159,6 +159,7 @@ To record which of your app's users a call was for, send `Gateway-End-User` as o
   | `-32053` | `rate_limited`, `concurrency_limited` | Over the tool's limits in the server's policy, or the organization's or end user's rate limits. `data.retry_after_seconds` says when to try again. |
   | `-32054` | `budget_exceeded` | No budget covering the key can pay the call's price. |
   | `-32054` | `end_user_not_registered` | The end user has no plan, and the service account no default. |
+  | `-32054` | `end_user_revoked` | The app revoked this end-user ID; new calls are not admitted. |
   | `-32054` | `policy_unreadable` | The server's stored policy no longer reads; an administrator must set it again. |
 
 - **Tools only.** Resources, prompts and completions have no approval of their own yet, so the gateway passes none of them on: `initialize` offers only the server's `tools` (and `logging`), and a request such as `resources/list` or `prompts/get` gets a JSON-RPC error (code `-32601`, `data.reason` `method_not_served`). A method sent as a notification (without an `id`) is refused the same way unless it is one of MCP's own `notifications/*`, since a notification's answer is never seen.

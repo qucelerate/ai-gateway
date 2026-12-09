@@ -117,6 +117,8 @@ pub struct AppState {
     /// The largest inference request body accepted (chat, streams and
     /// embeddings); other routes keep their own, smaller limits.
     inference_max_body_bytes: usize,
+    native_binding_ingress_enabled: bool,
+    inference_identity_issuer: Option<crate::config::InferenceIdentityIssuer>,
     /// The MCP gateway's settings (D-043).
     mcp: Arc<mcp::McpSettings>,
     /// This process's budget leases (`GATEWAY_BUDGET_LEASES`), returned
@@ -233,6 +235,8 @@ impl AppState {
             oidc,
             local_accounts: crate::config::LocalAccountsConfig::default(),
             inference_max_body_bytes: crate::config::DEFAULT_INFERENCE_MAX_BODY_BYTES,
+            native_binding_ingress_enabled: false,
+            inference_identity_issuer: None,
             mcp: Arc::default(),
             budget_leases: None,
             rate_limit_leases: None,
@@ -267,6 +271,30 @@ impl AppState {
 
     pub fn inference_max_body_bytes(&self) -> usize {
         self.inference_max_body_bytes
+    }
+
+    /// Explicit stable deployment identity, independent of instance telemetry.
+    #[doc(hidden)]
+    pub fn with_inference_identity_issuer(
+        mut self,
+        issuer: Option<crate::config::InferenceIdentityIssuer>,
+    ) -> Self {
+        self.inference_identity_issuer = issuer;
+        self
+    }
+
+    pub(crate) fn with_native_binding_ingress(mut self, enabled: bool) -> Self {
+        self.native_binding_ingress_enabled = enabled;
+        self
+    }
+    pub(crate) fn native_binding_ingress_enabled(&self) -> bool {
+        self.native_binding_ingress_enabled
+    }
+
+    pub fn inference_identity_issuer(&self) -> Option<&str> {
+        self.inference_identity_issuer
+            .as_ref()
+            .map(|issuer| issuer.as_str())
     }
 
     /// The MCP gateway's settings; see `GATEWAY_MCP_*`.
@@ -1434,6 +1462,8 @@ pub async fn connect(config: &AppConfig) -> Result<AppState, ApplicationError> {
     .with_config(config_versions)
     .with_local_accounts(config.local_accounts)
     .with_inference_max_body_bytes(config.inference_max_body_bytes)
+    .with_inference_identity_issuer(config.inference_identity_issuer.clone())
+    .with_native_binding_ingress(config.native_binding_ingress_enabled)
     .with_mcp_settings(config.mcp.clone())
     .with_budget_leases(budget_leases)
     .with_rate_limit_leases(rate_limit_leases)

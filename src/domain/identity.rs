@@ -185,6 +185,8 @@ impl std::fmt::Debug for CreatedApiKey {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedIdentity {
+    /// Request-scoped, never populated from a stored/browsable credential.
+    pub admission_constraints: Option<crate::domain::end_user::EndUserAdmissionConstraints>,
     pub organization_id: OrganizationId,
     pub service_account_id: ServiceAccountId,
     pub team_id: Option<TeamId>,

@@ -427,6 +427,12 @@ async fn a_refused_request_fails_over_within_its_reservation() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO gateway.admin_resource_version (organization_id, resource_type, resource_id) SELECT organization_id,'end_user',id FROM gateway.end_user WHERE organization_id=$1 AND external_id='failover-user'")
+        .bind(org.0).execute(&pool).await.unwrap();
+    let constrained_key = Uuid::new_v4().to_string();
+    let admission_deadline = (chrono::Utc::now() + chrono::Duration::seconds(8))
+        .timestamp_millis()
+        .to_string();
     // chat-limited's retry-after is held in this process; a second data
     // plane, which has not seen it, sends the request there first.
     let fresh = serve(gateway::transport::data_plane_router(
@@ -436,8 +442,13 @@ async fn a_refused_request_fails_over_within_its_reservation() {
     let response = client
         .post(format!("{fresh}/api/inference/v1/chat/completions"))
         .bearer_auth(&bearer)
-        .header("idempotency-key", Uuid::new_v4().to_string())
+        .header("idempotency-key", &constrained_key)
         .header("gateway-end-user", "failover-user")
+        .header(gateway::domain::end_user::END_USER_VERSION_HEADER, "1")
+        .header(
+            gateway::domain::end_user::ADMISSION_DEADLINE_HEADER,
+            &admission_deadline,
+        )
         .json(
             &json!({"model": "rated", "messages": [{"role": "user", "content": "hello"}],
                       "max_tokens": 16}),
@@ -457,6 +468,28 @@ async fn a_refused_request_fails_over_within_its_reservation() {
         ),
         ("released", "settled", Some(left.id))
     );
+    // The immutable first receipt is not overwritten by the serving attempt's
+    // different route/fingerprint, and replay still resolves that latest attempt.
+    let receipt:(Uuid,Vec<u8>)=sqlx::query_as("SELECT reservation_id,request_fingerprint FROM gateway.end_user_admission_receipt WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3")
+        .bind(org.0).bind(account).bind(&constrained_key).fetch_one(&pool).await.unwrap();
+    assert_eq!(receipt.0, left.id);
+    let served_fingerprint: Vec<u8> =
+        sqlx::query_scalar("SELECT fingerprint FROM gateway.accounting_reservation WHERE id=$1")
+            .bind(served.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(receipt.1, served_fingerprint);
+    let retry=client.post(format!("{fresh}/api/inference/v1/chat/completions"))
+        .bearer_auth(&bearer).header("idempotency-key",&constrained_key)
+        .header("gateway-end-user","failover-user")
+        .header(gateway::domain::end_user::END_USER_VERSION_HEADER,"1")
+        .header(gateway::domain::end_user::ADMISSION_DEADLINE_HEADER,&admission_deadline)
+        .json(&json!({"model":"rated","messages":[{"role":"user","content":"hello"}],"max_tokens":16}))
+        .send().await.unwrap();
+    let retry_body: Value = retry.json().await.unwrap();
+    assert_eq!(retry_body["code"], "idempotency_terminal", "{retry_body}");
+    assert_eq!(attempts(&pool, org).await.len(), 5);
     let named: Vec<Option<Uuid>> = sqlx::query_scalar(
         "SELECT end_user_id FROM gateway.accounting_reservation WHERE id = ANY($1) ORDER BY attempt",
     )

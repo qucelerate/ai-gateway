@@ -90,6 +90,10 @@ pub fn router(state: AppState) -> Router {
     let http = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route(
+            crate::transport::inference_identity::PATH,
+            get(crate::transport::inference_identity::identity),
+        )
         .route("/api/admin/v1/oidc/start", get(oidc_start))
         .route("/api/admin/v1/invitations/accept", get(invitation_accept))
         .route("/api/admin/v1/oidc/callback", get(oidc_callback))
@@ -158,6 +162,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             crate::transport::inference::CHAT_PATH,
             post(crate::transport::inference::chat).layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::native_stream::PATH,
+            post(crate::transport::native_stream::stream),
         )
         .route(
             crate::transport::inference::STREAM_PATH,
@@ -481,6 +489,10 @@ pub fn data_plane_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route(
+            crate::transport::inference_identity::PATH,
+            get(crate::transport::inference_identity::identity),
+        )
+        .route(
             crate::transport::inference::MODELS_PATH,
             get(crate::transport::inference::models),
         )
@@ -491,6 +503,10 @@ pub fn data_plane_router(state: AppState) -> Router {
         .route(
             crate::transport::inference::CHAT_PATH,
             post(crate::transport::inference::chat).layer(DefaultBodyLimit::max(inference_body)),
+        )
+        .route(
+            crate::transport::native_stream::PATH,
+            post(crate::transport::native_stream::stream),
         )
         .route(
             crate::transport::inference::STREAM_PATH,
@@ -847,7 +863,7 @@ async fn track(request: Request, next: Next) -> Response {
     registry.observe(&HTTP_DURATION, &[&route], started.elapsed());
     let operation = match route.as_str() {
         CHAT_PATH => Some("chat"),
-        STREAM_PATH => Some("chat_stream"),
+        STREAM_PATH | crate::transport::native_stream::PATH => Some("chat_stream"),
         EMBEDDINGS_PATH => Some("embeddings"),
         IMAGE_GENERATIONS_PATH => Some("image_generation"),
         TRANSCRIPTIONS_PATH => Some("transcription"),

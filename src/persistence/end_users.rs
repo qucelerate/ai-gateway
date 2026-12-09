@@ -63,9 +63,279 @@ impl EndUserDraw {
 
 #[derive(FromRow)]
 struct SettingRow {
+    admission_constraints_required: bool,
     requirement: String,
     currency: String,
     default_plan_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod admission_scope_tests {
+    use super::*;
+    use sqlx::Connection;
+
+    #[tokio::test]
+    async fn supplied_constraints_cannot_be_ignored_by_an_organization_only_scope() {
+        let Ok(url) = std::env::var("GATEWAY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let mut conn = PgConnection::connect(&url).await.unwrap();
+        let scope = QuotaScope::organization(uuid::Uuid::new_v4().into());
+        let constraints = Some(end_user::EndUserAdmissionConstraints {
+            expected_version: 1,
+            deadline_ms: Utc::now().timestamp_millis() + 5000,
+        });
+        assert!(matches!(
+            admit(
+                &mut conn,
+                &scope,
+                Some("opaque"),
+                "USD",
+                true,
+                Utc::now(),
+                constraints,
+                true
+            )
+            .await,
+            Err(AccountingStoreError::AdmissionConstraintsRequired)
+        ));
+        assert!(
+            admit(&mut conn, &scope, None, "USD", true, Utc::now(), None, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn first_required_settings_insert_waits_for_an_undecided_unbound_admission() {
+        let Ok(url) = std::env::var("GATEWAY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(6)
+            .connect(&url)
+            .await
+            .unwrap();
+        crate::persistence::migrations::run(&pool).await.unwrap();
+        let identities = crate::persistence::IdentityStore::new(
+            pool.clone(),
+            crate::domain::keys::ApiKeyPepper::from_bytes(b"scope-barrier-test-pepper").unwrap(),
+        );
+        let org = identities
+            .create_organization(
+                &format!("settings-barrier-{}", uuid::Uuid::new_v4().simple()),
+                "Settings barrier",
+            )
+            .await
+            .unwrap();
+        let owner = identities
+            .create_user(org.id, None, None, None, Some("owner"))
+            .await
+            .unwrap();
+        identities
+            .add_organization_membership(
+                org.id,
+                owner.id,
+                crate::domain::identity::MembershipRole::Owner,
+            )
+            .await
+            .unwrap();
+        let account = identities
+            .create_service_account(org.id, owner.id, None, "scope")
+            .await
+            .unwrap();
+        let scope = QuotaScope {
+            organization_id: org.id,
+            team_id: None,
+            service_account_id: Some(account.id),
+            api_key_id: None,
+        };
+        let mut creating = pool.acquire().await.unwrap();
+        EndUserStore::put_end_user(
+            &mut creating,
+            org.id.0,
+            account.id.0,
+            "waiting-user",
+            None,
+            false,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        drop(creating);
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM gateway.end_user WHERE service_account_id=$1 AND external_id='waiting-user' FOR UPDATE").bind(account.id.0).fetch_one(&mut *blocker).await.unwrap();
+        let (decision_send, decision_read) = tokio::sync::oneshot::channel();
+        let (commit_send, commit_read) = tokio::sync::oneshot::channel();
+        let admitting_pool = pool.clone();
+        let admitting = tokio::spawn(async move {
+            let mut tx = admitting_pool.begin().await.unwrap();
+            assert!(
+                admit(
+                    &mut tx,
+                    &scope,
+                    Some("waiting-user"),
+                    "USD",
+                    true,
+                    Utc::now(),
+                    None,
+                    true
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+            decision_send.send(()).unwrap();
+            commit_read.await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        // Observe the real shared scope lock rather than infer it from timing.
+        let mut shared = false;
+        for _ in 0..100 {
+            let probe:bool=sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('gateway/end-user-setting:' || $1::text, 0))")
+                .bind(account.id.0).fetch_one(&pool).await.unwrap();
+            if !probe {
+                shared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(shared);
+        let writing_pool = pool.clone();
+        let org_id = org.id.0;
+        let account_id = account.id.0;
+        let mut writer = tokio::spawn(async move {
+            let mut tx = writing_pool.begin().await.unwrap();
+            let result = EndUserStore::put_settings(
+                &mut tx,
+                org_id,
+                account_id,
+                &EndUserSettingsInput {
+                    admission_constraints_required: true,
+                    requirement: EndUserRequirement::Required,
+                    currency: "USD".into(),
+                    default_plan: None,
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            match result {
+                Written::Created(view) => assert!(view.admission_constraints_required),
+                _ => panic!("first settings write must create"),
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut writer)
+                .await
+                .is_err()
+        );
+        blocker.commit().await.unwrap();
+        decision_read.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut writer)
+                .await
+                .is_err()
+        );
+        commit_send.send(()).unwrap();
+        admitting.await.unwrap();
+        writer.await.unwrap();
+        let mut after = pool.acquire().await.unwrap();
+        let scope = QuotaScope {
+            organization_id: org.id,
+            team_id: None,
+            service_account_id: Some(account.id),
+            api_key_id: None,
+        };
+        assert!(matches!(
+            admit(
+                &mut after,
+                &scope,
+                Some("waiting-user"),
+                "USD",
+                true,
+                Utc::now(),
+                None,
+                true
+            )
+            .await,
+            Err(AccountingStoreError::AdmissionConstraintsRequired)
+        ));
+        drop(after);
+        // Reverse the order too: a reader that starts while the first strict
+        // insert is uncommitted must see the new policy after its scope wait,
+        // rather than a stale pre-wait SELECT snapshot with no settings row.
+        let other = identities
+            .create_service_account(org.id, owner.id, None, "scope-reverse")
+            .await
+            .unwrap();
+        let mut inserting = pool.begin().await.unwrap();
+        EndUserStore::put_settings(
+            &mut inserting,
+            org.id.0,
+            other.id.0,
+            &EndUserSettingsInput {
+                admission_constraints_required: true,
+                requirement: EndUserRequirement::Required,
+                currency: "USD".into(),
+                default_plan: None,
+            },
+        )
+        .await
+        .unwrap();
+        let reading_pool = pool.clone();
+        let mut reading = tokio::spawn(async move {
+            let mut tx = reading_pool.begin().await.unwrap();
+            let scope = QuotaScope {
+                organization_id: org.id,
+                team_id: None,
+                service_account_id: Some(other.id),
+                api_key_id: None,
+            };
+            matches!(
+                admit(
+                    &mut tx,
+                    &scope,
+                    Some("not-created"),
+                    "USD",
+                    true,
+                    Utc::now(),
+                    None,
+                    true
+                )
+                .await,
+                Err(AccountingStoreError::AdmissionConstraintsRequired)
+            )
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut reading)
+                .await
+                .is_err()
+        );
+        inserting.commit().await.unwrap();
+        assert!(reading.await.unwrap());
+    }
+}
+
+/// Read the database clock after lock waits, and again at the final reservation
+/// decision. Transaction-start NOW() would let a blocked request outlive its bound.
+pub(crate) async fn check_admission_deadline(
+    conn: &mut PgConnection,
+    constraints: Option<end_user::EndUserAdmissionConstraints>,
+) -> Result<(), AccountingStoreError> {
+    if let Some(constraints) = constraints {
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let remaining = constraints.deadline_ms.checked_sub(now.timestamp_millis());
+        if constraints.deadline_ms > end_user::MAX_ADMISSION_INTEGER
+            || !remaining.is_some_and(|ms| ms > 0 && ms <= end_user::MAX_ADMISSION_WINDOW_MS)
+        {
+            return Err(AccountingStoreError::AdmissionDeadlineExpired);
+        }
+    }
+    Ok(())
 }
 
 /// Find or create the end user named by a request, and what it draws from.
@@ -83,18 +353,34 @@ pub(crate) async fn admit(
     currency: &str,
     free: bool,
     now: DateTime<Utc>,
+    constraints: Option<end_user::EndUserAdmissionConstraints>,
+    new_admission: bool,
 ) -> Result<Option<EndUserAdmission>, AccountingStoreError> {
     let Some(service_account_id) = scope.service_account_id.map(|id| id.0) else {
+        if constraints.is_some() {
+            return Err(AccountingStoreError::AdmissionConstraintsRequired);
+        }
         return Ok(None);
     };
     let setting = sqlx::query_as::<_, SettingRow>(
-        "SELECT requirement, currency, default_plan_id FROM gateway.end_user_setting
-         WHERE service_account_id = $1",
+        "SELECT * FROM gateway.lock_end_user_admission_setting($1)",
     )
     .bind(service_account_id)
     .fetch_optional(&mut *conn)
     .await?;
+    let constraints = if new_admission { constraints } else { None };
+    if new_admission
+        && setting
+            .as_ref()
+            .is_some_and(|s| s.admission_constraints_required)
+        && constraints.is_none()
+    {
+        return Err(AccountingStoreError::AdmissionConstraintsRequired);
+    }
     let Some(external_id) = end_user else {
+        if constraints.is_some() {
+            return Err(AccountingStoreError::AdmissionConstraintsRequired);
+        }
         return match setting {
             Some(setting)
                 if EndUserRequirement::parse(&setting.requirement)
@@ -105,13 +391,31 @@ pub(crate) async fn admit(
             _ => Ok(None),
         };
     };
-    let (end_user_id, plan_id, _) = find_or_create(
+    let (end_user_id, plan_id, _, revoked) = find_or_create(
         conn,
         scope.organization_id.0,
         service_account_id,
         external_id,
     )
     .await?;
+    if revoked {
+        return Err(AccountingStoreError::EndUserRevoked);
+    }
+    if let Some(constraints) = constraints {
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT gateway.end_user_admission_version($1, $2)")
+                .bind(scope.organization_id.0)
+                .bind(end_user_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if constraints.expected_version <= 0
+            || constraints.expected_version > end_user::MAX_ADMISSION_INTEGER
+            || version != Some(constraints.expected_version)
+        {
+            return Err(AccountingStoreError::EndUserVersionConflict);
+        }
+        check_admission_deadline(conn, Some(constraints)).await?;
+    }
     let Some(setting) = setting else {
         return Ok(Some(EndUserAdmission {
             end_user_id,
@@ -428,12 +732,13 @@ pub async fn failover_token_room(
 
 /// The end user's id and assigned plan, and whether this call created
 /// them, creating the user on first sight; their row stays locked.
+/// Returns ID, assigned plan, creation flag, and permanent revocation flag.
 pub(crate) async fn find_or_create(
     conn: &mut PgConnection,
     organization_id: Uuid,
     service_account_id: Uuid,
     external_id: &str,
-) -> Result<(Uuid, Option<Uuid>, bool), sqlx::Error> {
+) -> Result<(Uuid, Option<Uuid>, bool, bool), sqlx::Error> {
     let created = sqlx::query(
         "INSERT INTO gateway.end_user (id, organization_id, service_account_id, external_id)
          VALUES ($1, $2, $3, $4)
@@ -447,15 +752,15 @@ pub(crate) async fn find_or_create(
     .await?
     .rows_affected()
         == 1;
-    let (id, plan_id) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
-        "SELECT id, plan_id FROM gateway.end_user
+    let (id, plan_id, revoked) = sqlx::query_as::<_, (Uuid, Option<Uuid>, bool)>(
+        "SELECT id, plan_id, revoked_at IS NOT NULL FROM gateway.end_user
          WHERE service_account_id = $1 AND external_id = $2 FOR UPDATE",
     )
     .bind(service_account_id)
     .bind(external_id)
     .fetch_one(&mut *conn)
     .await?;
-    Ok((id, plan_id, created))
+    Ok((id, plan_id, created, revoked))
 }
 
 /// This period's allowance bucket of the user, created from their plan by
@@ -574,6 +879,7 @@ pub struct EndUserStore {
 
 #[derive(FromRow)]
 struct SettingViewRow {
+    admission_constraints_required: bool,
     service_account_id: Uuid,
     requirement: String,
     currency: String,
@@ -604,6 +910,7 @@ struct PlanViewRow {
 
 #[derive(FromRow)]
 struct EndUserViewRow {
+    revoked_at: Option<DateTime<Utc>>,
     external_id: String,
     plan: Option<String>,
     effective_plan: Option<String>,
@@ -655,6 +962,7 @@ fn version(value: Option<i64>) -> u64 {
 impl SettingViewRow {
     fn view(self) -> EndUserSettingsView {
         EndUserSettingsView {
+            admission_constraints_required: self.admission_constraints_required,
             service_account_id: self.service_account_id,
             requirement: EndUserRequirement::parse(&self.requirement).unwrap_or_default(),
             currency: self.currency,
@@ -698,6 +1006,7 @@ impl EndUserViewRow {
             .saturating_sub(self.allowance_reserved_minor)
             .max(0);
         EndUserView {
+            revoked_at: self.revoked_at,
             id: self.external_id,
             plan: self.plan,
             effective_plan: self.effective_plan,
@@ -760,7 +1069,8 @@ impl ReversalViewRow {
     }
 }
 
-const SETTING_SELECT: &str = "SELECT s.service_account_id, s.requirement, s.currency,
+const SETTING_SELECT: &str =
+    "SELECT s.admission_constraints_required, s.service_account_id, s.requirement, s.currency,
         p.name AS default_plan, v.version, s.created_at, s.updated_at
      FROM gateway.end_user_setting s
      LEFT JOIN gateway.end_user_plan p ON p.id = s.default_plan_id
@@ -811,7 +1121,8 @@ const PLAN_SELECT: &str = "SELECT p.name, p.allowance_minor, p.period, p.period_
 
 /// `$1` organization, `$2` service account, `$3` now. The period is the
 /// plan in force's; without one, the UTC calendar month.
-const END_USER_SELECT: &str = "SELECT u.external_id, ap.name AS plan, ep.name AS effective_plan,
+const END_USER_SELECT: &str =
+    "SELECT u.revoked_at, u.external_id, ap.name AS plan, ep.name AS effective_plan,
         s.currency::TEXT AS currency, w.period_start, w.period_end,
         COALESCE(ep.allowance_minor, 0) AS allowance_minor,
         COALESCE(b.consumed_minor, 0) AS allowance_spent_minor,
@@ -1096,6 +1407,10 @@ impl EndUserStore {
         service_account_id: Uuid,
         input: &EndUserSettingsInput,
     ) -> Result<Written<EndUserSettingsView>, EndUserWriteError> {
+        // The reader takes this scope shared, including when no settings row
+        // exists. Activation cannot acknowledge ahead of undecided old work.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('gateway/end-user-setting:' || $1::text, 0))")
+            .bind(service_account_id).execute(&mut *conn).await?;
         if !Self::service_account_exists(conn, organization_id, service_account_id).await? {
             return Err(EndUserWriteError::NotFound);
         }
@@ -1123,9 +1438,10 @@ impl EndUserStore {
         }
         sqlx::query(
             "INSERT INTO gateway.end_user_setting
-                 (service_account_id, organization_id, id, requirement, currency, default_plan_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                 (service_account_id, organization_id, id, requirement, currency, default_plan_id, admission_constraints_required)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (service_account_id) DO UPDATE SET
+                 admission_constraints_required = EXCLUDED.admission_constraints_required,
                  requirement = EXCLUDED.requirement, currency = EXCLUDED.currency,
                  default_plan_id = EXCLUDED.default_plan_id, updated_at = CURRENT_TIMESTAMP",
         )
@@ -1135,6 +1451,7 @@ impl EndUserStore {
         .bind(input.requirement.as_str())
         .bind(&input.currency)
         .bind(default_plan)
+        .bind(input.admission_constraints_required)
         .execute(&mut *conn)
         .await?;
         let view = Self::settings(conn, organization_id, service_account_id)
@@ -1244,6 +1561,7 @@ impl EndUserStore {
         service_account_id: Uuid,
         external_id: &str,
         plan: Option<&str>,
+        revoked: bool,
         now: DateTime<Utc>,
     ) -> Result<Written<EndUserView>, EndUserWriteError> {
         if !Self::service_account_exists(conn, organization_id, service_account_id).await? {
@@ -1265,14 +1583,17 @@ impl EndUserStore {
             }
             None => None,
         };
-        let (id, _, created) =
+        let (id, _, created, _) =
             find_or_create(conn, organization_id, service_account_id, external_id).await?;
         sqlx::query(
-            "UPDATE gateway.end_user SET plan_id = $1, updated_at = CURRENT_TIMESTAMP
-             WHERE id = $2",
+            "UPDATE gateway.end_user SET plan_id = $1,
+                 revoked_at = COALESCE(revoked_at, CASE WHEN $3 THEN $4::timestamptz END),
+                 updated_at = CURRENT_TIMESTAMP WHERE id = $2",
         )
         .bind(plan_id)
         .bind(id)
+        .bind(revoked)
+        .bind(now)
         .execute(&mut *conn)
         .await?;
         let view = Self::end_user(conn, organization_id, service_account_id, external_id, now)
@@ -1303,7 +1624,7 @@ impl EndUserStore {
         let currency = Self::setting_currency(conn, service_account_id)
             .await?
             .ok_or(EndUserWriteError::SettingsMissing)?;
-        let (end_user_id, _, _) =
+        let (end_user_id, _, _, _) =
             find_or_create(conn, organization_id, service_account_id, external_id).await?;
         let existing = sqlx::query_as::<_, (Uuid, Uuid, i64, Option<DateTime<Utc>>)>(
             "SELECT id, end_user_id, amount_minor, expires_at FROM gateway.end_user_credit_grant

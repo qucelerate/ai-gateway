@@ -252,6 +252,7 @@ pub(crate) async fn authenticate_browser(
     id: &str,
     path: &str,
 ) -> Result<Credential, Response> {
+    super::inference::admission_constraints(headers, path, id)?;
     let Some(token) = bearer(headers).filter(|token| token.starts_with(SECRET_PREFIX)) else {
         if headers.contains_key(ORIGIN) {
             return Err(refused(

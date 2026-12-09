@@ -19,6 +19,7 @@ pub mod gemini_live;
 pub mod http;
 pub mod identity_provider;
 pub mod inference;
+pub mod inference_identity;
 pub mod invitations;
 pub mod local_accounts;
 pub mod mcp;
@@ -42,3 +43,5 @@ pub mod usage_export;
 pub mod webhooks;
 
 pub use http::{data_plane_router, router};
+
+pub(crate) mod native_stream;

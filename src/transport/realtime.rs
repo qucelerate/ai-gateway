@@ -182,6 +182,9 @@ pub async fn realtime(
 ) -> Response {
     let id = request_id(&headers);
     let path = REALTIME_PATH;
+    if let Err(response) = super::inference::admission_constraints(&headers, path, &id) {
+        return response;
+    }
     let model = query.model.filter(|model| !model.is_empty());
     if model.as_deref().is_some_and(|model| !valid_alias(model)) {
         return invalid(
