@@ -17,6 +17,21 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.11] - 2026-12-09
+
+### Changed
+
+- Building from source needs Rust 1.94 or newer (sqlx 0.9's minimum); the
+  release image builds with Rust 1.100.
+
+### Security
+
+- sqlx 0.8.6 -> 0.9.1, which takes `rsa` out of `Cargo.lock`
+  (RUSTSEC-2023-0071, GHSA-c38w-74pg-36hr). No `rsa` code was built
+  before: it came only with the MySQL driver, which the gateway does not
+  enable. Migrations and stored data are unchanged; a database migrated by
+  an earlier release starts with the same migration checksums.
+
 ## [2026.12.10] - 2026-12-09
 
 ### Added
@@ -670,7 +685,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.10...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.11...main
+[2026.12.11]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.10...v2026.12.11
 [2026.12.10]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.9...v2026.12.10
 [2026.12.9]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...v2026.12.9
 [2026.12.8]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.7...v2026.12.8

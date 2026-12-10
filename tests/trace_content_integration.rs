@@ -38,7 +38,7 @@ use gateway::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -493,7 +493,7 @@ async fn content_is_withheld_when_its_read_cannot_be_audited() {
 
     // Audit writes for this organization's reads fail.
     let trigger = format!("trace_content_audit_fails_{}", org.0.simple());
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION gateway.{trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
            IF NEW.organization_id = '{}' AND NEW.action = 'trace_content.read' THEN
@@ -502,14 +502,14 @@ async fn content_is_withheld_when_its_read_cannot_be_audited() {
            RETURN NEW;
          END $$",
         org.0
-    ))
+    )))
     .execute(&harness.pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE TRIGGER {trigger} BEFORE INSERT ON gateway.audit_event
          FOR EACH ROW EXECUTE FUNCTION gateway.{trigger}()"
-    ))
+    )))
     .execute(&harness.pool)
     .await
     .unwrap();
@@ -520,7 +520,7 @@ async fn content_is_withheld_when_its_read_cannot_be_audited() {
         format!("DROP TRIGGER {trigger} ON gateway.audit_event"),
         format!("DROP FUNCTION gateway.{trigger}()"),
     ] {
-        sqlx::query(&statement)
+        sqlx::query(AssertSqlSafe(statement))
             .execute(&harness.pool)
             .await
             .unwrap();

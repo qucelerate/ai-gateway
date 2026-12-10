@@ -10,7 +10,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::notifications::{NewNotification, NotificationKind};
@@ -203,12 +203,12 @@ impl WebhookStore {
         page_size: u32,
         after: Option<Uuid>,
     ) -> Result<(Vec<WebhookEndpointView>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, EndpointRow>(&format!(
+        let rows = sqlx::query_as::<_, EndpointRow>(AssertSqlSafe(format!(
             "{ENDPOINT_SELECT}
              WHERE e.organization_id = $1 AND ($2::uuid IS NULL OR e.id > $2)
              ORDER BY e.id
              LIMIT $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after)
         .bind(i64::from(page_size) + 1)
@@ -240,9 +240,9 @@ impl WebhookStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<WebhookEndpointView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, EndpointRow>(&format!(
+        let row = sqlx::query_as::<_, EndpointRow>(AssertSqlSafe(format!(
             "{ENDPOINT_SELECT} WHERE e.organization_id = $1 AND e.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -375,13 +375,13 @@ impl WebhookStore {
         if !exists {
             return Ok(None);
         }
-        let rows = sqlx::query_as::<_, DeliveryRow>(&format!(
+        let rows = sqlx::query_as::<_, DeliveryRow>(AssertSqlSafe(format!(
             "SELECT {DELIVERY_COLUMNS} FROM gateway.webhook_delivery
              WHERE organization_id = $1 AND endpoint_id = $2
                AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
              ORDER BY created_at DESC, id DESC
              LIMIT $5"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(endpoint_id)
         .bind(after.map(|(created_at, _)| created_at))
@@ -410,13 +410,13 @@ impl WebhookStore {
         endpoint_id: Uuid,
         id: Uuid,
     ) -> Result<Option<WebhookDeliveryView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, DeliveryRow>(&format!(
+        let row = sqlx::query_as::<_, DeliveryRow>(AssertSqlSafe(format!(
             "UPDATE gateway.webhook_delivery
              SET status = 'pending', attempts_before_run = attempts,
                  next_attempt_at = CURRENT_TIMESTAMP
              WHERE organization_id = $1 AND endpoint_id = $2 AND id = $3 AND status = 'parked'
              RETURNING {DELIVERY_COLUMNS}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(endpoint_id)
         .bind(id)

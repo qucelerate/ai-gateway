@@ -1949,10 +1949,10 @@ fn onboarding_from_env(
         })
         .transpose()?;
     let google_service_account = set("GATEWAY_ONBOARDING_GOOGLE_SERVICE_ACCOUNT");
-    if let Some(account) = &google_service_account {
-        if !crate::gcp_credentials::service_account_email(account) {
-            return Err(invalid());
-        }
+    if let Some(account) = &google_service_account
+        && !crate::gcp_credentials::service_account_email(account)
+    {
+        return Err(invalid());
     }
     Ok(crate::domain::onboarding::OnboardingIdentities {
         // Set with the provider settings, from the same list inference uses.

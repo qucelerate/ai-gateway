@@ -1120,10 +1120,10 @@ async fn enforce_binding_ceiling(
             return Err(AccessError::EscalationDenied);
         }
     }
-    if let Some(new_role) = new_role {
-        if !ceiling.can_grant(new_role) {
-            return Err(AccessError::EscalationDenied);
-        }
+    if let Some(new_role) = new_role
+        && !ceiling.can_grant(new_role)
+    {
+        return Err(AccessError::EscalationDenied);
     }
     Ok(())
 }

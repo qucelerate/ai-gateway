@@ -64,10 +64,10 @@ async fn message(State(state): State<McpState>, headers: HeaderMap, body: String
             return error(StatusCode::FORBIDDEN, "cross_origin_request_refused");
         }
     }
-    if let Some(version) = header("mcp-protocol-version") {
-        if !PROTOCOL_VERSIONS.contains(&version) {
-            return error(StatusCode::BAD_REQUEST, "unsupported_mcp_protocol_version");
-        }
+    if let Some(version) = header("mcp-protocol-version")
+        && !PROTOCOL_VERSIONS.contains(&version)
+    {
+        return error(StatusCode::BAD_REQUEST, "unsupported_mcp_protocol_version");
     }
     let Some(token) = agent_token(&headers) else {
         return unauthorized("agent_token_required");

@@ -5,7 +5,7 @@
 //! the report agree.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -797,7 +797,7 @@ impl ModelCardStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let stats = sqlx::query_as::<_, StatsRow>(&format!(
+        let stats = sqlx::query_as::<_, StatsRow>(AssertSqlSafe(format!(
             "SELECT count(*)::bigint AS request_count,
                     count(*) FILTER (WHERE t.provider_error_category IS NOT NULL)::bigint
                         AS failed_count,
@@ -813,7 +813,7 @@ impl ModelCardStore {
                     percentile_disc(0.95) WITHIN GROUP (ORDER BY t.first_event_ms)
                         AS first_event_p95_ms
              {SCOPE}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(model)
         .bind(from)
@@ -821,11 +821,11 @@ impl ModelCardStore {
         .bind(&teams)
         .fetch_one(&mut *tx)
         .await?;
-        let errors = sqlx::query_as::<_, CountRow>(&format!(
+        let errors = sqlx::query_as::<_, CountRow>(AssertSqlSafe(format!(
             "SELECT t.provider_error_category AS key, count(*)::bigint AS count
              {SCOPE} AND t.provider_error_category IS NOT NULL
              GROUP BY 1 ORDER BY 2 DESC, 1"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(model)
         .bind(from)
@@ -833,11 +833,11 @@ impl ModelCardStore {
         .bind(&teams)
         .fetch_all(&mut *tx)
         .await?;
-        let reasons = sqlx::query_as::<_, CountRow>(&format!(
+        let reasons = sqlx::query_as::<_, CountRow>(AssertSqlSafe(format!(
             "SELECT t.finish_reason AS key, count(*)::bigint AS count
              {SCOPE} AND t.finish_reason IS NOT NULL
              GROUP BY 1 ORDER BY 2 DESC, 1"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(model)
         .bind(from)

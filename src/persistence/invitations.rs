@@ -7,7 +7,7 @@
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -153,10 +153,10 @@ impl InvitationStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<Invitation>, sqlx::Error> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {INVITATION_COLUMNS} FROM gateway.organization_invitation
              WHERE organization_id = $1 AND id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -192,13 +192,13 @@ impl InvitationStore {
         page_size: u32,
         after: Option<(DateTime<Utc>, Uuid)>,
     ) -> Result<(Vec<Invitation>, bool), sqlx::Error> {
-        let rows: Vec<Invitation> = sqlx::query_as(&format!(
+        let rows: Vec<Invitation> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {INVITATION_COLUMNS} FROM gateway.organization_invitation
              WHERE organization_id = $1
                AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
              ORDER BY created_at DESC, id DESC
              LIMIT $4"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after.map(|(created_at, _)| created_at))
         .bind(after.map(|(_, id)| id))
@@ -274,12 +274,12 @@ impl InvitationStore {
 
     /// The organization's invitations, newest first.
     pub async fn list(&self, slug: &str) -> Result<Vec<Invitation>, sqlx::Error> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {INVITATION_COLUMNS} FROM gateway.organization_invitation
              WHERE organization_id = (SELECT id FROM gateway.organization
                                       WHERE slug = $1 AND deleted_at IS NULL)
              ORDER BY created_at DESC, id DESC"
-        ))
+        )))
         .bind(slug)
         .fetch_all(&self.pool)
         .await

@@ -389,12 +389,11 @@ impl BudgetLeases {
         {
             let mut all = self.buckets();
             for bucket in all.values_mut() {
-                if let Some(current) = &bucket.current {
-                    if current.used.elapsed() >= IDLE_AFTER
-                        || current.taken.elapsed() >= ROTATE_AFTER
-                    {
-                        bucket.drain_current();
-                    }
+                if let Some(current) = &bucket.current
+                    && (current.used.elapsed() >= IDLE_AFTER
+                        || current.taken.elapsed() >= ROTATE_AFTER)
+                {
+                    bucket.drain_current();
                 }
                 bucket.draining.retain(|lease| {
                     if lease.in_flight == 0 {

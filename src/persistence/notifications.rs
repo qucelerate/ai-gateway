@@ -6,7 +6,7 @@
 //! an event raised again for the same subject is kept as it was.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
@@ -132,14 +132,14 @@ impl NotificationStore {
         let permission = permission_name(n.kind.permission());
         // `xmax = 0` only for a row this statement inserted.
         let (id, inserted, created_at) =
-            sqlx::query_as::<_, (Uuid, bool, DateTime<Utc>)>(&format!(
+            sqlx::query_as::<_, (Uuid, bool, DateTime<Utc>)>(AssertSqlSafe(format!(
                 "INSERT INTO gateway.notification
                      (id, organization_id, kind, subject, severity, resolvable, title, body, link,
                       required_permission, data, created_at, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
                  {conflict}
                  RETURNING id, (xmax = 0), created_at"
-            ))
+            )))
             .bind(Uuid::new_v4())
             .bind(organization_id.0)
             .bind(n.kind.as_str())
@@ -317,7 +317,7 @@ impl NotificationStore {
         } else {
             format!("{read}{READ}")
         };
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT n.id, n.kind, n.severity, n.subject, n.title, n.body, n.link, n.data,
                     n.created_at, n.updated_at, n.resolved_at, {READ} AS read
              FROM gateway.notification n
@@ -328,7 +328,7 @@ impl NotificationStore {
                {read_clause}
              ORDER BY n.created_at DESC, n.id DESC
              LIMIT $8"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(member.0)
         .bind(permissions)
@@ -355,11 +355,11 @@ impl NotificationStore {
         member: UserAccountId,
         permissions: &[String],
     ) -> Result<u64, sqlx::Error> {
-        let count = sqlx::query_scalar::<_, i64>(&format!(
+        let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
             "SELECT count(*) FROM gateway.notification n
              WHERE n.organization_id = $1 AND n.required_permission = ANY($3)
                AND n.resolved_at IS NULL AND NOT {READ}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(member.0)
         .bind(permissions)

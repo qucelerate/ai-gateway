@@ -373,10 +373,10 @@ impl BatchProvider for StagedGemini<'_> {
                 .map(Vec::as_slice)
                 .unwrap_or_default()
             {
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    if name.ends_with(".jsonl") {
-                        names.push(name.to_owned());
-                    }
+                if let Some(name) = item.get("name").and_then(Value::as_str)
+                    && name.ends_with(".jsonl")
+                {
+                    names.push(name.to_owned());
                 }
             }
             if names.len() > MAX_OUTPUT_FILES {

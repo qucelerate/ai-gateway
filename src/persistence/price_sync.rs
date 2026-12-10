@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::domain::notifications::NotificationKind;
@@ -483,12 +483,12 @@ impl PriceSyncStore {
         .bind(now)
         .execute(&mut **tx)
         .await?;
-        let row = sqlx::query_as::<_, SourceRow>(&format!(
+        let row = sqlx::query_as::<_, SourceRow>(AssertSqlSafe(format!(
             "SELECT {SOURCE_COLUMNS}
              FROM gateway.price_source p
              LEFT JOIN gateway.price_snapshot s ON s.id = p.current_snapshot_id
              WHERE p.source = $1"
-        ))
+        )))
         .bind(source)
         .fetch_one(&mut **tx)
         .await?;
@@ -497,13 +497,13 @@ impl PriceSyncStore {
 
     /// Every source and its current snapshot, by source.
     pub async fn sources(&self) -> Result<Vec<PriceSourceView>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, SourceRow>(&format!(
+        Ok(sqlx::query_as::<_, SourceRow>(AssertSqlSafe(format!(
             "SELECT {SOURCE_COLUMNS}
              FROM gateway.price_source p
              LEFT JOIN gateway.price_snapshot s ON s.id = p.current_snapshot_id
              WHERE p.retired_at IS NULL
              ORDER BY p.source"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?
         .into_iter()
@@ -566,13 +566,13 @@ impl PriceSyncStore {
         .bind(release_id)
         .fetch_all(&mut *tx)
         .await?;
-        let sources = sqlx::query_as::<_, SourceRow>(&format!(
+        let sources = sqlx::query_as::<_, SourceRow>(AssertSqlSafe(format!(
             "SELECT {SOURCE_COLUMNS}
              FROM gateway.price_source p
              LEFT JOIN gateway.price_snapshot s ON s.id = p.current_snapshot_id
              WHERE p.retired_at IS NULL
              ORDER BY p.source"
-        ))
+        )))
         .fetch_all(&mut *tx)
         .await?;
         let mappings = sqlx::query_as::<_, MappingRow>(

@@ -387,21 +387,20 @@ impl RealtimeSession {
     /// unused) on a task of its own; the first failure is returned.
     async fn refuse_holds(&mut self, error: &ProviderError) -> Result<(), InferenceFacadeError> {
         let mut failed = None;
-        if let Some(held) = self.next.take() {
-            if let Err(release) = self
+        if let Some(held) = self.next.take()
+            && let Err(release) = self
                 .accounting
                 .realtime_refused(&held.reservation, error)
                 .await
-            {
-                self.next = Some(held);
-                failed.get_or_insert(release);
-            }
+        {
+            self.next = Some(held);
+            failed.get_or_insert(release);
         }
-        if let Some(own) = self.own.take() {
-            if let Err(release) = self.accounting.realtime_refused(&own, error).await {
-                self.own = Some(own);
-                failed.get_or_insert(release);
-            }
+        if let Some(own) = self.own.take()
+            && let Err(release) = self.accounting.realtime_refused(&own, error).await
+        {
+            self.own = Some(own);
+            failed.get_or_insert(release);
         }
         failed.map_or(Ok(()), |error| Err(error.into()))
     }

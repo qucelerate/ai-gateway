@@ -565,13 +565,13 @@ fn transcript(response: &Value) -> String {
                 parts.push(text.to_owned());
             }
         }
-        if item.get("type").and_then(Value::as_str) == Some("function_call") {
-            if let (Some(name), Some(arguments)) = (
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && let (Some(name), Some(arguments)) = (
                 item.get("name").and_then(Value::as_str),
                 item.get("arguments").and_then(Value::as_str),
-            ) {
-                parts.push(format!("{name}({arguments})"));
-            }
+            )
+        {
+            parts.push(format!("{name}({arguments})"));
         }
     }
     parts.join("\n")

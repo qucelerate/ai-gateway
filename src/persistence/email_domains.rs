@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -71,11 +71,11 @@ impl EmailDomainStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Vec<StoredDomain>, sqlx::Error> {
-        sqlx::query_as::<_, StoredDomain>(&format!(
+        sqlx::query_as::<_, StoredDomain>(AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM gateway.organization_domain
              WHERE organization_id = $1 AND deleted_at IS NULL
              ORDER BY domain"
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_all(&self.pool)
         .await
@@ -86,10 +86,10 @@ impl EmailDomainStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<StoredDomain>, sqlx::Error> {
-        sqlx::query_as::<_, StoredDomain>(&format!(
+        sqlx::query_as::<_, StoredDomain>(AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM gateway.organization_domain
              WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&self.pool)
@@ -118,13 +118,13 @@ impl EmailDomainStore {
             return Err(DomainError::Claimed);
         }
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let inserted = sqlx::query_as::<_, StoredDomain>(&format!(
+        let inserted = sqlx::query_as::<_, StoredDomain>(AssertSqlSafe(format!(
             "INSERT INTO gateway.organization_domain
                  (id, organization_id, domain, verification_token, created_by)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (organization_id, domain) WHERE deleted_at IS NULL DO NOTHING
              RETURNING {COLUMNS}"
-        ))
+        )))
         .bind(Uuid::new_v4())
         .bind(organization_id.0)
         .bind(domain)
@@ -158,14 +158,14 @@ impl EmailDomainStore {
         proven: bool,
     ) -> Result<StoredDomain, DomainError> {
         let mut transaction = self.pool.begin().await?;
-        let result = sqlx::query_as::<_, StoredDomain>(&format!(
+        let result = sqlx::query_as::<_, StoredDomain>(AssertSqlSafe(format!(
             "UPDATE gateway.organization_domain
              SET last_checked_at = CURRENT_TIMESTAMP,
                  verified_at = CASE WHEN $3 THEN COALESCE(verified_at, CURRENT_TIMESTAMP)
                                     ELSE verified_at END
              WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL
              RETURNING {COLUMNS}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .bind(proven)

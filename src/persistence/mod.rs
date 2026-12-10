@@ -1,3 +1,11 @@
+//! PostgreSQL stores.
+//!
+//! SQL that is not a string literal is passed to sqlx wrapped in
+//! `sqlx::AssertSqlSafe`. Every such string is assembled only from `const`
+//! fragments, `&'static str` values chosen by a `match` (column, table and
+//! clause names) and placeholder numbers; values, including anything from a
+//! request, are always bound. Keep it that way when adding one.
+
 pub mod access;
 pub mod accounting;
 pub mod admin;

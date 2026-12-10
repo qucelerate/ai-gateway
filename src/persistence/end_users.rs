@@ -14,7 +14,7 @@
 //! to an end user (a plan change, a grant, a reversal) locks the same way.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -626,10 +626,10 @@ pub(crate) async fn check_rate(
     if needed <= room {
         return Ok(Some(room));
     }
-    let entries = sqlx::query_as::<_, (f64, i64)>(&format!(
+    let entries = sqlx::query_as::<_, (f64, i64)>(AssertSqlSafe(format!(
         "SELECT leaves_in_seconds, tokens FROM ({TOKEN_WINDOW}) AS w
          ORDER BY created_at, id"
-    ))
+    )))
     .bind(admission.end_user_id)
     .bind(END_USER_RATE_WINDOW_SECONDS as f64)
     .bind(now)
@@ -685,9 +685,9 @@ async fn window_tokens(
     now: DateTime<Utc>,
     except: Option<Uuid>,
 ) -> Result<u64, sqlx::Error> {
-    let used: i64 = sqlx::query_scalar(&format!(
+    let used: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT COALESCE(SUM(tokens), 0)::BIGINT FROM ({TOKEN_WINDOW}) AS w"
-    ))
+    )))
     .bind(end_user_id)
     .bind(END_USER_RATE_WINDOW_SECONDS as f64)
     .bind(now)
@@ -1255,17 +1255,17 @@ impl EndUserStore {
         service_account_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Vec<PlanView>, sqlx::Error> {
-        Ok(
-            sqlx::query_as::<_, PlanViewRow>(&format!("{PLAN_SELECT} ORDER BY p.name"))
-                .bind(organization_id)
-                .bind(service_account_id)
-                .bind(now)
-                .fetch_all(&mut *conn)
-                .await?
-                .into_iter()
-                .map(PlanViewRow::view)
-                .collect(),
-        )
+        Ok(sqlx::query_as::<_, PlanViewRow>(AssertSqlSafe(format!(
+            "{PLAN_SELECT} ORDER BY p.name"
+        )))
+        .bind(organization_id)
+        .bind(service_account_id)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(PlanViewRow::view)
+        .collect())
     }
 
     pub(crate) async fn plan(
@@ -1275,16 +1275,16 @@ impl EndUserStore {
         name: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<PlanView>, sqlx::Error> {
-        Ok(
-            sqlx::query_as::<_, PlanViewRow>(&format!("{PLAN_SELECT} AND p.name = $4"))
-                .bind(organization_id)
-                .bind(service_account_id)
-                .bind(now)
-                .bind(name)
-                .fetch_optional(&mut *conn)
-                .await?
-                .map(PlanViewRow::view),
-        )
+        Ok(sqlx::query_as::<_, PlanViewRow>(AssertSqlSafe(format!(
+            "{PLAN_SELECT} AND p.name = $4"
+        )))
+        .bind(organization_id)
+        .bind(service_account_id)
+        .bind(now)
+        .bind(name)
+        .fetch_optional(&mut *conn)
+        .await?
+        .map(PlanViewRow::view))
     }
 
     pub(crate) async fn end_user(
@@ -1294,9 +1294,9 @@ impl EndUserStore {
         external_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<EndUserView>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, EndUserViewRow>(&format!(
+        Ok(sqlx::query_as::<_, EndUserViewRow>(AssertSqlSafe(format!(
             "{END_USER_SELECT} AND u.external_id = $4"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(now)
@@ -1315,10 +1315,10 @@ impl EndUserStore {
         after: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(Vec<EndUserView>, bool), sqlx::Error> {
-        let mut rows = sqlx::query_as::<_, EndUserViewRow>(&format!(
+        let mut rows = sqlx::query_as::<_, EndUserViewRow>(AssertSqlSafe(format!(
             "{END_USER_SELECT} AND ($4::TEXT IS NULL OR u.external_id COLLATE \"C\" > $4)
              ORDER BY u.external_id COLLATE \"C\" LIMIT $5"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(now)
@@ -1341,9 +1341,9 @@ impl EndUserStore {
         external_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<CreditGrantView>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, GrantViewRow>(&format!(
+        Ok(sqlx::query_as::<_, GrantViewRow>(AssertSqlSafe(format!(
             "{GRANT_SELECT} AND u.external_id = $3 ORDER BY g.granted_at, g.id"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(external_id)
@@ -1361,15 +1361,15 @@ impl EndUserStore {
         grant_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Option<CreditGrantView>, sqlx::Error> {
-        Ok(
-            sqlx::query_as::<_, GrantViewRow>(&format!("{GRANT_SELECT} AND g.id = $3"))
-                .bind(organization_id)
-                .bind(service_account_id)
-                .bind(grant_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .map(|row| row.view(now)),
-        )
+        Ok(sqlx::query_as::<_, GrantViewRow>(AssertSqlSafe(format!(
+            "{GRANT_SELECT} AND g.id = $3"
+        )))
+        .bind(organization_id)
+        .bind(service_account_id)
+        .bind(grant_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .map(|row| row.view(now)))
     }
 
     async fn plan_id_by_name(
@@ -1730,9 +1730,9 @@ impl EndUserStore {
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(EndUserWriteError::NotFound)?;
-        let existing = sqlx::query_as::<_, ReversalViewRow>(&format!(
+        let existing = sqlx::query_as::<_, ReversalViewRow>(AssertSqlSafe(format!(
             "{REVERSAL_SELECT} WHERE grant_id = $1 AND reference = $2"
-        ))
+        )))
         .bind(grant_id)
         .bind(&input.reference)
         .fetch_optional(&mut *conn)

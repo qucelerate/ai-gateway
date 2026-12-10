@@ -1742,14 +1742,14 @@ async fn retention_deletes_reach_clickhouse() {
     // Trace retention deletes a trace, leaving its reservation (and usage);
     // reservation retention deletes a request. As the purge does, in
     // transactions marked as the purge's.
-    let purge = async |statements: &[(&str, Uuid)]| {
+    let purge = async |statements: &[(&'static str, Uuid)]| {
         let mut tx = harness.pool.begin().await.unwrap();
         sqlx::query("SET LOCAL gateway.retention_purge = 'on'")
             .execute(&mut *tx)
             .await
             .unwrap();
         for (sql, id) in statements {
-            sqlx::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+            sqlx::query(*sql).bind(id).execute(&mut *tx).await.unwrap();
         }
         tx.commit().await.unwrap();
     };

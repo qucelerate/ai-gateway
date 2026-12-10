@@ -88,10 +88,10 @@ impl TraceCapture {
 
     async fn policy(&self, organization_id: OrganizationId) -> Option<Arc<TracePolicyView>> {
         let now = Instant::now();
-        if let Some((read, policy)) = self.lock_cache().get(&organization_id.0) {
-            if now.duration_since(*read) < POLICY_TTL {
-                return Some(policy.clone());
-            }
+        if let Some((read, policy)) = self.lock_cache().get(&organization_id.0)
+            && now.duration_since(*read) < POLICY_TTL
+        {
+            return Some(policy.clone());
         }
         match self.inner.policies.policy(organization_id).await {
             Ok(policy) => {

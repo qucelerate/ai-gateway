@@ -14,9 +14,9 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
-# cargo audit's two exceptions (.cargo/audit.toml: rsa, libsqlite3-sys) are
-# not needed here: cargo-deny resolves features, so the unused sqlx-mysql and
-# sqlx-sqlite crates, and the advisories against them, are not in its graph.
+# cargo audit's exception (.cargo/audit.toml: libsqlite3-sys) is not needed
+# here: cargo-deny resolves features, so the unused sqlx-sqlite crate, and the
+# advisory against it, are not in its graph.
 ignore = [
     # chrono: marked unmaintained (no vulnerability). It is used throughout
     # the gateway and by sqlx; moving to jiff or time is a separate change.

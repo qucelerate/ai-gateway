@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::notifications::{MAX_SUBJECT_CHARS, NewNotification, NotificationKind};
@@ -202,7 +202,7 @@ impl PriceAdoptionStore {
         organization_id: OrganizationId,
         all: bool,
     ) -> Result<Vec<PriceHoldView>, sqlx::Error> {
-        sqlx::query_as::<_, HoldRow>(&format!(
+        sqlx::query_as::<_, HoldRow>(AssertSqlSafe(format!(
             "{HOLD_SELECT}
              WHERE h.organization_id = $1 AND ($2 OR h.status = 'held')
              -- Open holds, then dismissed ones, first: resolved ones
@@ -210,7 +210,7 @@ impl PriceAdoptionStore {
              ORDER BY h.status = 'held' DESC, h.status = 'dismissed' DESC,
                       h.created_at DESC, h.id
              LIMIT 500"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(all)
         .fetch_all(&self.pool)
@@ -225,9 +225,9 @@ impl PriceAdoptionStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<PriceHoldView>, sqlx::Error> {
-        sqlx::query_as::<_, HoldRow>(&format!(
+        sqlx::query_as::<_, HoldRow>(AssertSqlSafe(format!(
             "{HOLD_SELECT} WHERE h.organization_id = $1 AND h.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)

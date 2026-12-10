@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -132,9 +132,9 @@ impl ModelEvaluationStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<EvaluationSet>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, SetRow>(&format!(
+        Ok(sqlx::query_as::<_, SetRow>(AssertSqlSafe(format!(
             "{SET_SELECT} WHERE s.organization_id = $1 AND s.id = $2 AND s.deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(conn)
@@ -198,10 +198,10 @@ impl ModelEvaluationStore {
         organization_id: OrganizationId,
         limit: i64,
     ) -> Result<Vec<EvaluationSet>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, SetRow>(&format!(
+        Ok(sqlx::query_as::<_, SetRow>(AssertSqlSafe(format!(
             "{SET_SELECT} WHERE s.organization_id = $1 AND s.deleted_at IS NULL
              ORDER BY s.created_at DESC, s.id DESC LIMIT $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -312,11 +312,11 @@ impl ModelEvaluationStore {
         run_id: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<EvaluationRun>, sqlx::Error> {
-        let runs = sqlx::query_as::<_, RunRow>(&format!(
+        let runs = sqlx::query_as::<_, RunRow>(AssertSqlSafe(format!(
             "{RUN_SELECT} WHERE r.organization_id = $1 AND r.set_id = $2
                AND ($3::uuid IS NULL OR r.id = $3)
              ORDER BY r.created_at DESC, r.id DESC LIMIT $4"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(set_id)
         .bind(run_id)

@@ -3,7 +3,7 @@ use super::accounting::{AccountingStoreError, ReservationRequest};
 use crate::domain::{
     accounting::QuotaScope, identity::VerifiedIdentity, native_request::NativeRequestBinding,
 };
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(FromRow)]
@@ -26,7 +26,7 @@ async fn read(
     service: Uuid,
     key: &str,
 ) -> Result<Option<Receipt>, sqlx::Error> {
-    sqlx::query_as::<_,Receipt>(&format!("SELECT {COLUMNS} FROM gateway.end_user_admission_receipt WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3"))
+    sqlx::query_as::<_,Receipt>(AssertSqlSafe(format!("SELECT {COLUMNS} FROM gateway.end_user_admission_receipt WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3")))
         .bind(org).bind(service).bind(key).fetch_optional(conn).await
 }
 fn same_native(receipt: &Receipt, binding: &NativeRequestBinding) -> bool {

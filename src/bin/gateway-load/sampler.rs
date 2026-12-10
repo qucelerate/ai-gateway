@@ -290,16 +290,15 @@ impl Sampler {
                 let mut last_commits = None;
                 while !stop.load(Ordering::Relaxed) {
                     let t_s = start.elapsed().as_secs_f64();
-                    if let Some(pool) = &config.admin {
-                        if sample_db(pool, &config, &mut last_commits, t_s, &samples)
+                    if let Some(pool) = &config.admin
+                        && sample_db(pool, &config, &mut last_commits, t_s, &samples)
                             .await
                             .is_err()
-                        {
-                            // The database may be down on purpose (a
-                            // restart under load): note it and go on.
-                            samples.lock().unwrap().db_errors += 1;
-                            last_commits = None;
-                        }
+                    {
+                        // The database may be down on purpose (a
+                        // restart under load): note it and go on.
+                        samples.lock().unwrap().db_errors += 1;
+                        last_commits = None;
                     }
                     for (label, pid_file) in &config.pid_files {
                         if let Some(sample) = sample_process(label, pid_file, t_s) {

@@ -11,7 +11,7 @@
 //! lock, so two workers never interleave a kind's raises and resolutions.
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -165,7 +165,7 @@ fn live(column: &str) -> String {
 /// burst of large reservations does not raise and resolve it).
 async fn budgets(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<Found>, sqlx::Error> {
     type Row = (Uuid, Uuid, String, Option<String>, String, i64, String, i64);
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT p.organization_id, p.id, p.scope_kind,
                 COALESCE(t.name, sa.name), p.currency, p.limit_minor, p.period,
                 b.consumed_minor
@@ -190,7 +190,7 @@ async fn budgets(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<Foun
          WHERE p.limit_minor > 0
            AND b.consumed_minor::numeric * 100 >= p.limit_minor::numeric * $2",
         live("p.organization_id")
-    ))
+    )))
     .bind(now)
     .bind(BUDGET_THRESHOLD_PERCENT)
     .fetch_all(&mut *conn)
@@ -263,7 +263,7 @@ async fn end_user_credits(
     now: DateTime<Utc>,
 ) -> Result<Vec<Found>, sqlx::Error> {
     type Row = (Uuid, Uuid, String, Uuid, String, String, i64, i64);
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT u.organization_id, u.id, u.external_id, sa.id, sa.name, g.currency::TEXT,
                 SUM(g.limit_minor)::BIGINT,
                 SUM(GREATEST(g.limit_minor - g.consumed_minor, 0))::BIGINT
@@ -279,7 +279,7 @@ async fn end_user_credits(
             AND SUM(GREATEST(g.limit_minor - g.consumed_minor, 0))::numeric * 100
                 <= SUM(g.limit_minor)::numeric * $2",
         live("g.organization_id")
-    ))
+    )))
     .bind(now)
     .bind(CREDITS_LOW_PERCENT)
     .fetch_all(&mut *conn)
@@ -344,14 +344,14 @@ async fn end_user_credits(
 /// Organizations with reconciliation items open: one notification each,
 /// counting them and naming the oldest, until none are left.
 async fn reconciliation(conn: &mut PgConnection) -> Result<Vec<Found>, sqlx::Error> {
-    let rows: Vec<(Uuid, i64, DateTime<Utc>)> = sqlx::query_as(&format!(
+    let rows: Vec<(Uuid, i64, DateTime<Utc>)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT c.organization_id, count(*)::BIGINT, min(c.created_at)
          FROM gateway.accounting_reconciliation c
          {}
          WHERE c.status = 'open'
          GROUP BY c.organization_id",
         live("c.organization_id")
-    ))
+    )))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
@@ -404,20 +404,21 @@ fn expires_in(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 /// Active API keys of enabled service accounts that expire within the
 /// notice period and have not expired yet.
 async fn api_keys(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<Found>, sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>, Uuid, String)> = sqlx::query_as(&format!(
-        "SELECT k.organization_id, k.id, k.public_prefix, k.expires_at, sa.id, sa.name
+    let rows: Vec<(Uuid, Uuid, String, DateTime<Utc>, Uuid, String)> =
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT k.organization_id, k.id, k.public_prefix, k.expires_at, sa.id, sa.name
              FROM gateway.api_key k
              JOIN gateway.service_account sa
                ON sa.organization_id = k.organization_id AND sa.id = k.service_account_id
              {}
              WHERE k.status = 'active' AND sa.enabled
                AND k.expires_at > $1 AND k.expires_at <= $2",
-        live("k.organization_id")
-    ))
-    .bind(now)
-    .bind(now + Duration::days(EXPIRY_NOTICE_DAYS))
-    .fetch_all(&mut *conn)
-    .await?;
+            live("k.organization_id")
+        )))
+        .bind(now)
+        .bind(now + Duration::days(EXPIRY_NOTICE_DAYS))
+        .fetch_all(&mut *conn)
+        .await?;
     Ok(rows
         .into_iter()
         .map(
@@ -453,7 +454,7 @@ async fn agent_tokens(
     now: DateTime<Utc>,
 ) -> Result<Vec<Found>, sqlx::Error> {
     let rows: Vec<(Uuid, Uuid, String, String, DateTime<Utc>, Uuid, String)> =
-        sqlx::query_as(&format!(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT t.organization_id, t.id, t.name, t.public_prefix, t.expires_at,
                     a.user_id, a.name
              FROM gateway.agent_token t
@@ -462,7 +463,7 @@ async fn agent_tokens(
              WHERE t.revoked_at IS NULL AND a.disabled_at IS NULL
                AND t.expires_at > $1 AND t.expires_at <= $2",
             live("t.organization_id")
-        ))
+        )))
         .bind(now)
         .bind(now + Duration::days(EXPIRY_NOTICE_DAYS))
         .fetch_all(&mut *conn)

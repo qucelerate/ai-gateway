@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool, Postgres};
+use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -260,9 +260,9 @@ impl BatchStore {
         service_account_id: Uuid,
         id: Uuid,
     ) -> Result<Option<BatchFileRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchFileRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchFileRow>(AssertSqlSafe(format!(
             "SELECT {FILE_COLUMNS} FROM gateway.batch_file WHERE organization_id=$1 AND service_account_id=$2 AND id=$3 AND deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(id)
@@ -276,9 +276,9 @@ impl BatchStore {
         service_account_id: Uuid,
         idempotency_key: &str,
     ) -> Result<Option<BatchRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(idempotency_key)
@@ -310,9 +310,9 @@ impl BatchStore {
             ))
             .execute(&mut *tx)
             .await?;
-        let existing = sqlx::query_as::<_, BatchRow>(&format!(
+        let existing = sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(&batch.idempotency_key)
@@ -354,9 +354,9 @@ impl BatchStore {
         let total = i32::try_from(batch.lines.len()).map_err(|_| {
             AccountingStoreError::Domain(crate::domain::accounting::AccountingError::Overflow)
         })?;
-        let row = sqlx::query_as::<_, BatchRow>(&format!(
+        let row = sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "INSERT INTO gateway.batch (id,organization_id,team_id,service_account_id,idempotency_key,fingerprint,endpoint,operation,input_file_id,completion_window,metadata,status,total_lines,created_at,expires_at,in_progress_at,api_key_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'24h',$10,'in_progress',$11,clock_timestamp(),$13,$12,$14) RETURNING {BATCH_COLUMNS}"
-        ))
+        )))
         .bind(batch.id)
         .bind(organization_id)
         .bind(batch.scope.team_id.map(|t| t.0))
@@ -424,9 +424,9 @@ impl BatchStore {
         service_account_id: Uuid,
         id: Uuid,
     ) -> Result<Option<BatchRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 AND service_account_id=$2 AND id=$3"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(id)
@@ -443,11 +443,11 @@ impl BatchStore {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<BatchRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch b WHERE organization_id=$1 AND service_account_id=$2 \
              AND ($3::uuid IS NULL OR (created_at, id) < (SELECT created_at, id FROM gateway.batch WHERE organization_id=$1 AND service_account_id=$2 AND id=$3)) \
              ORDER BY created_at DESC, id DESC LIMIT $4"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(after)
@@ -483,9 +483,9 @@ impl BatchStore {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Option<BatchRow>, BatchStoreError> {
-        let updated = sqlx::query_as::<_, BatchRow>(&format!(
+        let updated = sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "UPDATE gateway.batch SET status='cancelling', cancelling_at=$4 WHERE organization_id=$1 AND ($2::uuid IS NULL OR service_account_id=$2) AND id=$3 AND status IN ('validating','in_progress') RETURNING {BATCH_COLUMNS}"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(id)
@@ -503,9 +503,9 @@ impl BatchStore {
                 Some(row)
             }
             None => {
-                sqlx::query_as::<_, BatchRow>(&format!(
+                sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
                     "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 AND ($2::uuid IS NULL OR service_account_id=$2) AND id=$3"
-                ))
+                )))
                 .bind(organization_id)
                 .bind(service_account_id)
                 .bind(id)
@@ -849,7 +849,7 @@ impl BatchStore {
         limit: i64,
     ) -> Result<Vec<(BatchRow, Uuid)>, BatchStoreError> {
         let token = Uuid::new_v4();
-        let rows = sqlx::query_as::<_, BatchRow>(&format!(
+        let rows = sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "UPDATE gateway.batch SET lease_token=$3, lease_expires_at=$2,
                  status = CASE WHEN status='in_progress' THEN 'finalizing' ELSE status END,
                  finalizing_at = COALESCE(finalizing_at, $1)
@@ -862,7 +862,7 @@ impl BatchStore {
                                      AND j.state <> 'finished')
                  ORDER BY b.created_at LIMIT $4 FOR UPDATE SKIP LOCKED)
              RETURNING {BATCH_COLUMNS}"
-        ))
+        )))
         .bind(now)
         .bind(now + lease)
         .bind(token)
@@ -968,12 +968,12 @@ impl BatchStore {
             "expired" => "expired_at",
             _ => "cancelled_at",
         };
-        let updated = sqlx::query(&format!(
+        let updated = sqlx::query(AssertSqlSafe(format!(
             "UPDATE gateway.batch SET status=$3, {column}=$4, completed_lines=$5, failed_lines=$6,
                  output_file_id=$7, error_file_id=$8, lease_token=NULL, lease_expires_at=NULL
              WHERE organization_id=$1 AND id=$2 AND lease_token=$9
                AND status IN ('in_progress','finalizing','cancelling')"
-        ))
+        )))
         .bind(batch.organization_id)
         .bind(batch.id)
         .bind(end.status)
@@ -1182,7 +1182,7 @@ impl BatchStore {
                 _ => format!("{alias}organization_id = $1 AND {alias}service_account_id = $3"),
             };
             if let Some(limit) = policy.requests_per_minute {
-                let admitted: i64 = sqlx::query_scalar(&format!(
+                let admitted: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                     "SELECT
                          (SELECT count(*) FROM gateway.accounting_reservation
                           WHERE {r} AND batch_id IS NULL
@@ -1196,7 +1196,7 @@ impl BatchStore {
                             AND l.sent_at > clock_timestamp() - interval '60 seconds')",
                     r = filter(""),
                     b = filter("b."),
-                ))
+                )))
                 .bind(job.organization_id)
                 .bind(job.team_id)
                 .bind(job.service_account_id)
@@ -1206,7 +1206,7 @@ impl BatchStore {
                 headroom = headroom.min(i64::from(limit) - admitted);
             }
             if let Some(limit) = policy.max_concurrent {
-                let in_flight: i64 = sqlx::query_scalar(&format!(
+                let in_flight: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                     "SELECT
                          (SELECT count(*) FROM gateway.accounting_reservation
                           WHERE {r} AND batch_id IS NULL
@@ -1218,7 +1218,7 @@ impl BatchStore {
                             AND l.sent_at IS NOT NULL AND l.state = 'pending')",
                     r = filter(""),
                     b = filter("b."),
-                ))
+                )))
                 .bind(job.organization_id)
                 .bind(job.team_id)
                 .bind(job.service_account_id)
@@ -1257,13 +1257,13 @@ impl BatchStore {
         after: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<BatchRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 \
              AND ($2::uuid IS NULL OR service_account_id = $2) \
              AND ($3::text IS NULL OR status = $3) \
              AND ($4::uuid IS NULL OR (created_at, id) < (SELECT created_at, id FROM gateway.batch WHERE organization_id=$1 AND id=$4)) \
              ORDER BY created_at DESC, id DESC LIMIT $5"
-        ))
+        )))
         .bind(organization_id)
         .bind(service_account_id)
         .bind(status)
@@ -1279,9 +1279,9 @@ impl BatchStore {
         organization_id: Uuid,
         id: Uuid,
     ) -> Result<Option<BatchRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchRow>(AssertSqlSafe(format!(
             "SELECT {BATCH_COLUMNS} FROM gateway.batch WHERE organization_id=$1 AND id=$2"
-        ))
+        )))
         .bind(organization_id)
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1294,9 +1294,9 @@ impl BatchStore {
         organization_id: Uuid,
         id: Uuid,
     ) -> Result<Option<BatchFileRow>, BatchStoreError> {
-        Ok(sqlx::query_as::<_, BatchFileRow>(&format!(
+        Ok(sqlx::query_as::<_, BatchFileRow>(AssertSqlSafe(format!(
             "SELECT {FILE_COLUMNS} FROM gateway.batch_file WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id)
         .bind(id)
         .fetch_optional(&self.pool)

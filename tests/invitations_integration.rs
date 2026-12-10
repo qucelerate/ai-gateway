@@ -27,7 +27,7 @@ use gateway::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -555,10 +555,10 @@ async fn invitations_are_created_listed_and_revoked_and_the_link_is_shown_once()
     // The token and the link are never stored: not in the audit log, not in
     // the idempotency record the replay was answered from.
     for table in ["audit_event", "admin_idempotency_record"] {
-        let leaked: i64 = sqlx::query_scalar(&format!(
+        let leaked: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT count(*) FROM gateway.{table} t
              WHERE t.organization_id = $1 AND (strpos(t::text, $2) > 0 OR strpos(t::text, $3) > 0)"
-        ))
+        )))
         .bind(org.0)
         .bind(&token)
         .bind("invitations/accept")

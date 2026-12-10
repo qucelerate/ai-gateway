@@ -17,7 +17,7 @@
 //! for requests no lease covers.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -130,12 +130,12 @@ impl RateLimitStore {
         page_size: u32,
         after: Option<Uuid>,
     ) -> Result<(Vec<RateLimitPolicyView>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, PolicyRow>(&format!(
+        let rows = sqlx::query_as::<_, PolicyRow>(AssertSqlSafe(format!(
             "{POLICY_SELECT}
              WHERE p.organization_id = $1 AND ($2::uuid IS NULL OR p.id > $2)
              ORDER BY p.id
              LIMIT $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after)
         .bind(i64::from(page_size) + 1)
@@ -158,9 +158,9 @@ impl RateLimitStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<RateLimitPolicyView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, PolicyRow>(&format!(
+        let row = sqlx::query_as::<_, PolicyRow>(AssertSqlSafe(format!(
             "{POLICY_SELECT} WHERE p.organization_id = $1 AND p.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -319,10 +319,10 @@ impl RateLimitStore {
             // Concurrency counts single requests only, since a batch runs
             // for up to a day. In-flight requests usually finish within
             // seconds; there is no better estimate of when one will.
-            if let Some(limit) = counter.max_concurrent.filter(|_| !continuation) {
-                if counter.in_flight >= i64::from(limit) {
-                    breach = worst(breach, refusal(RateLimitKind::Concurrency, level, 1));
-                }
+            if let Some(limit) = counter.max_concurrent.filter(|_| !continuation)
+                && counter.in_flight >= i64::from(limit)
+            {
+                breach = worst(breach, refusal(RateLimitKind::Concurrency, level, 1));
             }
             if let (Some(limit), Some(window)) = (counter.tokens_per_minute, &counter.token_window)
             {

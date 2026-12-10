@@ -61,13 +61,9 @@ impl Resampler {
                 }
             }
         }
-        let mut pairs = rest.chunks_exact(2);
-        input.extend(
-            pairs
-                .by_ref()
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
-        );
-        self.odd = pairs.remainder().first().copied();
+        let (pairs, remainder) = rest.as_chunks::<2>();
+        input.extend(pairs.iter().map(|pair| i16::from_le_bytes(*pair)));
+        self.odd = remainder.first().copied();
         if self.from == self.to {
             return input
                 .iter()
@@ -125,7 +121,9 @@ mod tests {
 
     fn samples(bytes: &[u8]) -> Vec<i16> {
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect()
     }

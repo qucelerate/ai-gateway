@@ -356,15 +356,15 @@ impl Stream for ReportingStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
         let item = Pin::new(&mut this.inner).poll_next(cx);
-        if let Poll::Ready(Some(result)) = &item {
-            if let Some((recorder, organization_id, context)) = this.pending.take() {
-                report(
-                    &recorder,
-                    organization_id,
-                    &context,
-                    result.as_ref().map(|_| ()),
-                );
-            }
+        if let Poll::Ready(Some(result)) = &item
+            && let Some((recorder, organization_id, context)) = this.pending.take()
+        {
+            report(
+                &recorder,
+                organization_id,
+                &context,
+                result.as_ref().map(|_| ()),
+            );
         }
         item
     }

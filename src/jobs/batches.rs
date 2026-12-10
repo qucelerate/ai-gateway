@@ -1141,14 +1141,13 @@ impl BatchRunner {
                 continue;
             };
             for raw in String::from_utf8_lossy(&bytes).lines() {
-                if let Ok(value) = serde_json::from_str::<Value>(raw) {
-                    if let Some(line) = value
+                if let Ok(value) = serde_json::from_str::<Value>(raw)
+                    && let Some(line) = value
                         .get("line")
                         .and_then(Value::as_i64)
                         .and_then(|l| i32::try_from(l).ok())
-                    {
-                        results.insert(line, value);
-                    }
+                {
+                    results.insert(line, value);
                 }
             }
         }

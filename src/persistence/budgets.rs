@@ -14,7 +14,7 @@
 //! the same month's bucket serialize there.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -145,13 +145,13 @@ impl BudgetStore {
         after: Option<Uuid>,
     ) -> Result<(Vec<BudgetPolicyView>, bool), sqlx::Error> {
         let now = Utc::now();
-        let rows = sqlx::query_as::<_, PolicyRow>(&format!(
+        let rows = sqlx::query_as::<_, PolicyRow>(AssertSqlSafe(format!(
             "{}
              WHERE p.organization_id = $1 AND ($2::uuid IS NULL OR p.id > $2)
              ORDER BY p.id
              LIMIT $3",
             policy_select("$4")
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after)
         .bind(i64::from(page_size) + 1)
@@ -176,10 +176,10 @@ impl BudgetStore {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Option<BudgetPolicyView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, PolicyRow>(&format!(
+        let row = sqlx::query_as::<_, PolicyRow>(AssertSqlSafe(format!(
             "{} WHERE p.organization_id = $1 AND p.id = $2",
             policy_select("$3")
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .bind(now)
@@ -316,7 +316,7 @@ impl BudgetStore {
         currency: &str,
         now: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO gateway.quota_bucket
                  (id, organization_id, team_id, service_account_id, api_key_id, scope_kind,
                   period_start, period_end, currency, limit_minor)
@@ -344,7 +344,7 @@ impl BudgetStore {
                AND w.period_start <= $5 AND w.period_end > $5
              ORDER BY p.id
              ON CONFLICT {BUCKET_KEY} DO NOTHING"
-        ))
+        )))
         .bind(scope.organization_id.0)
         .bind(scope.team_id.map(|team| team.0))
         .bind(scope.service_account_id.map(|account| account.0))
@@ -429,14 +429,14 @@ async fn upsert_bucket(
         .flatten(),
         _ => scope.team_id().map(|team| team.0),
     };
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO gateway.quota_bucket
              (id, organization_id, team_id, service_account_id, scope_kind,
               period_start, period_end, currency, limit_minor, retired_at, api_key_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT {BUCKET_KEY} DO UPDATE
          SET limit_minor = EXCLUDED.limit_minor, retired_at = EXCLUDED.retired_at"
-    ))
+    )))
     .bind(Uuid::new_v4())
     .bind(organization_id.0)
     .bind(team_id)

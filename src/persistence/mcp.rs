@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -376,10 +376,10 @@ impl McpStore {
         server: &str,
         id: Uuid,
     ) -> Result<Option<Snapshot>, sqlx::Error> {
-        sqlx::query_as::<_, SnapshotRow>(&format!(
+        sqlx::query_as::<_, SnapshotRow>(AssertSqlSafe(format!(
             "SELECT {SNAPSHOT_COLUMNS} FROM gateway.mcp_tool_snapshot s
              WHERE s.organization_id = $1 AND s.server = $2 AND s.id = $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(server)
         .bind(id)
@@ -396,11 +396,11 @@ impl McpStore {
         server: &str,
         url: &str,
     ) -> Result<Option<Snapshot>, sqlx::Error> {
-        sqlx::query_as::<_, SnapshotRow>(&format!(
+        sqlx::query_as::<_, SnapshotRow>(AssertSqlSafe(format!(
             "SELECT {SNAPSHOT_COLUMNS} FROM gateway.mcp_tool_snapshot s
              WHERE s.organization_id = $1 AND s.server = $2 AND s.url = $3
              ORDER BY s.discovered_at DESC, s.id DESC LIMIT 1"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(server)
         .bind(url)
@@ -426,13 +426,13 @@ impl McpStore {
             approved_by: Option<Uuid>,
             approved_at: DateTime<Utc>,
         }
-        let row = sqlx::query_as::<_, Row>(&format!(
+        let row = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
             "SELECT {SNAPSHOT_COLUMNS}, a.id AS approval_id, a.approved_by, a.approved_at
              FROM gateway.mcp_tool_approval a
              JOIN gateway.mcp_tool_snapshot s ON s.id = a.snapshot_id
              WHERE a.organization_id = $1 AND a.server = $2 AND s.url = $3
              ORDER BY a.approved_at DESC, a.id DESC LIMIT 1"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(server)
         .bind(url)

@@ -1,4 +1,4 @@
-use sqlx::{PgConnection, PgPool, migrate::MigrateError};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, migrate::MigrateError};
 use thiserror::Error;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -200,7 +200,7 @@ async fn migrate_locked(connection: &mut PgConnection) -> Result<(), MigrationEr
     use sqlx::migrate::Migrate;
     let mut attempt = 1;
     loop {
-        let Err(error) = MIGRATOR.run_direct(&mut *connection).await else {
+        let Err(error) = MIGRATOR.run_direct(None, &mut *connection, false).await else {
             break;
         };
         // sqlx leaves its own advisory lock held when a run fails; release
@@ -277,7 +277,9 @@ async fn grant_data_plane(connection: &mut PgConnection) -> Result<(), sqlx::Err
             qualified(DATA_PLANE_FUNCTIONS)
         ),
     ] {
-        sqlx::query(&statement).execute(&mut *tx).await?;
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await
 }

@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -205,20 +205,23 @@ impl DeploymentStore {
         &self,
         deleted: bool,
     ) -> Result<Vec<OrganizationSummary>, sqlx::Error> {
-        sqlx::query_as::<_, OrganizationSummary>(&format!(
+        sqlx::query_as::<_, OrganizationSummary>(AssertSqlSafe(format!(
             "{} WHERE ($1 OR o.deleted_at IS NULL) ORDER BY o.deleted_at IS NOT NULL, o.slug, o.id",
             summary()
-        ))
+        )))
         .bind(deleted)
         .fetch_all(&self.pool)
         .await
     }
 
     pub async fn organization(&self, id: Uuid) -> Result<Option<OrganizationSummary>, sqlx::Error> {
-        sqlx::query_as::<_, OrganizationSummary>(&format!("{} WHERE o.id = $1", summary()))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
+        sqlx::query_as::<_, OrganizationSummary>(AssertSqlSafe(format!(
+            "{} WHERE o.id = $1",
+            summary()
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     /// A new organization, optionally with a local account as its first
@@ -393,7 +396,7 @@ impl DeploymentStore {
         &self,
         actor: UserAccountId,
         id: Uuid,
-        sql: &str,
+        sql: &'static str,
         action: &'static str,
     ) -> Result<(), LifecycleError> {
         let mut tx = self.pool.begin().await?;
@@ -665,9 +668,9 @@ pub(crate) async fn stored_secrets(
     tx: &mut PgConnection,
     id: Uuid,
 ) -> Result<StoredSecrets, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {STORED} FROM gateway.organization o WHERE o.id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_one(&mut *tx)
     .await

@@ -126,12 +126,12 @@ impl SessionConfig {
     ) -> Result<Self, String> {
         let provider = abilities.provider;
         let mut next = self.clone();
-        if let Some(kind) = session.get("type").and_then(Value::as_str) {
-            if kind != "realtime" {
-                return Err(format!(
-                    "{provider} serves `realtime` sessions only, not `{kind}`"
-                ));
-            }
+        if let Some(kind) = session.get("type").and_then(Value::as_str)
+            && kind != "realtime"
+        {
+            return Err(format!(
+                "{provider} serves `realtime` sessions only, not `{kind}`"
+            ));
         }
         if session
             .get("prompt")
@@ -210,10 +210,10 @@ impl SessionConfig {
                     }
                     Some(_) => return Err("`voice` must be a string".into()),
                 }
-                if let Some(speed) = output.get("speed").and_then(Value::as_f64) {
-                    if (speed - 1.0).abs() > f64::EPSILON {
-                        return Err(format!("{provider} speaks at one speed: `speed` must be 1"));
-                    }
+                if let Some(speed) = output.get("speed").and_then(Value::as_f64)
+                    && (speed - 1.0).abs() > f64::EPSILON
+                {
+                    return Err(format!("{provider} speaks at one speed: `speed` must be 1"));
                 }
             }
         }
@@ -270,12 +270,12 @@ impl SessionConfig {
                         Value::Number(number) => number.as_u64(),
                         _ => return Err("`max_output_tokens` must be a number or \"inf\"".into()),
                     };
-                    if let Some(session) = self.max_output_tokens {
-                        if asked.is_some_and(|asked| asked < u64::from(session)) {
-                            return Err(format!(
-                                "{provider} sets the output limit for the session ({session} tokens): a response may not lower it; set it with session.update before the conversation starts"
-                            ));
-                        }
+                    if let Some(session) = self.max_output_tokens
+                        && asked.is_some_and(|asked| asked < u64::from(session))
+                    {
+                        return Err(format!(
+                            "{provider} sets the output limit for the session ({session} tokens): a response may not lower it; set it with session.update before the conversation starts"
+                        ));
                     }
                 }
                 "instructions" | "audio" | "output_modalities" | "tools" | "tool_choice" => {

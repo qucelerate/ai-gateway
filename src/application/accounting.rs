@@ -639,11 +639,11 @@ impl AccountingService {
         if input_bytes > self.policy.max_input_bytes {
             return Err(AccountingServiceError::InputBoundExceeded);
         }
-        if let Some((deployment, model)) = &self.policy.route {
-            if deployment != context.deployment.deployment() || model != context.deployment.model()
-            {
-                return Err(AccountingServiceError::RouteNotConfigured);
-            }
+        if let Some((deployment, model)) = &self.policy.route
+            && (deployment != context.deployment.deployment()
+                || model != context.deployment.model())
+        {
+            return Err(AccountingServiceError::RouteNotConfigured);
         }
         let cap = request
             .max_tokens
@@ -743,11 +743,11 @@ impl AccountingService {
         if input_bytes > self.policy.max_input_bytes {
             return Err(AccountingServiceError::InputBoundExceeded);
         }
-        if let Some((deployment, model)) = &self.policy.route {
-            if deployment != context.deployment.deployment() || model != context.deployment.model()
-            {
-                return Err(AccountingServiceError::RouteNotConfigured);
-            }
+        if let Some((deployment, model)) = &self.policy.route
+            && (deployment != context.deployment.deployment()
+                || model != context.deployment.model())
+        {
+            return Err(AccountingServiceError::RouteNotConfigured);
         }
         let input_bound = self.policy.tokenizer.upper_bound_embeddings(request)?;
         let mut mac = HmacSha256::new_from_slice(&self.policy.fingerprint_key)
@@ -856,11 +856,11 @@ impl AccountingService {
         if request.prompt.len() > self.policy.max_input_bytes {
             return Err(AccountingServiceError::InputBoundExceeded);
         }
-        if let Some((deployment, model)) = &self.policy.route {
-            if deployment != context.deployment.deployment() || model != context.deployment.model()
-            {
-                return Err(AccountingServiceError::RouteNotConfigured);
-            }
+        if let Some((deployment, model)) = &self.policy.route
+            && (deployment != context.deployment.deployment()
+                || model != context.deployment.model())
+        {
+            return Err(AccountingServiceError::RouteNotConfigured);
         }
         let selection = self
             .policy
@@ -1076,11 +1076,11 @@ impl AccountingService {
         if text_bytes > self.policy.max_input_bytes {
             return Err(AccountingServiceError::InputBoundExceeded);
         }
-        if let Some((deployment, model)) = &self.policy.route {
-            if deployment != context.deployment.deployment() || model != context.deployment.model()
-            {
-                return Err(AccountingServiceError::RouteNotConfigured);
-            }
+        if let Some((deployment, model)) = &self.policy.route
+            && (deployment != context.deployment.deployment()
+                || model != context.deployment.model())
+        {
+            return Err(AccountingServiceError::RouteNotConfigured);
         }
         Ok(())
     }
@@ -2253,8 +2253,8 @@ impl AccountingService {
                     .and_then(|choice| choice.finish_reason.as_ref())
                     .map(|reason| finish_reason_code(reason.as_str())),
             };
-            if let Err(error) = &result {
-                if let Some(next) = service
+            if let Err(error) = &result
+                && let Some(next) = service
                     .fail_over(
                         identity,
                         &mut fallbacks,
@@ -2264,16 +2264,14 @@ impl AccountingService {
                         Attempt::Chat(&original),
                     )
                     .await?
-                {
-                    (service, context, reservation) =
-                        (next.service, next.context, next.reservation);
-                    if let Some(bound) = next.input_bound {
-                        (input_bound, count_mode) = bound;
-                    }
-                    request.max_tokens = reservation.output_token_cap.map(NonZeroU32::get);
-                    failed_over = true;
-                    continue;
+            {
+                (service, context, reservation) = (next.service, next.context, next.reservation);
+                if let Some(bound) = next.input_bound {
+                    (input_bound, count_mode) = bound;
                 }
+                request.max_tokens = reservation.output_token_cap.map(NonZeroU32::get);
+                failed_over = true;
+                continue;
             }
             break (result, timings);
         };

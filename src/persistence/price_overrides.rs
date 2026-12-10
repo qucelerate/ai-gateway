@@ -4,7 +4,7 @@
 //! database also enforces.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -107,7 +107,7 @@ impl PriceOverrideStore {
         page_size: u32,
         keyset: Option<TimeKeyset>,
     ) -> Result<(Vec<PriceOverrideView>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, OverrideRow>(&format!(
+        let rows = sqlx::query_as::<_, OverrideRow>(AssertSqlSafe(format!(
             "{OVERRIDE_SELECT}
              WHERE o.organization_id = $1
                AND ($2::text IS NULL OR o.deployment = $2)
@@ -115,7 +115,7 @@ impl PriceOverrideStore {
                AND ($4::timestamptz IS NULL OR (o.created_at, o.id) < ($4, $5::uuid))
              ORDER BY o.created_at DESC, o.id DESC
              LIMIT $6"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(query.deployment.as_deref())
         .bind(query.operation.map(|operation| operation.as_str()))
@@ -141,9 +141,9 @@ impl PriceOverrideStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<PriceOverrideView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, OverrideRow>(&format!(
+        let row = sqlx::query_as::<_, OverrideRow>(AssertSqlSafe(format!(
             "{OVERRIDE_SELECT} WHERE o.organization_id = $1 AND o.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)

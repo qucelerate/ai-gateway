@@ -1160,10 +1160,10 @@ fn process_sse_data(
                     .get("refusal")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                if let Some(role) = delta.get("role") {
-                    if parse_role(role.as_str()).is_err() {
-                        return vec![Err(protocol_error())];
-                    }
+                if let Some(role) = delta.get("role")
+                    && parse_role(role.as_str()).is_err()
+                {
+                    return vec![Err(protocol_error())];
                 }
                 let annotations = match parse_annotations(delta.get("annotations")) {
                     Ok(annotations) => annotations,

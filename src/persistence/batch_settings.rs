@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -178,11 +178,12 @@ impl BatchSettingsStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Vec<BatchStagingView>, sqlx::Error> {
-        let rows =
-            sqlx::query_as::<_, StagingRow>(&format!("{STAGING_SELECT} ORDER BY s.connection"))
-                .bind(organization_id.0)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query_as::<_, StagingRow>(AssertSqlSafe(format!(
+            "{STAGING_SELECT} ORDER BY s.connection"
+        )))
+        .bind(organization_id.0)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
@@ -191,12 +192,13 @@ impl BatchSettingsStore {
         organization_id: OrganizationId,
         connection: &str,
     ) -> Result<Option<BatchStagingView>, sqlx::Error> {
-        let row =
-            sqlx::query_as::<_, StagingRow>(&format!("{STAGING_SELECT} AND s.connection = $2"))
-                .bind(organization_id.0)
-                .bind(connection)
-                .fetch_optional(&mut *conn)
-                .await?;
+        let row = sqlx::query_as::<_, StagingRow>(AssertSqlSafe(format!(
+            "{STAGING_SELECT} AND s.connection = $2"
+        )))
+        .bind(organization_id.0)
+        .bind(connection)
+        .fetch_optional(&mut *conn)
+        .await?;
         Ok(row.map(Into::into))
     }
 

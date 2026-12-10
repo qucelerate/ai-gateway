@@ -45,7 +45,7 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::clickhouse::format_time;
@@ -441,7 +441,7 @@ pub async fn snapshot(
     if reservations.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as::<_, Snapshot>(&snapshot_sql())
+    sqlx::query_as::<_, Snapshot>(AssertSqlSafe(snapshot_sql()))
         .bind(reservations)
         .bind(organization_id.map(|id| id.0))
         .fetch_all(conn)

@@ -255,10 +255,11 @@ impl HttpOidcBackend {
     /// must name `issuer` exactly.
     async fn discovery(&self, issuer: &str) -> Result<Discovery, OidcBackendError> {
         let mut cache = self.cache.lock().await;
-        if let Some(cached) = cache.as_ref() {
-            if cached.discovery.issuer == issuer && cached.fetched.elapsed() < DISCOVERY_TTL {
-                return Ok(cached.discovery.clone());
-            }
+        if let Some(cached) = cache.as_ref()
+            && cached.discovery.issuer == issuer
+            && cached.fetched.elapsed() < DISCOVERY_TTL
+        {
+            return Ok(cached.discovery.clone());
         }
         let url = self
             .endpoint(&format!(
@@ -298,10 +299,8 @@ impl HttpOidcBackend {
         }
         let age = cached.fetched.map(|fetched| fetched.elapsed());
         let fresh = age.is_some_and(|age| age < KEYS_MAX_AGE);
-        if fresh {
-            if let Some(key) = find_key(&cached.keys, kid) {
-                return Ok(key);
-            }
+        if fresh && let Some(key) = find_key(&cached.keys, kid) {
+            return Ok(key);
         }
         let recently =
             |at: Option<Instant>, within: Duration| at.is_some_and(|at| at.elapsed() < within);

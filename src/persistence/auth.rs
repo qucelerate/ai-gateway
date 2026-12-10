@@ -1,4 +1,4 @@
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -497,10 +497,10 @@ impl AuthStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COALESCE((SELECT {} FROM gateway.organization o WHERE o.id = $1), true)",
             crate::persistence::local_accounts::PASSWORD_ALLOWED
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_one(&self.pool)
         .await

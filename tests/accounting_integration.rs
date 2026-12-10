@@ -24,7 +24,7 @@ use gateway::{
     },
     provider::{ChatEventStream, InferenceProviderAdapter, ValidatingChatEventStream},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 static DATABASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -932,9 +932,9 @@ async fn local_chat_rejection_happens_before_count_generation_or_rows() {
         "inference_trace",
         "accounting_allocation",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!(
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT count(*) FROM gateway.{table} WHERE organization_id=$1"
-        ))
+        )))
         .bind(identity.organization_id.0)
         .fetch_one(&pool)
         .await
@@ -1091,9 +1091,9 @@ async fn chat_count_failure_happens_before_reservation_trace_or_generation() {
         "inference_trace",
         "accounting_allocation",
     ] {
-        let count: i64 = sqlx::query_scalar(&format!(
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT count(*) FROM gateway.{table} WHERE organization_id=$1"
-        ))
+        )))
         .bind(identity.organization_id.0)
         .fetch_one(&pool)
         .await
@@ -1550,29 +1550,40 @@ async fn postgres_accounting_is_scoped_idempotent_and_trace_safe() {
 #[tokio::test]
 async fn postgres_accounting_rejects_concurrent_overcommit() {
     let _guard = database_guard();
+    // The provider holds every call until released, so the request admitted
+    // first keeps its reservation while the other is decided, whichever
+    // reaches the database first and however slowly a second connection
+    // opens.
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
     let Some((pool, service, identity)) =
-        setup_with(std::sync::Arc::new(SuccessfulProvider), 6).await
+        setup_with(Arc::new(HeldProvider { open: open.clone() }), 6).await
     else {
         return;
     };
-    let first = service.clone();
-    let second = service.clone();
-    let a = identity.clone();
-    let b = identity.clone();
-    let (left, right) = tokio::join!(
-        first.chat(
-            &a,
-            context(),
-            request(),
-            AccountedChatRequest::new("concurrent-a")
-        ),
-        second.chat(
-            &b,
-            context(),
-            request(),
-            AccountedChatRequest::new("concurrent-b")
-        ),
-    );
+    let call = |key: &'static str| {
+        let (service, identity) = (service.clone(), identity.clone());
+        tokio::spawn(async move {
+            service
+                .chat(
+                    &identity,
+                    context(),
+                    request(),
+                    AccountedChatRequest::new(key),
+                )
+                .await
+        })
+    };
+    let first = call("concurrent-a");
+    let second = call("concurrent-b");
+    // The one that does not fit is refused while the other is held.
+    for _ in 0..1_000 {
+        if first.is_finished() || second.is_finished() {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    open.add_permits(2);
+    let (left, right) = (first.await.unwrap(), second.await.unwrap());
     assert!(left.is_ok() ^ right.is_ok());
     let reserved: i64 = sqlx::query_scalar(
         "SELECT reserved_minor FROM gateway.quota_bucket WHERE organization_id=$1",
@@ -2137,10 +2148,9 @@ async fn worker_recovery_marks_expired_claim_unknown_then_reconciles() {
             )
             .await
             .unwrap()
+            && reservation.state == gateway::ReservationState::Claimed
         {
-            if reservation.state == gateway::ReservationState::Claimed {
-                break reservation;
-            }
+            break reservation;
         }
         tokio::time::sleep(StdDuration::from_millis(2)).await;
     };
@@ -2997,10 +3007,9 @@ async fn retried_finalizations_replay_without_writing_twice() {
             )
             .await
             .unwrap()
+            && reservation.state == gateway::ReservationState::Claimed
         {
-            if reservation.state == gateway::ReservationState::Claimed {
-                break reservation;
-            }
+            break reservation;
         }
         tokio::time::sleep(StdDuration::from_millis(2)).await;
     };
@@ -3200,10 +3209,9 @@ async fn claimed_then_recovered() -> Option<RecoveredClaim> {
             )
             .await
             .unwrap()
+            && reservation.state == gateway::ReservationState::Claimed
         {
-            if reservation.state == gateway::ReservationState::Claimed {
-                break reservation;
-            }
+            break reservation;
         }
         tokio::time::sleep(StdDuration::from_millis(2)).await;
     };

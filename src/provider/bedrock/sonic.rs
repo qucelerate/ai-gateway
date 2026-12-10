@@ -744,10 +744,10 @@ impl Sonic {
     }
 
     fn response_create(&mut self, event: &Map<String, Value>, id: Option<&str>, out: &mut Outbox) {
-        if let Some(Value::Object(response)) = event.get("response") {
-            if let Err(message) = self.config.per_response(response, &ABILITIES) {
-                return out.client.push(ga::unsupported(&message, id));
-            }
+        if let Some(Value::Object(response)) = event.get("response")
+            && let Err(message) = self.config.per_response(response, &ABILITIES)
+        {
+            return out.client.push(ga::unsupported(&message, id));
         }
         if self.responses.active() {
             return out.client.push(error_event(
@@ -852,14 +852,15 @@ impl Sonic {
         let stop = body.get("stopReason").and_then(Value::as_str).unwrap_or("");
         match content.role.as_str() {
             "USER" if content.kind == "TEXT" => {
-                if let Some(item_id) = self.user_item.take() {
-                    if self.config.transcribe_input && !content.text.is_empty() {
-                        out.client.push(ga::event(
-                            "conversation.item.input_audio_transcription.completed",
-                            json!({"item_id": item_id, "content_index": 0,
+                if let Some(item_id) = self.user_item.take()
+                    && self.config.transcribe_input
+                    && !content.text.is_empty()
+                {
+                    out.client.push(ga::event(
+                        "conversation.item.input_audio_transcription.completed",
+                        json!({"item_id": item_id, "content_index": 0,
                                    "transcript": content.text}),
-                        ));
-                    }
+                    ));
                 }
             }
             "ASSISTANT" => {

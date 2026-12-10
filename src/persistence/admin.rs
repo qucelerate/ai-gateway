@@ -435,14 +435,14 @@ impl AdminMutationCoordinator {
                             create_allowed: true,
                         },
                     ) => {
-                        if let IfMatch::Exact(expected) = request.if_match {
-                            if expected.get() != 1 {
-                                transaction.rollback().await?;
-                                return Err(AdminStoreError::VersionConflict(VersionConflict {
-                                    expected: Some(expected),
-                                    current: ResourceVersion::INITIAL,
-                                }));
-                            }
+                        if let IfMatch::Exact(expected) = request.if_match
+                            && expected.get() != 1
+                        {
+                            transaction.rollback().await?;
+                            return Err(AdminStoreError::VersionConflict(VersionConflict {
+                                expected: Some(expected),
+                                current: ResourceVersion::INITIAL,
+                            }));
                         }
                         sqlx::query(
                             "INSERT INTO gateway.admin_resource_version

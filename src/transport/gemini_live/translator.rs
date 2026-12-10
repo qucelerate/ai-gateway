@@ -916,28 +916,26 @@ impl LiveClient {
                 }
             }
             "response.output_audio_transcript.delta" | "response.audio_transcript.delta" => {
-                if let Some(delta) = str_of("delta").filter(|delta| !delta.is_empty()) {
-                    if self.settings.output_transcription {
-                        out.client.push(
-                            json!({"serverContent": {"outputTranscription": {"text": delta}}}),
-                        );
-                    }
+                if let Some(delta) = str_of("delta").filter(|delta| !delta.is_empty())
+                    && self.settings.output_transcription
+                {
+                    out.client
+                        .push(json!({"serverContent": {"outputTranscription": {"text": delta}}}));
                 }
             }
             "conversation.item.input_audio_transcription.delta" => {
-                if let Some(delta) = str_of("delta").filter(|delta| !delta.is_empty()) {
-                    if self.settings.input_transcription {
-                        let item = str_of("item_id").unwrap_or("").to_owned();
-                        if !self.transcribed.contains(&item) {
-                            if self.transcribed.len() >= MAX_TRANSCRIBED_ITEMS {
-                                self.transcribed.pop_front();
-                            }
-                            self.transcribed.push_back(item);
+                if let Some(delta) = str_of("delta").filter(|delta| !delta.is_empty())
+                    && self.settings.input_transcription
+                {
+                    let item = str_of("item_id").unwrap_or("").to_owned();
+                    if !self.transcribed.contains(&item) {
+                        if self.transcribed.len() >= MAX_TRANSCRIBED_ITEMS {
+                            self.transcribed.pop_front();
                         }
-                        out.client.push(
-                            json!({"serverContent": {"inputTranscription": {"text": delta}}}),
-                        );
+                        self.transcribed.push_back(item);
                     }
+                    out.client
+                        .push(json!({"serverContent": {"inputTranscription": {"text": delta}}}));
                 }
             }
             "conversation.item.input_audio_transcription.completed" => {
@@ -945,11 +943,11 @@ impl LiveClient {
                 let sent = self.transcribed.iter().position(|seen| seen == item);
                 if let Some(position) = sent {
                     self.transcribed.remove(position);
-                } else if self.settings.input_transcription {
-                    if let Some(text) = str_of("transcript").filter(|text| !text.is_empty()) {
-                        out.client
-                            .push(json!({"serverContent": {"inputTranscription": {"text": text}}}));
-                    }
+                } else if self.settings.input_transcription
+                    && let Some(text) = str_of("transcript").filter(|text| !text.is_empty())
+                {
+                    out.client
+                        .push(json!({"serverContent": {"inputTranscription": {"text": text}}}));
                 }
             }
             "input_audio_buffer.speech_started" => {

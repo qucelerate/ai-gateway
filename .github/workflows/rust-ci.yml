@@ -105,12 +105,12 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
 
       - name: Check that ignored advisories stay out of the build
-        # .cargo/audit.toml ignores RUSTSEC-2023-0071 (rsa) and
-        # RUSTSEC-2026-0459 (libsqlite3-sys) only because neither is compiled:
-        # each is reachable only through a sqlx driver the gateway does not
-        # enable (sqlx-mysql, sqlx-sqlite). Fail if either becomes reachable.
+        # .cargo/audit.toml ignores RUSTSEC-2026-0459 (libsqlite3-sys) only
+        # because it is not compiled: it is reachable only through a sqlx
+        # driver the gateway does not enable (sqlx-sqlite). Fail if it becomes
+        # reachable.
         run: |
-          for crate in rsa libsqlite3-sys; do
+          for crate in libsqlite3-sys; do
             if cargo tree --target all --edges normal,build --invert "$crate" 2>/dev/null | grep -q .; then
               echo "$crate is now part of the build; revisit .cargo/audit.toml" >&2
               exit 1

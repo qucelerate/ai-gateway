@@ -710,10 +710,10 @@ async fn keep_sessions_in_their_organization(
             }
         }
     }
-    if let Some(account) = service_account {
-        if !service_account_token_may_reach(path, account) {
-            return error(StatusCode::FORBIDDEN, "service_account_token_scope");
-        }
+    if let Some(account) = service_account
+        && !service_account_token_may_reach(path, account)
+    {
+        return error(StatusCode::FORBIDDEN, "service_account_token_scope");
     }
     // A suspended organization refuses its members; a deleted one is not
     // there. Anyone else learns nothing here (the route answers 404).

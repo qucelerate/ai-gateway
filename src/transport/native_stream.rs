@@ -90,9 +90,9 @@ fn digest(value: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (slot, [high, low]) in out.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        *slot = digit(pair[0]) * 16 + digit(pair[1]);
+        *slot = digit(*high) * 16 + digit(*low);
     }
     Some(out)
 }

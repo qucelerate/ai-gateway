@@ -7,7 +7,7 @@
 //! transactions that keep each step consistent.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
@@ -412,13 +412,13 @@ impl LocalAccountStore {
         .bind(user_id.0)
         .execute(&mut *tx)
         .await?;
-        let (member, allowed): (bool, bool) = sqlx::query_as(&format!(
+        let (member, allowed): (bool, bool) = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT COALESCE(bool_or(true), false), COALESCE(bool_or({PASSWORD_ALLOWED}), false)
              FROM gateway.user_account u
              JOIN gateway.organization_membership om ON om.user_id = u.id AND om.enabled
              JOIN gateway.organization o ON o.id = om.organization_id AND o.suspended_at IS NULL
              WHERE u.id = $1 AND u.enabled"
-        ))
+        )))
         .bind(user_id.0)
         .fetch_one(&mut *tx)
         .await?;
@@ -501,14 +501,14 @@ impl LocalAccountStore {
         organization_id: OrganizationId,
         target: UserAccountId,
     ) -> Result<Result<(), ResetRefusal>, sqlx::Error> {
-        let row = sqlx::query_as::<_, (bool, bool, bool)>(&format!(
+        let row = sqlx::query_as::<_, (bool, bool, bool)>(AssertSqlSafe(format!(
             "SELECT
                  EXISTS (SELECT 1 FROM gateway.organization_membership om
                          JOIN gateway.local_credential c ON c.user_id = om.user_id
                          WHERE om.organization_id = $2 AND om.user_id = $3 AND om.enabled),
                  {OWNER_COVERS_TARGET},
                  {TARGET_NOT_ABOVE_OWNER}"
-        ))
+        )))
         .bind(actor.0)
         .bind(organization_id.0)
         .bind(target.0)
@@ -625,11 +625,11 @@ impl LocalAccountStore {
         // the account has joined no organization the owner does not own,
         // and has not become a deployment administrator. The operator's
         // links (no maker) always do.
-        if let Some(owner) = created_by {
-            if !owner_may_reset(&mut tx, UserAccountId(owner), UserAccountId(user_id)).await? {
-                tx.commit().await?;
-                return Ok(false);
-            }
+        if let Some(owner) = created_by
+            && !owner_may_reset(&mut tx, UserAccountId(owner), UserAccountId(user_id)).await?
+        {
+            tx.commit().await?;
+            return Ok(false);
         }
         let changed = set_password_on(
             &mut tx,
@@ -654,16 +654,17 @@ impl LocalAccountStore {
         let Some(digest) = token_digest(token) else {
             return Ok(None);
         };
-        let row = sqlx::query_as::<_, (Uuid, String, String, String, bool)>(&format!(
-            "SELECT o.id, o.name, i.role, i.issuer, {INVITATION_PASSWORD_OK}
+        let row =
+            sqlx::query_as::<_, (Uuid, String, String, String, bool)>(AssertSqlSafe(format!(
+                "SELECT o.id, o.name, i.role, i.issuer, {INVITATION_PASSWORD_OK}
              FROM gateway.organization_invitation i
              JOIN gateway.organization o ON o.id = i.organization_id AND o.suspended_at IS NULL
              WHERE i.token_digest = $1 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
                AND i.expires_at > CURRENT_TIMESTAMP"
-        ))
-        .bind(digest)
-        .fetch_optional(&self.pool)
-        .await?;
+            )))
+            .bind(digest)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(
             |(organization_id, organization_name, role, issuer, password)| InvitationOffer {
                 organization_id: OrganizationId(organization_id),
@@ -701,7 +702,7 @@ impl LocalAccountStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(PasswordAcceptError::Invalid)?;
-        let (invitation_id, role) = sqlx::query_as::<_, (Uuid, String)>(&format!(
+        let (invitation_id, role) = sqlx::query_as::<_, (Uuid, String)>(AssertSqlSafe(format!(
             "SELECT i.id, i.role FROM gateway.organization_invitation i
              JOIN gateway.organization o ON o.id = i.organization_id
              WHERE i.token_digest = $1 AND i.organization_id = $2
@@ -709,7 +710,7 @@ impl LocalAccountStore {
                AND i.expires_at > CURRENT_TIMESTAMP
                AND {INVITATION_PASSWORD_OK}
              FOR UPDATE OF i"
-        ))
+        )))
         .bind(&digest)
         .bind(organization_id)
         .fetch_optional(&mut *tx)
@@ -1068,10 +1069,10 @@ async fn owner_may_reset(
     owner: UserAccountId,
     target: UserAccountId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT {OWNER_COVERS_TARGET} AND {TARGET_NOT_ABOVE_OWNER}
          FROM (SELECT $1::UUID AS a, $2::UUID AS b, $3::UUID AS c) AS parameters"
-    ))
+    )))
     .bind(owner.0)
     .bind(Option::<Uuid>::None)
     .bind(target.0)

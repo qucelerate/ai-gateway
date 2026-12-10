@@ -47,7 +47,7 @@ use gateway::{
     },
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::frame::coding::CloseCode,
 };
@@ -1672,11 +1672,11 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
         format!("gateway.realtime_fault_{tag}()"),
         format!("realtime_fault_{tag}"),
     );
-    sqlx::query(&format!("CREATE SEQUENCE {sequence}"))
+    sqlx::query(AssertSqlSafe(format!("CREATE SEQUENCE {sequence}")))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE FUNCTION {function} RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              IF nextval('{sequence}') = 1 THEN
@@ -1685,17 +1685,17 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
              RETURN NEW;
          END;
          $$"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "CREATE TRIGGER {trigger} BEFORE UPDATE OF state ON gateway.accounting_reservation
          FOR EACH ROW WHEN (NEW.organization_id = '{}' AND NEW.realtime_response = 1
                             AND NEW.state = 'released')
          EXECUTE FUNCTION {function}",
         org.0
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -1708,17 +1708,17 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
         held.len() == 2 && held.iter().all(|held| held.1 == "released")
     })
     .await;
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "DROP TRIGGER {trigger} ON gateway.accounting_reservation"
-    ))
+    )))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(&format!("DROP FUNCTION {function}"))
+    sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}")))
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(&format!("DROP SEQUENCE {sequence}"))
+    sqlx::query(AssertSqlSafe(format!("DROP SEQUENCE {sequence}")))
         .execute(&pool)
         .await
         .unwrap();

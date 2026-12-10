@@ -328,15 +328,14 @@ pub fn transcription_request(
         return Err("file is required");
     };
     let audio = super::media::AudioInput::new(file, None).map_err(|error| error.detail())?;
-    if let Some(language) = &fields.language {
-        if language.is_empty()
+    if let Some(language) = &fields.language
+        && (language.is_empty()
             || language.len() > MAX_LANGUAGE_BYTES
             || !language
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err("language must be a language code such as en");
-        }
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    {
+        return Err("language must be a language code such as en");
     }
     if fields
         .prompt

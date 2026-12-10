@@ -3,7 +3,7 @@
 //! in `persistence::price_sync`.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -64,13 +64,13 @@ impl PriceMappingStore {
         page_size: u32,
         after: Option<&(String, String)>,
     ) -> Result<(Vec<PriceMappingView>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, MappingRow>(&format!(
+        let rows = sqlx::query_as::<_, MappingRow>(AssertSqlSafe(format!(
             "{MAPPING_SELECT}
              WHERE m.organization_id = $1
                AND ($2::text IS NULL OR (m.deployment, m.source) > ($2, $3))
              ORDER BY m.deployment, m.source
              LIMIT $4"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after.map(|(deployment, _)| deployment.as_str()))
         .bind(after.map(|(_, source)| source.as_str()))
@@ -94,9 +94,9 @@ impl PriceMappingStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<PriceMappingView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, MappingRow>(&format!(
+        let row = sqlx::query_as::<_, MappingRow>(AssertSqlSafe(format!(
             "{MAPPING_SELECT} WHERE m.organization_id = $1 AND m.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)

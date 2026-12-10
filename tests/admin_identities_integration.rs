@@ -28,7 +28,7 @@ use gateway::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1577,9 +1577,9 @@ async fn audit_and_idempotency_persistence_is_secret_free() {
     ];
     for column in ["metadata", "before_metadata", "after_metadata"] {
         let rows: Vec<Value> = sqlx::query_scalar(
-            &format!(
+            AssertSqlSafe(format!(
                 "SELECT COALESCE({column}, '{{}}'::JSONB) FROM gateway.audit_event WHERE organization_id = $1"
-            ),
+            )),
         )
         .bind(org.0)
         .fetch_all(&pool)

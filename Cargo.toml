@@ -1,10 +1,10 @@
 [package]
 name = "gateway"
-version = "2026.12.10"
+version = "2026.12.11"
 edition = "2024"
-# 1.87: the first release ctutils 0.4.4+ supports (RUSTSEC-2026-0385 fix,
-# via aes-gcm 0.11). The release image builds with a newer toolchain.
-rust-version = "1.87"
+# 1.94: sqlx 0.9's minimum (it also covers ctutils 0.4.4+, which needs
+# 1.87). The release image builds with a newer toolchain.
+rust-version = "1.94"
 description = "A modular Rust AI gateway"
 license = "MIT"
 build = "build.rs"
@@ -49,7 +49,7 @@ dotenvy = "0.15.7"
 futures = "0.3.31"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.140", features = ["raw_value"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres", "macros", "migrate", "uuid", "chrono"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono"] }
 thiserror = "2.0.17"
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 chrono = { version = "0.4.41", default-features = false, features = ["clock", "serde"] }

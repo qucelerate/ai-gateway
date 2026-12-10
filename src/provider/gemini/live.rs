@@ -666,10 +666,10 @@ impl Live {
     }
 
     fn response_create(&mut self, event: &Map<String, Value>, id: Option<&str>, out: &mut Outbox) {
-        if let Some(Value::Object(response)) = event.get("response") {
-            if let Err(message) = self.config.per_response(response, &ABILITIES) {
-                return out.client.push(ga::unsupported(&message, id));
-            }
+        if let Some(Value::Object(response)) = event.get("response")
+            && let Err(message) = self.config.per_response(response, &ABILITIES)
+        {
+            return out.client.push(ga::unsupported(&message, id));
         }
         if self.turns.is_empty() && self.answer_expected {
             // The model answers the committed turn, or the function's
@@ -775,10 +775,9 @@ impl Live {
         if let Some(text) = field(content, "outputTranscription")
             .and_then(|transcription| field(transcription, "text"))
             .and_then(Value::as_str)
+            && !text.is_empty()
         {
-            if !text.is_empty() {
-                self.responses.transcript(&mut out.client, text);
-            }
+            self.responses.transcript(&mut out.client, text);
         }
     }
 
@@ -799,14 +798,15 @@ impl Live {
     /// The turn ended: the user's transcript is complete, the response
     /// ends, and the turn's usage, if reported, is final.
     fn turn_complete(&mut self, out: &mut Outbox) {
-        if let Some(user) = self.user.take() {
-            if self.config.transcribe_input && !user.transcript.is_empty() {
-                out.client.push(ga::event(
-                    "conversation.item.input_audio_transcription.completed",
-                    json!({"item_id": user.item_id, "content_index": 0,
+        if let Some(user) = self.user.take()
+            && self.config.transcribe_input
+            && !user.transcript.is_empty()
+        {
+            out.client.push(ga::event(
+                "conversation.item.input_audio_transcription.completed",
+                json!({"item_id": user.item_id, "content_index": 0,
                            "transcript": user.transcript}),
-                ));
-            }
+            ));
         }
         self.responses.end(&mut out.client, Ending::Completed);
         self.in_turn = false;

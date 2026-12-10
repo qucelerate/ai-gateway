@@ -628,15 +628,15 @@ impl ToolOptionRefusals {
     /// Why `request`'s tool options are refused, or `None`.
     pub fn refusal(self, request: &crate::domain::inference::ChatRequest) -> Option<&'static str> {
         use crate::domain::inference::ToolChoice;
-        if request.tool_choice == Some(ToolChoice::None) {
-            if let Some(why) = self.tool_choice_none {
-                return Some(why);
-            }
+        if request.tool_choice == Some(ToolChoice::None)
+            && let Some(why) = self.tool_choice_none
+        {
+            return Some(why);
         }
-        if request.parallel_tool_calls == Some(false) {
-            if let Some(why) = self.serial_calls {
-                return Some(why);
-            }
+        if request.parallel_tool_calls == Some(false)
+            && let Some(why) = self.serial_calls
+        {
+            return Some(why);
         }
         None
     }
@@ -1162,12 +1162,11 @@ impl CatalogManifest {
                     CatalogOperation::Chat
                         | CatalogOperation::ChatStream
                         | CatalogOperation::ChatBatch
-                ) {
-                    if let Some((field, _)) = chat_only.iter().find(|(_, set)| *set) {
-                        return Err(CatalogError::InvalidGraph(format!(
-                            "{at} sets `{field}`, but only `chat` and `chat_batch` capabilities take it; remove `{field}`"
-                        )));
-                    }
+                ) && let Some((field, _)) = chat_only.iter().find(|(_, set)| *set)
+                {
+                    return Err(CatalogError::InvalidGraph(format!(
+                        "{at} sets `{field}`, but only `chat` and `chat_batch` capabilities take it; remove `{field}`"
+                    )));
                 }
                 // Each effort at most once (D-041).
                 let mut efforts = std::collections::HashSet::new();
@@ -1549,13 +1548,13 @@ fn validate_image_prices(
             image_option_ref(&option.size, &option.quality)
         )));
     }
-    if price.output_minor_per_token > 0 {
-        if let Some(which) = unbounded {
-            return Err(CatalogError::InvalidGraph(format!(
-                "the {at} lists `image_prices` and also charges `output_minor_per_token`; output tokens on top of per-image prices need `output_tokens` on every image option of deployment `{}`, but {which} has none; set `output_minor_per_token` to 0, or add `output_tokens` to every option",
-                price.deployment
-            )));
-        }
+    if price.output_minor_per_token > 0
+        && let Some(which) = unbounded
+    {
+        return Err(CatalogError::InvalidGraph(format!(
+            "the {at} lists `image_prices` and also charges `output_minor_per_token`; output tokens on top of per-image prices need `output_tokens` on every image option of deployment `{}`, but {which} has none; set `output_minor_per_token` to 0, or add `output_tokens` to every option",
+            price.deployment
+        )));
     }
     Ok(())
 }

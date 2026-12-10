@@ -246,7 +246,7 @@ impl AuditStore {
     }
 }
 
-fn push_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &AuditListFilters) {
+fn push_filters(query: &mut QueryBuilder<Postgres>, filters: &AuditListFilters) {
     if let Some(actor_id) = filters.actor_id {
         query.push(" AND (ae.actor_user_id = ");
         query.push_bind(actor_id);

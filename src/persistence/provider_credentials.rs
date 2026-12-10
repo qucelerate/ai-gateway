@@ -11,7 +11,7 @@
 //! [`record_principals`]: ProviderCredentialStore::record_principals
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use std::str::FromStr as _;
@@ -116,14 +116,14 @@ impl ProviderCredentialStore {
         page_size: u32,
         after: Option<&str>,
     ) -> Result<(Vec<ProviderCredentialMetadata>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, MetadataRow>(&format!(
+        let rows = sqlx::query_as::<_, MetadataRow>(AssertSqlSafe(format!(
             "{}
              WHERE c.organization_id = $1 AND c.deleted_at IS NULL
                AND ($2::text IS NULL OR c.adapter_instance_key > $2)
              ORDER BY c.adapter_instance_key
              LIMIT $3",
             metadata_select()
-        ))
+        )))
         .bind(organization_id.0)
         .bind(after)
         .bind(i64::from(page_size) + 1)
@@ -146,10 +146,10 @@ impl ProviderCredentialStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<ProviderCredentialMetadata>, sqlx::Error> {
-        let row = sqlx::query_as::<_, MetadataRow>(&format!(
+        let row = sqlx::query_as::<_, MetadataRow>(AssertSqlSafe(format!(
             "{} WHERE c.organization_id = $1 AND c.id = $2 AND c.deleted_at IS NULL",
             metadata_select()
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -180,13 +180,13 @@ impl ProviderCredentialStore {
         organization_id: OrganizationId,
         adapter_instance_key: &str,
     ) -> Result<Option<StoredCredential>, sqlx::Error> {
-        sqlx::query_as::<_, StoredCredential>(&format!(
+        sqlx::query_as::<_, StoredCredential>(AssertSqlSafe(format!(
             "SELECT c.family, c.key_id, c.ciphertext, c.principal_digest,
                     coalesce({PRINCIPAL_APPROVED}, false) AS principal_approved
              FROM gateway.provider_credential c
              WHERE c.organization_id = $1 AND c.adapter_instance_key = $2
                AND c.deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(adapter_instance_key)
         .fetch_optional(&self.pool)

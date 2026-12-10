@@ -27,7 +27,7 @@ use gateway::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -379,9 +379,9 @@ impl Harness {
     }
 
     async fn exists(&self, table: &str, column: &str, id: Uuid) -> bool {
-        sqlx::query_scalar(&format!(
+        sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM gateway.{table} WHERE {column} = $1)"
-        ))
+        )))
         .bind(id)
         .fetch_one(&self.pool)
         .await
@@ -565,11 +565,13 @@ async fn the_purge_removes_only_expired_final_data() {
         ("accounting_usage", "reservation_id", expired),
         ("audit_event", "id", old_audit),
     ] {
-        let error = sqlx::query(&format!("DELETE FROM gateway.{table} WHERE {column} = $1"))
-            .bind(id)
-            .execute(&harness.pool)
-            .await
-            .unwrap_err();
+        let error = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM gateway.{table} WHERE {column} = $1"
+        )))
+        .bind(id)
+        .execute(&harness.pool)
+        .await
+        .unwrap_err();
         assert!(
             error.to_string().contains("append-only") || error.to_string().contains("immutable"),
             "{error}"

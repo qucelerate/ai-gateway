@@ -274,10 +274,10 @@ impl RetentionService {
         if let Err(error) = self.store.finish_export(export.id, status, rows).await {
             tracing::warn!(export_id = %export.id, error = ?error, "export record not finished");
         }
-        if status != ExportStatus::Completed {
-            if let Err(error) = self.audit_export(&export, AuditOutcome::Failed).await {
-                tracing::warn!(export_id = %export.id, error = ?error, "export failure not audited");
-            }
+        if status != ExportStatus::Completed
+            && let Err(error) = self.audit_export(&export, AuditOutcome::Failed).await
+        {
+            tracing::warn!(export_id = %export.id, error = ?error, "export failure not audited");
         }
     }
 

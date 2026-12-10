@@ -3,7 +3,7 @@
 //! versions. Deletes are soft, and every state is kept as a revision.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -197,9 +197,9 @@ impl ModelMasterStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Vec<OrgMaster>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, RecordRow>(&format!(
+        let rows = sqlx::query_as::<_, RecordRow>(AssertSqlSafe(format!(
             "{RECORD_SELECT} AND m.deleted_at IS NULL ORDER BY m.slug"
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_all(&self.pool)
         .await?;
@@ -212,9 +212,9 @@ impl ModelMasterStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Vec<OrgMaster>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, RecordRow>(&format!(
+        let rows = sqlx::query_as::<_, RecordRow>(AssertSqlSafe(format!(
             "{RECORD_SELECT} AND m.deleted_at IS NOT NULL ORDER BY m.slug"
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_all(&self.pool)
         .await?;
@@ -236,9 +236,9 @@ impl ModelMasterStore {
         organization_id: OrganizationId,
         slug: &str,
     ) -> Result<Option<OrgMaster>, sqlx::Error> {
-        let row = sqlx::query_as::<_, RecordRow>(&format!(
+        let row = sqlx::query_as::<_, RecordRow>(AssertSqlSafe(format!(
             "{RECORD_SELECT} AND m.slug = $2 AND m.deleted_at IS NULL"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(slug)
         .fetch_optional(&mut *conn)
@@ -423,11 +423,12 @@ impl ModelMasterStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Vec<MasterLink>, sqlx::Error> {
-        let rows =
-            sqlx::query_as::<_, LinkRow>(&format!("{LINK_SELECT} ORDER BY l.family, l.model"))
-                .bind(organization_id.0)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query_as::<_, LinkRow>(AssertSqlSafe(format!(
+            "{LINK_SELECT} ORDER BY l.family, l.model"
+        )))
+        .bind(organization_id.0)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(LinkRow::into_link).collect())
     }
 
@@ -449,9 +450,9 @@ impl ModelMasterStore {
         family: &str,
         model: &str,
     ) -> Result<Option<MasterLink>, sqlx::Error> {
-        let row = sqlx::query_as::<_, LinkRow>(&format!(
+        let row = sqlx::query_as::<_, LinkRow>(AssertSqlSafe(format!(
             "{LINK_SELECT} AND l.family = $2 AND l.model = $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(family)
         .bind(model)

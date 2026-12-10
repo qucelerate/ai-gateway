@@ -6,7 +6,7 @@
 //! a reason and clears its sealed answer and key in the same statement.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -279,16 +279,18 @@ impl SemanticCacheStore {
         // Waits for writes in flight, so the update below sees them; a write
         // that starts later waits for this transaction and then reads the
         // policy it committed.
-        sqlx::query(&format!("SELECT pg_advisory_xact_lock({WRITE_LOCK})"))
-            .bind(organization_id.0)
-            .execute(&mut *conn)
-            .await?;
-        let result = sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT pg_advisory_xact_lock({WRITE_LOCK})"
+        )))
+        .bind(organization_id.0)
+        .execute(&mut *conn)
+        .await?;
+        let result = sqlx::query(AssertSqlSafe(format!(
             "UPDATE gateway.semantic_cache_entry
              SET deleted_at = CURRENT_TIMESTAMP, deleted_reason = $3, deleted_by = $4, {CLEAR}
              WHERE organization_id = $1 AND deleted_at IS NULL
                AND ($2::text[] IS NULL OR alias = ANY($2))"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(aliases)
         .bind(reason.as_str())
@@ -318,12 +320,12 @@ impl SemanticCacheStore {
             None => Ok(None),
             Some(false) => Ok(Some(false)),
             Some(true) => {
-                sqlx::query(&format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "UPDATE gateway.semantic_cache_entry
                      SET deleted_at = CURRENT_TIMESTAMP, deleted_reason = 'marked_wrong',
                          deleted_by = $3, {CLEAR}
                      WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL"
-                ))
+                )))
                 .bind(organization_id.0)
                 .bind(entry_id)
                 .bind(actor.0)
@@ -421,9 +423,9 @@ impl SemanticCacheStore {
             None => (None, None),
         };
         let mut transaction = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT pg_advisory_xact_lock_shared({WRITE_LOCK})"
-        ))
+        )))
         .bind(entry.organization_id.0)
         .execute(&mut *transaction)
         .await?;
@@ -557,7 +559,7 @@ impl SemanticCacheStore {
     /// Ends up to `limit` entries past their TTL, clearing their answers.
     /// Returns how many ended; the worker repeats while a batch fills.
     pub async fn expire(&self, limit: i64) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(AssertSqlSafe(format!(
             "UPDATE gateway.semantic_cache_entry
              SET deleted_at = CURRENT_TIMESTAMP, deleted_reason = 'expired', {CLEAR}
              WHERE id IN (
@@ -566,7 +568,7 @@ impl SemanticCacheStore {
                  ORDER BY expires_at
                  LIMIT $1
                  FOR UPDATE SKIP LOCKED)"
-        ))
+        )))
         .bind(limit)
         .execute(&self.pool)
         .await?;

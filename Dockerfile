@@ -15,7 +15,7 @@
 # digests when a pin changes (scripts/mirror-base-images.sh).
 #
 # The Rust project's own image (same digest as Docker Hub's rust).
-ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.90-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9
+ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
 
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src

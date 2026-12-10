@@ -643,7 +643,7 @@ pub struct SeriesReport {
 
 /// `SELECT` of the per-request columns the measures read, keyed by `key`
 /// and bucketed by `bucket`, from the request joins.
-fn push_measured(sql: &mut QueryBuilder<'_, Postgres>, key: &str, bucket: &str) {
+fn push_measured(sql: &mut QueryBuilder<Postgres>, key: &str, bucket: &str) {
     sql.push(format!(
         "SELECT {key} AS k, {bucket} AS bucket, {CURRENCY} AS currency,
                 {STATUS} AS request_status, lu.usage_id, lu.completeness, lu.input_tokens,
@@ -656,7 +656,7 @@ fn push_measured(sql: &mut QueryBuilder<'_, Postgres>, key: &str, bucket: &str) 
 /// `WHERE` for every dashboard query: the organization, the actor's team
 /// clamp, the window and the slice's filters.
 fn push_slice(
-    sql: &mut QueryBuilder<'_, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     organization_id: OrganizationId,
     authorized_teams: Option<&[TeamId]>,
     slice: &UsageSlice,

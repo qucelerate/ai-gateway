@@ -10,7 +10,7 @@ use gateway::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -553,7 +553,7 @@ async fn native_http_admission_is_exact_durable_and_default_off() {
             .await
             .unwrap();
     sqlx::query("CREATE FUNCTION gateway.native_ingress_test_rollback() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic native receipt failure'; END $$").execute(&pool).await.unwrap();
-    sqlx::query(&format!("CREATE TRIGGER native_ingress_test_rollback AFTER INSERT ON gateway.end_user_admission_receipt FOR EACH ROW WHEN (NEW.organization_id='{}'::uuid) EXECUTE FUNCTION gateway.native_ingress_test_rollback()",org.0)).execute(&pool).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("CREATE TRIGGER native_ingress_test_rollback AFTER INSERT ON gateway.end_user_admission_receipt FOR EACH ROW WHEN (NEW.organization_id='{}'::uuid) EXECUTE FUNCTION gateway.native_ingress_test_rollback()",org.0))).execute(&pool).await.unwrap();
     let rollback = BoundRequest::new(org.0, service, key);
     let failed = rollback.send(&client, &base, &bearer).send().await.unwrap();
     let failed_status = failed.status().as_u16();

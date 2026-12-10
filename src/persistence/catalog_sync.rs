@@ -9,7 +9,7 @@
 use std::{collections::HashMap, str::FromStr};
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::persistence::notifications::NotificationChange;
@@ -642,14 +642,14 @@ impl CatalogSyncStore {
         family: &str,
         requested_by: UserAccountId,
     ) -> Result<Option<SyncJobView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, JobRow>(&format!(
+        let row = sqlx::query_as::<_, JobRow>(AssertSqlSafe(format!(
             "INSERT INTO gateway.catalog_sync_job
                  (id, organization_id, adapter_instance_key, family, trigger, requested_by)
              VALUES ($1, $2, $3, $4, 'manual', $5)
              ON CONFLICT (organization_id, adapter_instance_key)
                  WHERE status IN ('queued', 'running') DO NOTHING
              RETURNING {JOB_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(organization_id.0)
         .bind(adapter_instance_key)
@@ -665,10 +665,10 @@ impl CatalogSyncStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<SyncJobView>, sqlx::Error> {
-        let row = sqlx::query_as::<_, JobRow>(&format!(
+        let row = sqlx::query_as::<_, JobRow>(AssertSqlSafe(format!(
             "SELECT {JOB_COLUMNS} FROM gateway.catalog_sync_job
              WHERE organization_id = $1 AND id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(&self.pool)
@@ -684,14 +684,14 @@ impl CatalogSyncStore {
         page_size: u32,
         after: Option<(DateTime<Utc>, Uuid)>,
     ) -> Result<(Vec<SyncJobView>, bool), sqlx::Error> {
-        let rows = sqlx::query_as::<_, JobRow>(&format!(
+        let rows = sqlx::query_as::<_, JobRow>(AssertSqlSafe(format!(
             "SELECT {JOB_COLUMNS} FROM gateway.catalog_sync_job
              WHERE organization_id = $1
                AND ($2::text IS NULL OR adapter_instance_key = $2)
                AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4))
              ORDER BY created_at DESC, id DESC
              LIMIT $5"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(adapter_instance_key)
         .bind(after.map(|(created_at, _)| created_at))
@@ -879,12 +879,12 @@ impl CatalogSyncStore {
         .fetch_all(&mut *tx)
         .await?;
         let mut last_jobs: HashMap<String, SyncJobView> = HashMap::new();
-        for row in sqlx::query_as::<_, JobRow>(&format!(
+        for row in sqlx::query_as::<_, JobRow>(AssertSqlSafe(format!(
             "SELECT DISTINCT ON (adapter_instance_key) {JOB_COLUMNS}
              FROM gateway.catalog_sync_job
              WHERE organization_id = $1
              ORDER BY adapter_instance_key, created_at DESC, id DESC"
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_all(&mut *tx)
         .await?

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -231,10 +231,10 @@ impl ModelAgreementStore {
         adapter_instance_key: &str,
         family: &str,
     ) -> Result<HashMap<String, StoredAgreement>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, AgreementRow>(&format!(
+        Ok(sqlx::query_as::<_, AgreementRow>(AssertSqlSafe(format!(
             "SELECT {AGREEMENT_COLUMNS} FROM gateway.model_agreement
              WHERE organization_id = $1 AND adapter_instance_key = $2 AND family = $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(adapter_instance_key)
         .bind(family)

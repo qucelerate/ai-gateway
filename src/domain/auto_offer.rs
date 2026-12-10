@@ -149,14 +149,13 @@ pub struct InvalidLocation;
 
 impl AutoOfferInput {
     pub fn validate(self) -> Result<Self, InvalidLocation> {
-        if let Some(location) = &self.location {
-            if location.is_empty()
+        if let Some(location) = &self.location
+            && (location.is_empty()
                 || location.len() > MAX_LOCATION_BYTES
                 || location.trim() != location
-                || location.chars().any(char::is_control)
-            {
-                return Err(InvalidLocation);
-            }
+                || location.chars().any(char::is_control))
+        {
+            return Err(InvalidLocation);
         }
         Ok(self)
     }

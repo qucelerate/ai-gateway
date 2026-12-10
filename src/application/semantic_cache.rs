@@ -108,10 +108,10 @@ impl SemanticCache {
 
     async fn policy(&self, organization_id: OrganizationId) -> Option<Arc<CachePolicyView>> {
         let now = Instant::now();
-        if let Some((read, policy)) = self.lock_policies().get(&organization_id.0) {
-            if now.duration_since(*read) < POLICY_TTL {
-                return Some(policy.clone());
-            }
+        if let Some((read, policy)) = self.lock_policies().get(&organization_id.0)
+            && now.duration_since(*read) < POLICY_TTL
+        {
+            return Some(policy.clone());
         }
         match self.inner.store.serving_policy(organization_id).await {
             Ok(policy) => {

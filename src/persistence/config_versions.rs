@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -621,13 +621,15 @@ impl ConfigStore {
         &self,
         organization: OrganizationId,
     ) -> Result<Option<LoadedVersion>, ConfigStoreError> {
-        sqlx::query_as::<_, VersionRow>(&format!("{SERVED} WHERE s.organization_id = $2"))
-            .bind(i64::MAX)
-            .bind(organization.0)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(VersionRow::load)
-            .transpose()
+        sqlx::query_as::<_, VersionRow>(AssertSqlSafe(format!(
+            "{SERVED} WHERE s.organization_id = $2"
+        )))
+        .bind(i64::MAX)
+        .bind(organization.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(VersionRow::load)
+        .transpose()
     }
 
     /// Records that this process is alive and what it has applied.
@@ -973,9 +975,9 @@ impl ConfigSnapshot {
             }
             Some(organizations) => {
                 let ids: Vec<Uuid> = organizations.iter().map(|id| id.0).collect();
-                sqlx::query_as::<_, VersionRow>(&format!(
+                sqlx::query_as::<_, VersionRow>(AssertSqlSafe(format!(
                     "{SERVED} WHERE s.organization_id = ANY($2)"
-                ))
+                )))
                 .bind(upto)
                 .bind(ids)
                 .fetch_all(&mut *self.tx)

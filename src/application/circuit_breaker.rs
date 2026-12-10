@@ -461,10 +461,9 @@ impl CircuitBreakers {
             circuit: Circuit::HalfOpen { probe, .. },
             ..
         }) = self.circuits().entries.get_mut(&permit.key)
+            && probe.is_some_and(|probe| permit.probe == Some(probe.id))
         {
-            if probe.is_some_and(|probe| permit.probe == Some(probe.id)) {
-                *probe = None;
-            }
+            *probe = None;
         }
     }
 
@@ -835,10 +834,10 @@ impl Stream for GuardedStream {
             }
             _ => None,
         };
-        if let Some(outcome) = outcome {
-            if let Some(timer) = this.timer.take() {
-                timer.finish(outcome);
-            }
+        if let Some(outcome) = outcome
+            && let Some(timer) = this.timer.take()
+        {
+            timer.finish(outcome);
         }
         item
     }

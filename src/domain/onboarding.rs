@@ -386,10 +386,10 @@ impl OnboardingIdentities {
             .azure_consent_redirect
             .as_ref()
             .ok_or(OnboardingError::Unavailable)?;
-        if let Some(resource) = resource_id {
-            if !azure_resource_id(resource) {
-                return Err(OnboardingError::AzureResource);
-            }
+        if let Some(resource) = resource_id
+            && !azure_resource_id(resource)
+        {
+            return Err(OnboardingError::AzureResource);
         }
         if batch && foundry {
             return Err(OnboardingError::AzureBatch);

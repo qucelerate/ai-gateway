@@ -63,12 +63,12 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
         return Err(invalid("the request body must be a JSON object"));
     };
     // The SDK may repeat the model in the body; it must agree with the path.
-    if let Some(named) = body.remove("model") {
-        if named.as_str().map(model_name) != Some(model) {
-            return Err(invalid(
-                "model in the body must match the model in the path",
-            ));
-        }
+    if let Some(named) = body.remove("model")
+        && named.as_str().map(model_name) != Some(model)
+    {
+        return Err(invalid(
+            "model in the body must match the model in the path",
+        ));
     }
     let contents = match body.remove("contents") {
         Some(Value::Array(contents)) if !contents.is_empty() => contents,
@@ -986,12 +986,12 @@ pub fn image_body(model: &str, body: Value) -> Result<ImageGenerationBody, Inval
     let Value::Object(mut body) = body else {
         return Err(invalid("the request body must be a JSON object"));
     };
-    if let Some(named) = body.remove("model") {
-        if named.as_str().map(model_name) != Some(model) {
-            return Err(invalid(
-                "model in the body must match the model in the path",
-            ));
-        }
+    if let Some(named) = body.remove("model")
+        && named.as_str().map(model_name) != Some(model)
+    {
+        return Err(invalid(
+            "model in the body must match the model in the path",
+        ));
     }
     let contents = match body.remove("contents") {
         Some(Value::Array(contents)) => contents,
@@ -1049,15 +1049,15 @@ pub fn image_body(model: &str, body: Value) -> Result<ImageGenerationBody, Inval
             "generationConfig.{name} is not supported on an image request"
         )));
     }
-    if let Some(Value::Array(modalities)) = config.get("responseModalities") {
-        if modalities.iter().any(|m| {
+    if let Some(Value::Array(modalities)) = config.get("responseModalities")
+        && modalities.iter().any(|m| {
             !m.as_str()
                 .is_some_and(|m| m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("text"))
-        }) {
-            return Err(invalid(
-                "generationConfig.responseModalities may ask for TEXT and IMAGE only",
-            ));
-        }
+        })
+    {
+        return Err(invalid(
+            "generationConfig.responseModalities may ask for TEXT and IMAGE only",
+        ));
     }
     let n = match config.get("candidateCount") {
         None | Some(Value::Null) => None,
@@ -1299,12 +1299,12 @@ fn embed_request_text(model: &str, body: Value) -> Result<String, Invalid> {
     let Value::Object(mut body) = body else {
         return Err(invalid("the request body must be a JSON object"));
     };
-    if let Some(named) = body.remove("model") {
-        if named.as_str().map(model_name) != Some(model) {
-            return Err(invalid(
-                "model in the body must match the model in the path",
-            ));
-        }
+    if let Some(named) = body.remove("model")
+        && named.as_str().map(model_name) != Some(model)
+    {
+        return Err(invalid(
+            "model in the body must match the model in the path",
+        ));
     }
     let text = embed_text(body.remove("content"))?;
     embed_options(&body)?;

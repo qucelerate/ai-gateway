@@ -21,7 +21,7 @@ use gateway::{
     persistence::end_users::EndUserStore,
     provider::{ChatEventStream, InferenceProviderAdapter},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 static DATABASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -305,7 +305,7 @@ async fn expiry_at_the_final_reservation_decision_rolls_back_all_holds() {
             .fetch_one(&app.pool)
             .await
             .unwrap();
-    sqlx::raw_sql(&format!("CREATE FUNCTION gateway.test_admission_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.organization_id='{}'::uuid THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$; CREATE TRIGGER test_admission_delay BEFORE INSERT ON gateway.accounting_reservation FOR EACH ROW EXECUTE FUNCTION gateway.test_admission_delay();", app.organization)).execute(&app.pool).await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!("CREATE FUNCTION gateway.test_admission_delay() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.organization_id='{}'::uuid THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$; CREATE TRIGGER test_admission_delay BEFORE INSERT ON gateway.accounting_reservation FOR EACH ROW EXECUTE FUNCTION gateway.test_admission_delay();", app.organization))).execute(&app.pool).await.unwrap();
     identity.admission_constraints.as_mut().unwrap().deadline_ms =
         Utc::now().timestamp_millis() + 200;
     let result = bound_chat(&app, &identity, &Uuid::new_v4().to_string()).await;

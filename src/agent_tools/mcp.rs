@@ -1327,10 +1327,10 @@ fn arguments(tool: &Tool, given: &Value) -> Result<Args, String> {
         args.options.insert(option, value);
     }
     // The optional cloud of get_cloud_instructions is a word, not an option.
-    if tool.name == "get_cloud_instructions" {
-        if let Some(cloud) = args.options.remove("cloud") {
-            args.positional.push(cloud);
-        }
+    if tool.name == "get_cloud_instructions"
+        && let Some(cloud) = args.options.remove("cloud")
+    {
+        args.positional.push(cloud);
     }
     Ok(args)
 }

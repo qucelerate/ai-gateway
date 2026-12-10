@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
 
 use crate::domain::{
     identity::OrganizationId,
@@ -78,7 +78,7 @@ impl ModelEvidenceStore {
     pub async fn record(&self, observation: &Observation) -> Result<(), sqlx::Error> {
         let state = observation.verdict.state();
         let verified_at = (state == EvidenceState::Verified).then_some(observation.observed_at);
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO gateway.catalog_model_evidence AS e
                  (organization_id, adapter_instance_key, family, model, state, reason, source,
                   deployment, provider_status, provider_code, observed_at, verified_at,
@@ -105,7 +105,7 @@ impl ModelEvidenceStore {
                      ELSE EXCLUDED.refused_since END,
                  -- GREATEST ignores NULLs.
                  verified_at = GREATEST(e.verified_at, EXCLUDED.verified_at)"
-        ))
+        )))
         .bind(observation.key.organization_id.0)
         .bind(&observation.key.adapter_instance_key)
         .bind(&observation.key.family)
@@ -153,10 +153,10 @@ impl ModelEvidenceStore {
         adapter_instance_key: &str,
         family: &str,
     ) -> Result<HashMap<String, EvidenceView>, sqlx::Error> {
-        let rows: Vec<EvidenceRow> = sqlx::query_as(&format!(
+        let rows: Vec<EvidenceRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {EVIDENCE_COLUMNS} FROM gateway.catalog_model_evidence
              WHERE organization_id = $1 AND adapter_instance_key = $2 AND family = $3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(adapter_instance_key)
         .bind(family)

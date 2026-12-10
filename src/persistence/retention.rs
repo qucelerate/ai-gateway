@@ -10,7 +10,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::admin::{AdminStoreError, insert_audit};
@@ -168,11 +168,11 @@ impl RetentionStore {
         sqlx::query("SET LOCAL gateway.retention_purge = 'on'")
             .execute(&mut *tx)
             .await?;
-        let days: Option<i32> = sqlx::query_scalar::<_, Option<i32>>(&format!(
+        let days: Option<i32> = sqlx::query_scalar::<_, Option<i32>>(AssertSqlSafe(format!(
             "SELECT {} FROM gateway.organization_retention_policy
              WHERE organization_id = $1 FOR NO KEY UPDATE",
             kind.column()
-        ))
+        )))
         .bind(organization_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -347,17 +347,19 @@ impl RetentionStore {
                 utc("e.occurred_at")
             ),
         };
-        let rows = sqlx::query_as::<_, (DateTime<Utc>, Uuid, sqlx::types::Json<Value>)>(&sql)
-            .bind(organization_id.0)
-            .bind(query.from)
-            .bind(query.to)
-            .bind(after.map(|(at, _)| at))
-            .bind(after.map_or(Uuid::nil(), |(_, id)| id))
-            .bind(limit)
-            .bind(query.batch)
-            .bind(&query.model_master)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query_as::<_, (DateTime<Utc>, Uuid, sqlx::types::Json<Value>)>(
+            AssertSqlSafe(sql),
+        )
+        .bind(organization_id.0)
+        .bind(query.from)
+        .bind(query.to)
+        .bind(after.map(|(at, _)| at))
+        .bind(after.map_or(Uuid::nil(), |(_, id)| id))
+        .bind(limit)
+        .bind(query.batch)
+        .bind(&query.model_master)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .map(|(at, id, row)| {
@@ -495,9 +497,9 @@ async fn purge_reservations(
         "accounting_usage",
         "accounting_price_snapshot",
     ] {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM gateway.{table} WHERE reservation_id = ANY($1)"
-        ))
+        )))
         .bind(&ids)
         .execute(&mut **tx)
         .await?;

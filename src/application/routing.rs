@@ -75,10 +75,9 @@ impl RouteEvidence {
             if let Some((at, models)) = cache
                 .get(&organization)
                 .and_then(|entry| entry.read.as_ref())
+                && at.elapsed() < EVIDENCE_TTL
             {
-                if at.elapsed() < EVIDENCE_TTL {
-                    return models.clone();
-                }
+                return models.clone();
             }
             if cache.len() >= MAX_ORGANIZATIONS && !cache.contains_key(&organization) {
                 cache.clear();

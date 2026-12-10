@@ -7,7 +7,7 @@
 //! are never double counted.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -586,7 +586,7 @@ impl ReportingStore {
              ORDER BY currency, confidence"
         );
         let rows = bind_usage_scope(
-            sqlx::query_as::<_, AggregateRow>(&sql),
+            sqlx::query_as::<_, AggregateRow>(AssertSqlSafe(sql)),
             organization_id,
             authorized_teams,
             query,
@@ -647,7 +647,7 @@ impl ReportingStore {
             None => (None, None, None, None),
         };
         let rows = bind_usage_scope(
-            sqlx::query_as::<_, AggregateRow>(&sql),
+            sqlx::query_as::<_, AggregateRow>(AssertSqlSafe(sql)),
             organization_id,
             authorized_teams,
             query,
@@ -706,12 +706,12 @@ impl ReportingStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, TraceSummaryRow>(&format!(
+        let rows = sqlx::query_as::<_, TraceSummaryRow>(AssertSqlSafe(format!(
             "SELECT {TRACE_COLUMNS} {TRACE_FROM}
              WHERE t.organization_id = $1
                AND ($2::uuid[] IS NULL OR t.team_id = ANY($2))
                AND t.id = ANY($3)"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(team_clamp(authorized_teams))
         .bind(ids)
@@ -841,7 +841,7 @@ impl ReportingStore {
                AND t.id = $2
                AND ($3::uuid[] IS NULL OR t.team_id = ANY($3))"
         );
-        let row = sqlx::query_as::<_, TraceDetailRow>(&sql)
+        let row = sqlx::query_as::<_, TraceDetailRow>(AssertSqlSafe(sql))
             .bind(organization_id.0)
             .bind(trace_id)
             .bind(team_clamp(authorized_teams))
@@ -861,14 +861,14 @@ impl ReportingStore {
             ReconciliationStatusFilter::All => None,
             other => Some(other.as_str()),
         };
-        let rows = sqlx::query_as::<_, ReconciliationRow>(&format!(
+        let rows = sqlx::query_as::<_, ReconciliationRow>(AssertSqlSafe(format!(
             "{RECONCILIATION_SELECT}
              WHERE c.organization_id = $1
                AND ($2::text IS NULL OR c.status = $2)
                AND ($3::timestamptz IS NULL OR (c.created_at, c.id) > ($3, $4::uuid))
              ORDER BY c.created_at ASC, c.id ASC
              LIMIT $5"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(status)
         .bind(keyset.map(|keyset| keyset.at))
@@ -889,10 +889,10 @@ impl ReportingStore {
         organization_id: OrganizationId,
         item_id: Uuid,
     ) -> Result<Option<ReconciliationItem>, ReportingStoreError> {
-        let row = sqlx::query_as::<_, ReconciliationRow>(&format!(
+        let row = sqlx::query_as::<_, ReconciliationRow>(AssertSqlSafe(format!(
             "{RECONCILIATION_SELECT}
              WHERE c.organization_id = $1 AND c.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(item_id)
         .fetch_optional(conn)
@@ -981,7 +981,7 @@ fn trace_dimension(dimension: TraceDimension) -> &'static str {
 /// `WHERE` for the trace list and summary: the organization, the actor's
 /// team clamp and the query's filters.
 fn push_trace_filters(
-    sql: &mut QueryBuilder<'_, Postgres>,
+    sql: &mut QueryBuilder<Postgres>,
     organization_id: OrganizationId,
     authorized_teams: Option<&[TeamId]>,
     query: &TraceQuery,

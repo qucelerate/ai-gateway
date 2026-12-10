@@ -504,11 +504,9 @@ async fn pump(
                 break;
             }
         }
-        if client_open {
-            if let Some(close) = out.close.take() {
-                close_socket(&mut sink, close).await;
-                client_open = false;
-            }
+        if client_open && let Some(close) = out.close.take() {
+            close_socket(&mut sink, close).await;
+            client_open = false;
         }
         if client_open {
             queue.extend(out.session.drain(..));

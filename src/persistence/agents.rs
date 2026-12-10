@@ -5,7 +5,7 @@
 //! coordinator or an operator's bootstrap; only token digests are stored.
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
@@ -156,20 +156,20 @@ impl AgentStore {
         organization_id: OrganizationId,
         agent_id: Option<Uuid>,
     ) -> Result<Vec<AgentView>, sqlx::Error> {
-        let agents = sqlx::query_as::<_, AgentRow>(&format!(
+        let agents = sqlx::query_as::<_, AgentRow>(AssertSqlSafe(format!(
             "SELECT {AGENT_COLUMNS} FROM {AGENT_FROM}
              WHERE a.organization_id = $1 AND ($2::uuid IS NULL OR a.user_id = $2)
              ORDER BY a.name"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(agent_id)
         .fetch_all(&mut *conn)
         .await?;
-        let tokens = sqlx::query_as::<_, TokenRow>(&format!(
+        let tokens = sqlx::query_as::<_, TokenRow>(AssertSqlSafe(format!(
             "SELECT {TOKEN_COLUMNS} FROM gateway.agent_token
              WHERE organization_id = $1 AND ($2::uuid IS NULL OR agent_user_id = $2)
              ORDER BY created_at DESC, id"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(agent_id)
         .fetch_all(&mut *conn)
@@ -203,10 +203,10 @@ impl AgentStore {
         organization_id: OrganizationId,
         token_id: Uuid,
     ) -> Result<Option<AgentTokenView>, sqlx::Error> {
-        Ok(sqlx::query_as::<_, TokenRow>(&format!(
+        Ok(sqlx::query_as::<_, TokenRow>(AssertSqlSafe(format!(
             "SELECT {TOKEN_COLUMNS} FROM gateway.agent_token
              WHERE organization_id = $1 AND id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(token_id)
         .fetch_optional(&mut *conn)
@@ -221,12 +221,12 @@ impl AgentStore {
         organization_id: OrganizationId,
         agent_id: Uuid,
     ) -> Result<Option<MembershipRole>, sqlx::Error> {
-        let role = sqlx::query_scalar::<_, String>(&format!(
+        let role = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
             "SELECT m.role FROM {AGENT_FROM}
              WHERE a.organization_id = $1 AND a.user_id = $2
                AND u.enabled AND m.enabled AND a.disabled_at IS NULL
              FOR UPDATE OF a"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(agent_id)
         .fetch_optional(&mut *conn)

@@ -65,10 +65,10 @@ impl RetentionPolicyInput {
         }
         // A trace goes with its reservation, so keeping traces longer than
         // usage, or indefinitely while usage expires, cannot be honored.
-        if let Some(usage) = self.usage_days {
-            if self.trace_days.is_none_or(|trace| trace > usage) {
-                return Err(RetentionPolicyError::TraceOutlivesUsage);
-            }
+        if let Some(usage) = self.usage_days
+            && self.trace_days.is_none_or(|trace| trace > usage)
+        {
+            return Err(RetentionPolicyError::TraceOutlivesUsage);
         }
         Ok(self)
     }

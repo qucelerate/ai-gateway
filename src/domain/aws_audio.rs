@@ -246,7 +246,9 @@ pub fn polly_output(format: SpeechFormat) -> Option<(&'static str, &'static str)
 /// sample `j` is read at input position `j * 2 / 3`.
 pub fn resample_16k_to_24k(pcm: &[u8]) -> Vec<u8> {
     let input: Vec<i32> = pcm
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| i32::from(i16::from_le_bytes([pair[0], pair[1]])))
         .collect();
     if input.is_empty() {
@@ -495,7 +497,9 @@ mod tests {
             .collect();
         let out = resample_16k_to_24k(&input);
         let samples: Vec<i16> = out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         assert_eq!(samples, vec![0, 200, 400, 600, 800, 900]);

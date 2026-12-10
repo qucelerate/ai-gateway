@@ -20,7 +20,7 @@ use gateway::{
     domain::identity::{ApiKeyScope, MembershipRole},
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 const PEPPER: &str = "batch-worker-test-pepper-00000000000";
@@ -668,10 +668,10 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     let hold = |lease: &'static str| {
         let pool = pool.clone();
         async move {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "UPDATE gateway.batch SET lease_token = gen_random_uuid(), lease_expires_at = '{lease}'
                  WHERE organization_id = $1 AND id = $2"
-            ))
+            )))
             .bind(org)
             .bind(lost)
             .execute(&pool)
@@ -725,10 +725,10 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     let hold_resumed = |lease: &'static str| {
         let pool = pool.clone();
         async move {
-            sqlx::query(&format!(
+            sqlx::query(AssertSqlSafe(format!(
                 "UPDATE gateway.batch SET lease_token = gen_random_uuid(), lease_expires_at = '{lease}'
                  WHERE organization_id = $1 AND id = $2"
-            ))
+            )))
             .bind(org)
             .bind(resumed)
             .execute(&pool)

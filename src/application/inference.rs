@@ -390,10 +390,10 @@ pub(crate) fn check_capabilities(
     if request.uses_structured_output() && !alias.structured_output {
         return Err(InferenceFacadeError::StructuredOutputUnsupported);
     }
-    if let Some(effort) = request.reasoning_effort {
-        if !alias.reasoning_efforts.contains(&effort) {
-            return Err(InferenceFacadeError::ReasoningEffortUnsupported);
-        }
+    if let Some(effort) = request.reasoning_effort
+        && !alias.reasoning_efforts.contains(&effort)
+    {
+        return Err(InferenceFacadeError::ReasoningEffortUnsupported);
     }
     check_tools(alias, request)
 }

@@ -148,13 +148,12 @@ impl IdentityProviderInput {
         {
             return Err(IdentityProviderError::InvalidClientId);
         }
-        if let Some(secret) = &self.client_secret {
-            if secret.is_empty()
+        if let Some(secret) = &self.client_secret
+            && (secret.is_empty()
                 || secret.len() > MAX_CLIENT_SECRET_BYTES
-                || secret.chars().any(char::is_control)
-            {
-                return Err(IdentityProviderError::InvalidClientSecret);
-            }
+                || secret.chars().any(char::is_control))
+        {
+            return Err(IdentityProviderError::InvalidClientSecret);
         }
         Ok(ValidIdentityProvider {
             issuer,

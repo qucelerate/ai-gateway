@@ -8,7 +8,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -141,13 +141,13 @@ impl IdentityProviderStore {
         organization_id: OrganizationId,
         lock: bool,
     ) -> Result<Option<ProviderState>, sqlx::Error> {
-        let row = sqlx::query_as::<_, ProviderRow>(&format!(
+        let row = sqlx::query_as::<_, ProviderRow>(AssertSqlSafe(format!(
             "SELECT id, organization_id, enabled, active_configuration_id,
                     pending_configuration_id
              FROM gateway.organization_identity_provider
              WHERE organization_id = $1{}",
             if lock { " FOR UPDATE" } else { "" }
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_optional(&mut *conn)
         .await?;
@@ -175,11 +175,11 @@ impl IdentityProviderStore {
         organization_id: OrganizationId,
         id: Uuid,
     ) -> Result<Option<StoredConfiguration>, sqlx::Error> {
-        sqlx::query_as::<_, StoredConfiguration>(&format!(
+        sqlx::query_as::<_, StoredConfiguration>(AssertSqlSafe(format!(
             "SELECT {CONFIGURATION_COLUMNS}
              FROM gateway.identity_provider_configuration c
              WHERE c.organization_id = $1 AND c.id = $2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id)
         .fetch_optional(conn)
@@ -208,14 +208,14 @@ impl IdentityProviderStore {
         &self,
         slug: &str,
     ) -> Result<Option<StoredConfiguration>, sqlx::Error> {
-        sqlx::query_as::<_, StoredConfiguration>(&format!(
+        sqlx::query_as::<_, StoredConfiguration>(AssertSqlSafe(format!(
             "SELECT {CONFIGURATION_COLUMNS}
              FROM gateway.organization o
              JOIN gateway.organization_identity_provider p ON p.organization_id = o.id
              JOIN gateway.identity_provider_configuration c
                ON c.organization_id = p.organization_id AND c.id = p.active_configuration_id
              WHERE o.slug = $1 AND o.deleted_at IS NULL AND o.suspended_at IS NULL AND p.enabled"
-        ))
+        )))
         .bind(slug)
         .fetch_optional(&self.pool)
         .await
@@ -226,14 +226,14 @@ impl IdentityProviderStore {
         &self,
         organization_id: OrganizationId,
     ) -> Result<Option<StoredConfiguration>, sqlx::Error> {
-        sqlx::query_as::<_, StoredConfiguration>(&format!(
+        sqlx::query_as::<_, StoredConfiguration>(AssertSqlSafe(format!(
             "SELECT {CONFIGURATION_COLUMNS}
              FROM gateway.organization_identity_provider p
              JOIN gateway.organization o ON o.id = p.organization_id AND o.suspended_at IS NULL
              JOIN gateway.identity_provider_configuration c
                ON c.organization_id = p.organization_id AND c.id = p.active_configuration_id
              WHERE p.organization_id = $1 AND p.enabled"
-        ))
+        )))
         .bind(organization_id.0)
         .fetch_optional(&self.pool)
         .await

@@ -170,12 +170,11 @@ pub(crate) async fn google(response: Response, id: &str) -> Response {
 /// a new request, as it is on Google's API.
 fn shared_headers(headers: &HeaderMap) -> HeaderMap {
     let mut shared = headers.clone();
-    if !shared.contains_key("authorization") {
-        if let Some(key) = headers.get(GOOGLE_KEY_HEADER).and_then(|v| v.to_str().ok()) {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.trim())) {
-                shared.insert("authorization", value);
-            }
-        }
+    if !shared.contains_key("authorization")
+        && let Some(key) = headers.get(GOOGLE_KEY_HEADER).and_then(|v| v.to_str().ok())
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.trim()))
+    {
+        shared.insert("authorization", value);
     }
     if !shared.contains_key(IDEMPOTENCY_HEADER) {
         let key = format!("gemini-{}", uuid::Uuid::new_v4());
@@ -216,10 +215,10 @@ async fn gemini(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if request_method == axum::http::Method::OPTIONS {
-        if let Some(response) = crate::transport::browser::preflight(&headers) {
-            return response;
-        }
+    if request_method == axum::http::Method::OPTIONS
+        && let Some(response) = crate::transport::browser::preflight(&headers)
+    {
+        return response;
     }
     let origin = headers.get(axum::http::header::ORIGIN).cloned();
     let mut response = served(state, request_method, rest, headers, body).await;

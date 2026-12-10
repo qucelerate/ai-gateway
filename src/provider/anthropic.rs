@@ -1123,10 +1123,10 @@ fn optional_count(value: &Value, field: &str) -> Result<Option<u64>, ProviderErr
 /// `output_tokens`): any non-zero one fails closed.
 fn validate_unsupported_usage(value: &Value) -> Result<(), ProviderError> {
     for field in ["cached_input_tokens", "reasoning_tokens", "other_tokens"] {
-        if let Some(value) = value.get(field) {
-            if value.as_u64() != Some(0) {
-                return Err(protocol_error());
-            }
+        if let Some(value) = value.get(field)
+            && value.as_u64() != Some(0)
+        {
+            return Err(protocol_error());
         }
     }
     Ok(())

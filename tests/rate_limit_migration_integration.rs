@@ -5,7 +5,7 @@
 //! it. Each migration now strongly locks one busy table, and gives up after
 //! `lock_timeout` to be tried again.
 
-use std::{borrow::Cow, env, str::FromStr, time::Duration};
+use std::{env, str::FromStr, time::Duration};
 
 use sqlx::{
     Connection, Executor, PgConnection, PgPool,
@@ -44,18 +44,12 @@ async fn database_before(url: &str) -> PgConnectOptions {
         .execute("SET search_path TO gateway, public")
         .await
         .unwrap();
-    let before = Migrator {
-        migrations: Cow::Owned(
-            ALL.migrations
-                .iter()
-                .filter(|migration| migration.version < FIRST)
-                .cloned()
-                .collect(),
-        ),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    };
+    let before = Migrator::with_migrations(
+        ALL.iter()
+            .filter(|migration| migration.version < FIRST)
+            .cloned()
+            .collect(),
+    );
     before.run(&mut connection).await.unwrap();
     connection.close().await.unwrap();
     options

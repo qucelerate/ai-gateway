@@ -19,7 +19,7 @@ fn database_guard() -> MutexGuard<'static, ()> {
 }
 
 use gateway::doctor::{Options, Status, connect, diagnose};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 
 const PEPPER: &str = "doctor-test-pepper-0000000000000000";
 
@@ -161,7 +161,7 @@ async fn the_doctor_session_is_read_only_and_bounded() {
     let mut connection = connect(&url).await.unwrap();
     let setting = |name: &'static str| format!("SELECT current_setting('{name}')");
     let mut show = async |name: &'static str| -> String {
-        sqlx::query_scalar(&setting(name))
+        sqlx::query_scalar(AssertSqlSafe(setting(name)))
             .fetch_one(&mut connection)
             .await
             .unwrap()
@@ -219,17 +219,17 @@ async fn the_data_plane_role_passes_its_grant_check() {
     // The data plane cannot read the migration history: skipped, not failed.
     assert_ne!(check("database.migrations").status, Status::Fail);
     for privilege in ["SELECT", "INSERT"] {
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON gateway.end_user_admission_receipt FROM gateway_data_plane"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
         let missing = diagnose(&vars, Options::default()).await;
         // Restore before asserting so a failed regression cannot poison later fixtures.
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "GRANT {privilege} ON gateway.end_user_admission_receipt TO gateway_data_plane"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();

@@ -18,7 +18,7 @@ use crate::persistence::rate_leases::RateLimitLeases;
 use crate::persistence::rate_limits::{Admission, RateLimitBreach, RateLimitStore, TokenDemand};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use std::{collections::HashSet, num::NonZeroU32, sync::Arc, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
@@ -182,7 +182,7 @@ impl AccountingStore {
             "SELECT organization_id, id FROM gateway.quota_bucket WHERE {} AND end_user_id IS NULL",
             scope_sql("$5")
         );
-        match sqlx::query_as::<_, (Uuid, Uuid)>(&sql)
+        match sqlx::query_as::<_, (Uuid, Uuid)>(AssertSqlSafe(sql))
             .bind(scope.organization_id.0)
             .bind(scope.team_id.map(|v| v.0))
             .bind(scope.service_account_id.map(|v| v.0))
@@ -661,7 +661,7 @@ impl AccountingStore {
         organization_id: OrganizationId,
         id: ReservationId,
     ) -> Result<Option<Reservation>, AccountingStoreError> {
-        let row = sqlx::query_as::<_, ReservationRow>(&format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2")).bind(organization_id.0).bind(id.0).fetch_optional(&self.pool).await?;
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2"))).bind(organization_id.0).bind(id.0).fetch_optional(&self.pool).await?;
         row.map(ReservationRow::domain).transpose()
     }
 
@@ -670,9 +670,9 @@ impl AccountingStore {
         organization_id: OrganizationId,
         idempotency_key: &str,
     ) -> Result<Option<Reservation>, AccountingStoreError> {
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND service_account_id IS NULL AND idempotency_key=$2"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(idempotency_key)
         .fetch_optional(&self.pool)
@@ -686,9 +686,9 @@ impl AccountingStore {
         service_account_id: ServiceAccountId,
         idempotency_key: &str,
     ) -> Result<Option<Reservation>, AccountingStoreError> {
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(service_account_id.0)
         .bind(idempotency_key)
@@ -761,15 +761,15 @@ impl AccountingStore {
         // A missing row cannot be locked by SELECT ... FOR UPDATE. Serialize
         // first use of each tenant/idempotency-key pair before checking for
         // an existing reservation so only one transaction can create it.
-        if let Some(binding) = &request.native_binding {
-            if !binding.matches(
+        if let Some(binding) = &request.native_binding
+            && !binding.matches(
                 &request.scope,
                 request.end_user.as_deref(),
                 request.api_key_id,
                 request.admission_constraints,
-            ) {
-                return Err(AccountingStoreError::IdempotencyConflict);
-            }
+            )
+        {
+            return Err(AccountingStoreError::IdempotencyConflict);
         }
         let lock_key = request
             .native_binding
@@ -779,7 +779,7 @@ impl AccountingStore {
         // Consult even when the incoming request drops constraints. Retention
         // cannot make an admitted key available for a new request.
         let retained = super::admission_receipts::existing(&mut tx, &request).await?;
-        let existing = sqlx::query_as::<_, ReservationRow>(&format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND service_account_id IS NOT DISTINCT FROM $2 AND idempotency_key=$3 FOR UPDATE")).bind(request.scope.organization_id.0).bind(request.scope.service_account_id.map(|id| id.0)).bind(&request.idempotency_key).fetch_optional(&mut *tx).await?;
+        let existing = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND service_account_id IS NOT DISTINCT FROM $2 AND idempotency_key=$3 FOR UPDATE"))).bind(request.scope.organization_id.0).bind(request.scope.service_account_id.map(|id| id.0)).bind(&request.idempotency_key).fetch_optional(&mut *tx).await?;
         if let Some(row) = existing {
             if row.fingerprint != request.fingerprint {
                 return Err(AccountingStoreError::IdempotencyConflict);
@@ -947,7 +947,7 @@ impl AccountingStore {
         let mut locked = if free {
             Vec::new()
         } else {
-            sqlx::query_as::<_, LockedBucketRow>(&sql)
+            sqlx::query_as::<_, LockedBucketRow>(AssertSqlSafe(sql))
                 .bind(request.scope.organization_id.0)
                 .bind(request.scope.team_id.map(|v| v.0))
                 .bind(request.scope.service_account_id.map(|v| v.0))
@@ -1238,7 +1238,7 @@ impl AccountingStore {
                 "SELECT id,scope_kind,limit_minor,reserved_minor,consumed_minor,end_user_id FROM gateway.quota_bucket WHERE ({}) OR id = ANY($7) ORDER BY id FOR UPDATE",
                 scope_sql("$5")
             );
-            let locked = sqlx::query_as::<_, LockedBucketRow>(&sql)
+            let locked = sqlx::query_as::<_, LockedBucketRow>(AssertSqlSafe(sql))
                 .bind(scope.organization_id.0)
                 .bind(scope.team_id.map(|v| v.0))
                 .bind(scope.service_account_id.map(|v| v.0))
@@ -1508,9 +1508,9 @@ impl AccountingStore {
         now: DateTime<Utc>,
     ) -> Result<ClaimOutcome, AccountingStoreError> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2 FOR UPDATE"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id.0)
         .fetch_optional(&mut *tx)
@@ -1524,9 +1524,9 @@ impl AccountingStore {
         if row.state != "reserved" || row.expires_at <= now {
             return Err(AccountingStoreError::NotClaimable);
         }
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "UPDATE gateway.accounting_reservation SET state='claimed',claimed_at=CURRENT_TIMESTAMP WHERE organization_id=$1 AND id=$2 AND state='reserved' AND expires_at > $3 RETURNING {RESERVATION_COLUMNS}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id.0)
         .bind(now)
@@ -1555,7 +1555,7 @@ impl AccountingStore {
         service_account_id: ServiceAccountId,
         idempotency_key: &str,
     ) -> Result<Option<Reservation>, AccountingStoreError> {
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "WITH RECURSIVE attempt_chain AS (
                SELECT id, attempt FROM gateway.accounting_reservation
                WHERE organization_id=$1 AND service_account_id=$2 AND idempotency_key=$3
@@ -1566,7 +1566,7 @@ impl AccountingStore {
              SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation
              WHERE organization_id=$1
                AND id=(SELECT id FROM attempt_chain ORDER BY attempt DESC LIMIT 1)"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(service_account_id.0)
         .bind(idempotency_key)
@@ -1856,9 +1856,9 @@ impl AccountingStore {
         else {
             return Err(AccountingStoreError::NotSettleable);
         };
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2"
-        ))
+        )))
         .bind(request.scope.organization_id.0)
         .bind(id.0)
         .fetch_one(&mut *tx)
@@ -2289,7 +2289,7 @@ impl AccountingStore {
         _now: DateTime<Utc>,
     ) -> Result<ReservationState, AccountingStoreError> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, ReservationRow>(&format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2 FOR UPDATE")).bind(organization_id.0).bind(id.0).fetch_optional(&mut *tx).await?.ok_or(AccountingStoreError::NotSettleable)?;
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!("SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2 FOR UPDATE"))).bind(organization_id.0).bind(id.0).fetch_optional(&mut *tx).await?.ok_or(AccountingStoreError::NotSettleable)?;
         if row.trace_id != settlement.trace_id.0 {
             return Err(AccountingStoreError::NotSettleable);
         }
@@ -2643,9 +2643,9 @@ impl AccountingStore {
         provider_error: Option<&ProviderError>,
     ) -> Result<(), AccountingStoreError> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, ReservationRow>(&format!(
+        let row = sqlx::query_as::<_, ReservationRow>(AssertSqlSafe(format!(
             "SELECT {RESERVATION_COLUMNS} FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=$2 FOR UPDATE"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(id.0)
         .fetch_optional(&mut *tx)
@@ -2956,13 +2956,13 @@ impl AccountingStore {
         .bind(reservation_id)
         .execute(&mut *conn)
         .await?;
-        let traces: Vec<FinalizedTraceRow> = sqlx::query_as(&format!(
+        let traces: Vec<FinalizedTraceRow> = sqlx::query_as(AssertSqlSafe(format!(
             "UPDATE gateway.inference_trace
              SET status = 'finalized', outcome = 'operator-resolved', amount_minor = $3,
                  finalized_at = CURRENT_TIMESTAMP
              WHERE organization_id = $1 AND reservation_id = $2
              RETURNING {FINALIZED_TRACE_COLUMNS}"
-        ))
+        )))
         .bind(organization_id.0)
         .bind(reservation_id)
         .bind(amount_minor)
@@ -3738,7 +3738,7 @@ async fn finalize_trace(
     amount: Option<i64>,
     provider_request_id: Option<&str>,
 ) -> Result<(), AccountingStoreError> {
-    let trace: Option<FinalizedTraceRow> = sqlx::query_as(&format!("UPDATE gateway.inference_trace SET status=$1,outcome=$2,amount_minor=$3,provider_request_id=COALESCE($4,provider_request_id),finalized_at=CURRENT_TIMESTAMP WHERE id=$5 AND (status='pending' OR (status='finalized' AND outcome='unknown')) RETURNING {FINALIZED_TRACE_COLUMNS}")).bind("finalized").bind(outcome).bind(amount).bind(provider_request_id).bind(trace_id.0).fetch_optional(&mut **tx).await?;
+    let trace: Option<FinalizedTraceRow> = sqlx::query_as(AssertSqlSafe(format!("UPDATE gateway.inference_trace SET status=$1,outcome=$2,amount_minor=$3,provider_request_id=COALESCE($4,provider_request_id),finalized_at=CURRENT_TIMESTAMP WHERE id=$5 AND (status='pending' OR (status='finalized' AND outcome='unknown')) RETURNING {FINALIZED_TRACE_COLUMNS}"))).bind("finalized").bind(outcome).bind(amount).bind(provider_request_id).bind(trace_id.0).fetch_optional(&mut **tx).await?;
     if let Some(trace) = trace {
         emit_trace_finalized(tx, trace).await?;
     }
