@@ -302,7 +302,7 @@ async fn an_mcp_client_issues_and_revokes_an_api_key_over_http() {
     };
     let _guard = database_guard();
     let served = serve(&database_url).await;
-    let http = reqwest::Client::new();
+    let http = gateway::tls::http_client();
     let endpoint = format!("{}/api/mcp", served.url);
     let post = |body: Value| {
         http.post(&endpoint)

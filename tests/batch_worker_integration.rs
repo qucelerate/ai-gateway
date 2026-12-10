@@ -361,7 +361,7 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     .await
     .unwrap();
     let (org, bearer) = tenant(&pool).await;
-    let http = reqwest::Client::new();
+    let http = gateway::tls::http_client();
 
     // A three-line batch; the provider refuses the middle line. The last
     // asks for more output than the route's 64 tokens. The first names an
@@ -853,6 +853,34 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
 /// with `routing_policy_denied`, and nothing is charged.
 #[tokio::test]
 async fn a_job_the_routing_policy_now_forbids_is_never_sent() {
+    // The organization now allows Bedrock only; the batch's route is OpenAI.
+    a_job_now_forbidden_is_never_sent(
+        "INSERT INTO gateway.routing_policy (organization_id, id, providers)
+         VALUES ($1, gen_random_uuid(), ARRAY['bedrock'])",
+        "DELETE FROM gateway.routing_policy WHERE organization_id = $1",
+        "routing_policy_denied",
+    )
+    .await;
+}
+
+/// Likewise a batch accepted before the organization restricted its model
+/// (D-052): every line fails with `model_restricted`.
+#[tokio::test]
+async fn a_job_whose_model_is_now_restricted_is_never_sent() {
+    a_job_now_forbidden_is_never_sent(
+        "INSERT INTO gateway.model_status (organization_id, id, model, status)
+         VALUES ($1, gen_random_uuid(), 'gpt-batches', 'restricted')",
+        "UPDATE gateway.model_status SET status = 'approved' WHERE organization_id = $1",
+        "model_restricted",
+    )
+    .await;
+}
+
+/// A batch is accepted, then `forbid` (bound to the organization) forbids
+/// its job: the worker sends nothing and every line fails with `code`. A run
+/// cut short after recording that resumes the denial even once `lift` lifted
+/// it.
+async fn a_job_now_forbidden_is_never_sent(forbid: &str, lift: &str, code: &str) {
     let _one_at_a_time = WORKER.lock().await;
     let Some(url) = database_url() else {
         return;
@@ -897,7 +925,7 @@ async fn a_job_the_routing_policy_now_forbids_is_never_sent() {
     .await
     .unwrap();
     let (org, bearer) = tenant(&pool).await;
-    let http = reqwest::Client::new();
+    let http = gateway::tls::http_client();
     let jsonl = ["a", "b"]
         .map(|id| {
             json!({"custom_id": id, "method": "POST", "url": "/v1/chat/completions",
@@ -939,15 +967,11 @@ async fn a_job_the_routing_policy_now_forbids_is_never_sent() {
     assert!(batch["id"].is_string(), "{batch}");
     assert!(budget(&pool, org).await.0 > 0);
 
-    // The organization now allows Bedrock only; the batch's route is OpenAI.
-    sqlx::query(
-        "INSERT INTO gateway.routing_policy (organization_id, id, providers)
-         VALUES ($1, gen_random_uuid(), ARRAY['bedrock'])",
-    )
-    .bind(org)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(forbid.to_owned()))
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
     let now = chrono::Utc::now();
     runner.run_once(now).await.unwrap();
     assert_eq!(calls(&fake), (0, 0), "nothing reaches the provider");
@@ -962,16 +986,18 @@ async fn a_job_the_routing_policy_now_forbids_is_never_sent() {
     assert_eq!(
         lines,
         vec![
-            (
-                "failed".to_owned(),
-                Some("routing_policy_denied".to_owned())
-            ),
-            (
-                "failed".to_owned(),
-                Some("routing_policy_denied".to_owned())
-            )
+            ("failed".to_owned(), Some(code.to_owned())),
+            ("failed".to_owned(), Some(code.to_owned()))
         ]
     );
+    let job_status: Option<String> = sqlx::query_scalar(
+        "SELECT provider_status FROM gateway.batch_job WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(job_status.as_deref(), Some(code));
     assert_eq!(budget(&pool, org).await, (0, 0), "nothing held or charged");
 
     // A run cut short after recording the denial and settling a line's
@@ -996,7 +1022,7 @@ async fn a_job_the_routing_policy_now_forbids_is_never_sent() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("DELETE FROM gateway.routing_policy WHERE organization_id = $1")
+    sqlx::query(sqlx::AssertSqlSafe(lift.to_owned()))
         .bind(org)
         .execute(&pool)
         .await
@@ -1292,7 +1318,7 @@ impl Rig {
             fake,
             api,
             worker,
-            http: reqwest::Client::new(),
+            http: gateway::tls::http_client(),
             tenants: made,
         }
     }

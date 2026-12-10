@@ -69,7 +69,7 @@ impl AzureOpenAiAdapter {
     pub(crate) fn new(config: &AzureOpenAiConfig) -> Result<Self, ProviderError> {
         let base_url = Url::parse(&format!("{}/", config.base_url.trim_end_matches('/')))
             .map_err(|_| protocol_error())?;
-        let client = Client::builder()
+        let client = crate::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.connect_timeout)
             // A total timeout would terminate an otherwise healthy long-lived

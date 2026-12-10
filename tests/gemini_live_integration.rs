@@ -312,7 +312,7 @@ async fn stack(app_url: &str, key: String) -> Stack {
     let state = gateway::application::connect(&config).await.unwrap();
     Stack {
         base: serve(gateway::transport::router(state)).await,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         key,
         upstream,
     }

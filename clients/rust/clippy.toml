@@ -1,0 +1,4 @@
+# The client library's own clippy configuration. Without this file clippy
+# would use the gateway's clippy.toml at the repository root, whose
+# disallowed reqwest constructors (D-051) are about the gateway's TLS
+# provider, not this library's.

@@ -580,7 +580,7 @@ async fn audio_is_transcribed_spoken_and_heard_held_settled_and_traced() {
     let stack = Stack {
         base: serve(gateway::transport::router(state)).await,
         bearer,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
     // A 2.5 second clip: 3 seconds held, 192 audio tokens at 64 a second.
     let clip = wav(2500);

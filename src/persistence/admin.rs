@@ -1011,6 +1011,7 @@ async fn validate_target_scope(
             | AuditTargetResource::CatalogPricePolicy
             | AuditTargetResource::RoutingPolicy
             | AuditTargetResource::ModelCardNote
+            | AuditTargetResource::ModelStatus
             | AuditTargetResource::ModelCardImport
             | AuditTargetResource::ModelEvaluationSet
             | AuditTargetResource::ModelEvaluationRun
@@ -1248,6 +1249,17 @@ async fn validate_target_scope(
         (AuditTargetResource::ModelCardNote, None) => (
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT id FROM gateway.model_card_note
+                 WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(request.organization_id.0)
+            .bind(request.target_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+            false,
+        ),
+        (AuditTargetResource::ModelStatus, None) => (
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM gateway.model_status
                  WHERE organization_id = $1 AND id = $2 FOR UPDATE",
             )
             .bind(request.organization_id.0)
@@ -1707,6 +1719,9 @@ fn permission_can_create(
             matches!(permission, AdminPermission::CatalogWrite)
                 && operation == "model_card_note.set"
         }
+        AuditTargetResource::ModelStatus => {
+            matches!(permission, AdminPermission::CatalogWrite) && operation == "model_status.set"
+        }
         AuditTargetResource::ModelCardImport => {
             matches!(permission, AdminPermission::CatalogWrite)
                 && operation == "model_card_import.set"
@@ -1869,6 +1884,7 @@ async fn validate_create_parent(
         | (AuditTargetResource::CatalogPricePolicy, None)
         | (AuditTargetResource::RoutingPolicy, None)
         | (AuditTargetResource::ModelCardNote, None)
+        | (AuditTargetResource::ModelStatus, None)
         | (AuditTargetResource::ModelCardImport, None)
         | (AuditTargetResource::ModelEvaluationSet, None)
         | (AuditTargetResource::ModelEvaluationRun, None)
@@ -1908,6 +1924,7 @@ async fn validate_create_parent(
             | AuditTargetResource::CatalogPricePolicy
             | AuditTargetResource::RoutingPolicy
             | AuditTargetResource::ModelCardNote
+            | AuditTargetResource::ModelStatus
             | AuditTargetResource::ModelCardImport
             | AuditTargetResource::ModelEvaluationSet
             | AuditTargetResource::ModelEvaluationRun
@@ -2130,6 +2147,7 @@ fn target_name(target: AuditTargetResource) -> &'static str {
         AuditTargetResource::CatalogPricePolicy => "catalog_price_policy",
         AuditTargetResource::RoutingPolicy => "routing_policy",
         AuditTargetResource::ModelCardNote => "model_card_note",
+        AuditTargetResource::ModelStatus => "model_status",
         AuditTargetResource::ModelCardImport => "model_card_import",
         AuditTargetResource::ModelEvaluationSet => "model_evaluation_set",
         AuditTargetResource::ModelEvaluationRun => "model_evaluation_run",

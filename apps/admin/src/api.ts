@@ -19,6 +19,9 @@ export type Context = { user_id: string; organization_id: string; team_id: strin
 type OidcStartResponse = { authorization_url: string };
 
 export type ApiKeyScope = 'Inference' | 'Embeddings' | 'CatalogRead' | 'AdminRead' | 'Mcp';
+/** What an inference request without `Idempotency-Key` does (D-048): refused,
+ * or served under a key the gateway generates. Set at creation, kept on rotation. */
+export type ApiKeyIdempotency = 'required' | 'generated';
 export type MembershipRole = 'Owner' | 'Admin' | 'Member' | 'Auditor' | 'ReadOnly';
 export type AdminRole =
   | 'organization_owner'
@@ -163,6 +166,8 @@ export type ApiKey = {
   last_used_at: string | null;
   created_at: string;
   version: number;
+  /** Absent means `required`. */
+  idempotency?: ApiKeyIdempotency;
 };
 
 export type ApiKeySecret = {
@@ -1767,8 +1772,20 @@ export type CardNote = {
   updated_at: string;
   updated_by: { actor_type: 'user' | 'service_account' | 'system'; id: string | null; name: string | null } | null;
 };
+/** The organization's status for a catalog model (D-052): routing never sends an API key's request to a restricted one. */
+export type ModelStatusValue = 'approved' | 'restricted';
+export type ModelStatus = {
+  model: string;
+  status: ModelStatusValue;
+  /** 0 until first set. */
+  version: number;
+  updated_at: string | null;
+  updated_by: CardNote['updated_by'];
+};
 export type ModelCardSummary = {
   model: string;
+  /** The organization's status for the model (D-052). */
+  status: ModelStatusValue;
   provider_families: string[];
   card: { id: string; name: string; vendor: string; origin: CardFileOrigin } | null;
   context_window_tokens: CardFact | null;
@@ -1898,6 +1915,8 @@ export type ModelCard = {
   organization_evaluations: { set_id: string; set_name: string; run_id: string; batch_id: string; scored_at: string; items: number; answered: number; correct: number }[];
   /** The organization's own note on the model; null when none is set. */
   organization_note: CardNote | null;
+  /** The organization's status for the model (D-052); `version` 0 when never set. */
+  organization_status: ModelStatus;
   omitted: { section: 'usage' | 'governance' | 'gateway_data_handling'; requires: 'usage_read' | 'audit_read' | 'tracing_read' }[];
 };
 
@@ -2223,6 +2242,14 @@ export const api = {
       body: JSON.stringify({ note }),
       idempotencyKey,
       ifMatch: current ? etag(current.version) : '"v0"',
+    })).data,
+  /** Sets `model` approved or restricted (D-052). `current.version` is the `If-Match` (`"v0"` while never set). */
+  setModelStatus: async (organizationId: string, model: string, status: ModelStatusValue, current: ModelStatus, idempotencyKey: string) =>
+    (await adminRequest<ModelStatus>(`/organizations/${organizationId}/catalog/models/${encodeURIComponent(model)}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+      idempotencyKey,
+      ifMatch: etag(current.version),
     })).data,
   /** The `If-Match` for changing `model`'s imported card: its version, or `*` when none is imported. */
   modelCardImportMatch: async (organizationId: string, model: string) => {
@@ -2987,7 +3014,7 @@ export const api = {
   createApiKey: (
     organizationId: string,
     accountId: string,
-    body: { scopes: ApiKeyScope[]; expires_at?: string | null },
+    body: { scopes: ApiKeyScope[]; expires_at?: string | null; idempotency?: ApiKeyIdempotency },
   ) =>
     adminRequest<ApiKeySecret>(
       `/organizations/${organizationId}/service-accounts/${accountId}/keys`,

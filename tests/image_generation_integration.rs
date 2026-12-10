@@ -463,7 +463,7 @@ async fn images_are_generated_held_settled_and_traced_by_their_pricing() {
     let stack = Stack {
         base: serve(gateway::transport::router(state)).await,
         bearer,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
     // The prompt's input bound: its 12 bytes and one of framing, at one
     // token per byte.

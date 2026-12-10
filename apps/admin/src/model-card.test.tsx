@@ -9,6 +9,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const CATALOG = '/api/admin/v1/organizations/org-1/catalog';
 const MODEL = 'us.amazon.nova-2-lite-v1:0';
 const CARD_URL = `${CATALOG}/models/us.amazon.nova-2-lite-v1%3A0/card`;
+const STATUS_URL = `${CATALOG}/models/us.amazon.nova-2-lite-v1%3A0/status`;
 const price = (input: number, billed_by = 'release') => ({
   currency: 'USD', input_minor_per_token: input, output_minor_per_token: 400, cached_input_minor_per_token: 0,
   reasoning_minor_per_token: 0, other_minor_per_token: 0, billed_by, source: billed_by === 'release' ? 'aws-price-list' : null,
@@ -54,6 +55,7 @@ const fullCard = {
   },
   governance: { first_release: entry('v1', { added: ['bedrock-nova'] }), history: [entry('v2', { added: ['foundry-nova'], changed: ['bedrock-nova'] }), entry('v1', { added: ['bedrock-nova'] })], truncated: true },
   organization_note: null,
+  organization_status: { model: MODEL, status: 'approved', version: 0, updated_at: null, updated_by: null },
   organization_evaluations: [{ set_id: 's-1', set_name: 'Support answers', run_id: 'r-1', batch_id: 'b-1', scored_at: '2026-11-16T00:00:00Z', items: 10, answered: 9, correct: 7 }],
   omitted: [],
 };
@@ -64,6 +66,7 @@ describe('model card', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let card: unknown;
   let cardStatus: number;
+  let summaryStatus: string;
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,17 +75,22 @@ describe('model card', () => {
     root = createRoot(container);
     card = fullCard;
     cardStatus = 200;
+    summaryStatus = 'approved';
     fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url === CARD_URL) return json(card, cardStatus);
       if (url === `${CARD_URL}/note` && init?.method === 'PUT') {
         const { note } = JSON.parse(String(init.body)) as { note: string };
         return json({ note: note.trim(), version: 1, updated_at: '2026-11-17T00:00:00Z', updated_by: { actor_type: 'user', id: 'u-1', name: 'Ada Admin' } }, 201);
       }
+      if (url === STATUS_URL && init?.method === 'PUT') {
+        const { status } = JSON.parse(String(init.body)) as { status: string };
+        return json({ model: MODEL, status, version: 1, updated_at: '2026-12-10T00:00:00Z', updated_by: { actor_type: 'user', id: 'u-1', name: 'Ada Admin' } }, 201);
+      }
       if (url === `${CARD_URL}/import` && !init?.method) return json({ type: 'about:blank', code: 'not_found', title: 'Not found', status: 404, detail: '', instance: '', request_id: 'r' }, 404);
       if (url === `${CARD_URL}/import` && init?.method === 'PUT') return json({ model: MODEL, repository: 'openai/gpt-oss-x', provider_repository: true, version: 1, imported_at: '2026-11-17T00:00:00Z', imported_by: null, card: {} }, 201);
       if (url === `${CATALOG}/model-cards`) {
         return json({ release_id: 'r-2', items: [{
-          model: MODEL, provider_families: ['bedrock'], card: { id: 'amazon/nova-2-lite', name: 'Nova 2 Lite', vendor: 'Amazon', origin: 'builtin' },
+          model: MODEL, status: summaryStatus, provider_families: ['bedrock'], card: { id: 'amazon/nova-2-lite', name: 'Nova 2 Lite', vendor: 'Amazon', origin: 'builtin' },
           context_window_tokens: { value: 1_000_000, source_url: 'https://docs.aws.amazon.com/x', retrieved_at: '2026-11-17', reported_by: 'provider' },
           max_output_tokens: null,
           retirement: { value: 'No sooner than December 2, 2026', source_url: 'https://docs.aws.amazon.com/x', retrieved_at: '2026-11-17', reported_by: 'provider' },
@@ -273,6 +281,67 @@ describe('model card', () => {
     expect(filters?.textContent).toContain('Blocks');
     expect(container.textContent).toContain('Based on Microsoft.DefaultV2.');
     expect(container.textContent).toContain('The other deployments (bedrock-nova) report no content filter policy.');
+  });
+
+  it('shows each model\'s status in the Models table', async () => {
+    summaryStatus = 'restricted';
+    await render('/admin/models');
+    expect(container.textContent).toContain('Status');
+    expect(container.textContent).toContain('Restricted');
+  });
+
+  it('restricts the model after confirming, against its version', async () => {
+    await render(cardPath(MODEL));
+    expect(container.querySelector('.model-status')?.textContent).toContain('Approved');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    const restrict = [...container.querySelectorAll('button')].find(button => button.textContent === 'Restrict model')!;
+    await act(async () => { restrict.click(); });
+    const dialog = container.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('model_restricted');
+    const confirm = [...dialog.querySelectorAll('button')].find(button => button.textContent === 'Restrict')!;
+    await act(async () => { confirm.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    const put = fetchMock.mock.calls.find(([url, init]) => url === STATUS_URL && (init as RequestInit)?.method === 'PUT');
+    expect(put).toBeTruthy();
+    expect(JSON.parse(String((put![1] as RequestInit).body))).toEqual({ status: 'restricted' });
+    // Never set: written only while none is.
+    expect(new Headers((put![1] as RequestInit).headers).get('If-Match')).toBe('"v0"');
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    const control = container.querySelector('.model-status')?.textContent ?? '';
+    expect(control).toContain('Restricted');
+    expect(control).toContain('by Ada Admin');
+    expect(container.querySelector('h2 + p')?.textContent).toContain('Restricted');
+    expect([...container.querySelectorAll('button')].some(button => button.textContent === 'Approve model')).toBe(true);
+  });
+
+  it('approves a restricted model against its version, and a conflict says so', async () => {
+    card = { ...fullCard, organization_status: { model: MODEL, status: 'restricted', version: 4, updated_at: '2026-12-09T00:00:00Z', updated_by: null } };
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === CARD_URL) return json(card);
+      if (url === STATUS_URL && init?.method === 'PUT') return json({ type: 'about:blank', code: 'version_conflict', title: 'Conflict', status: 409, detail: 'resource version conflict', instance: '', request_id: 'r' }, 409);
+      return json({ items: [], next_page_token: null, release_id: 'r-2' });
+    });
+    await render(cardPath(MODEL));
+    expect(container.textContent).toContain('never reach this model');
+    const approve = [...container.querySelectorAll('button')].find(button => button.textContent === 'Approve model')!;
+    await act(async () => { approve.click(); });
+    const dialog = container.querySelector('[role="alertdialog"]')!;
+    const confirm = [...dialog.querySelectorAll('button')].find(button => button.textContent === 'Approve')!;
+    await act(async () => { confirm.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    const put = fetchMock.mock.calls.find(([url, init]) => url === STATUS_URL && (init as RequestInit)?.method === 'PUT');
+    expect(JSON.parse(String((put![1] as RequestInit).body))).toEqual({ status: 'approved' });
+    expect(new Headers((put![1] as RequestInit).headers).get('If-Match')).toBe('"v4"');
+    expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain('Someone changed this meanwhile');
+    expect(container.querySelector('.model-status')?.textContent).toContain('Restricted');
+  });
+
+  it('offers no status change to a role that cannot change the catalog', async () => {
+    history.replaceState(null, '', cardPath(MODEL));
+    await act(async () => {
+      root.render(<ProvidersScreen organizationId="org-1" section="models" role="read_only_member" onSignIn={() => undefined} signInError="" signInPending={false} />);
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(container.querySelector('.model-status')?.textContent).toContain('Approved');
+    expect([...container.querySelectorAll('button')].some(button => button.textContent === 'Restrict model')).toBe(false);
   });
 
   it('adds and shows the organization note', async () => {

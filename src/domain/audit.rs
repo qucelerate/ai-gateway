@@ -112,6 +112,9 @@ pub enum AuditTargetResource {
     RoutingPolicy,
     /// The organization's note on a model's card.
     ModelCardNote,
+    /// The organization's status for a model: approved or restricted
+    /// (D-052).
+    ModelStatus,
     /// Public facts imported from a Hugging Face model card.
     ModelCardImport,
     /// An organization's evaluation set.
@@ -184,6 +187,7 @@ impl AuditTargetResource {
         Self::EndUserCreditGrant,
         Self::RoutingPolicy,
         Self::ModelCardNote,
+        Self::ModelStatus,
         Self::ModelCardImport,
         Self::ModelEvaluationSet,
         Self::ModelEvaluationRun,
@@ -241,6 +245,7 @@ impl AuditTargetResource {
             Self::EndUserCreditGrant => "end_user_credit_grant",
             Self::RoutingPolicy => "routing_policy",
             Self::ModelCardNote => "model_card_note",
+            Self::ModelStatus => "model_status",
             Self::ModelCardImport => "model_card_import",
             Self::ModelEvaluationSet => "model_evaluation_set",
             Self::ModelEvaluationRun => "model_evaluation_run",
@@ -480,6 +485,6 @@ mod audit_target_names {
         }
         // `as_str` is an exhaustive match, so a new variant must be named
         // there; this keeps `ALL` as long as the enum.
-        assert_eq!(seen.len(), 52);
+        assert_eq!(seen.len(), 53);
     }
 }

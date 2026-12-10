@@ -59,6 +59,10 @@ pub struct ConfigDocument {
     /// restricts nothing.
     #[serde(default)]
     pub routing_policy: Option<DocumentRoutingPolicy>,
+    /// The catalog models the organization restricted (D-052, migration
+    /// 0190), as deployments name them; absent when it restricts none.
+    #[serde(default)]
+    pub restricted_models: Vec<String>,
 }
 
 /// The provider families and deployment locations an organization's
@@ -116,6 +120,17 @@ pub(crate) struct RouteCandidate {
     /// Whether the organization's routing policy permits this deployment;
     /// inference considers only those that are (D-023).
     pub(crate) permitted: bool,
+    /// Whether the organization restricted this deployment's model; routing
+    /// never sends a request made with an API key to it (D-052).
+    pub(crate) restricted: bool,
+}
+
+impl RouteCandidate {
+    /// Whether routing may send a request to this deployment: the routing
+    /// policy permits it and its model is not restricted.
+    pub(crate) fn usable(&self) -> bool {
+        self.permitted && !self.restricted
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -207,8 +222,8 @@ pub(crate) struct ServedAlias {
 
 impl ConfigDocument {
     /// Every alias and operation the organization serves at `now`: those
-    /// with at least one deployment its routing policy permits, sorted by
-    /// alias, then operation.
+    /// with at least one deployment its routing policy permits and whose
+    /// model is not restricted (D-052), sorted by alias, then operation.
     pub(crate) fn served_aliases(&self, now: DateTime<Utc>) -> Vec<ServedAlias> {
         let mut pairs: Vec<(&str, &str)> = self
             .routes
@@ -221,7 +236,7 @@ impl ConfigDocument {
             .into_iter()
             .filter_map(|(alias, operation)| {
                 let candidates = self.candidates(alias, operation, now);
-                let permitted = candidates.iter().find(|candidate| candidate.permitted)?;
+                let permitted = candidates.iter().find(|candidate| candidate.usable())?;
                 Some(ServedAlias {
                     alias: alias.to_owned(),
                     operation: operation.to_owned(),
@@ -234,7 +249,8 @@ impl ConfigDocument {
     /// The route for `alias` and `operation` at `now`: of its deployments,
     /// the first of the lowest priority with the highest weight. Inference
     /// picks among [`Self::candidates`] by weight and health instead; this
-    /// is for tools and tests. Only deployments the routing policy permits.
+    /// is for tools and tests. Only deployments the routing policy permits
+    /// and whose model is not restricted.
     pub(crate) fn resolve(
         &self,
         alias: &str,
@@ -243,7 +259,7 @@ impl ConfigDocument {
     ) -> Option<RouteRow> {
         self.candidates(alias, operation, now)
             .into_iter()
-            .filter(|candidate| candidate.permitted)
+            .filter(RouteCandidate::usable)
             .min_by_key(|candidate| (candidate.priority, std::cmp::Reverse(candidate.weight)))
             .map(|candidate| candidate.row)
     }
@@ -295,6 +311,7 @@ impl ConfigDocument {
                 weight: route.weight,
                 priority: route.priority,
                 permitted: self.permits(route),
+                restricted: self.restricted_models.contains(&route.model),
             })
             .collect();
         if candidates.len() > 1 {
@@ -1193,6 +1210,65 @@ mod tests {
         doc.routing_policy =
             Some(serde_json::from_value(json!({"providers": ["bedrock"]})).unwrap());
         assert!(doc.served_aliases(now).is_empty());
+    }
+
+    /// A restricted model (D-052) marks its deployments restricted, whatever
+    /// the routing policy says: `resolve` and model listings skip them, and
+    /// the route's other deployments still serve.
+    #[test]
+    fn restricted_models_are_marked_and_skipped() {
+        let mut doc = document(json!([]));
+        let now = at("2026-12-10T00:00:00Z");
+        assert!(doc.restricted_models.is_empty(), "absent restricts none");
+        let mut second = doc.routes[0].clone();
+        second.route_id = Uuid::from_u128(2);
+        second.deployment = "chat-b".into();
+        second.model = "n".into();
+        second.priority = 2;
+        doc.routes.push(second);
+        doc.restricted_models = vec!["m".into()];
+        let candidates = doc.candidates("chat", "chat", now);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| (c.row.deployment_name.as_str(), c.permitted, c.restricted))
+                .collect::<Vec<_>>(),
+            [("chat-a", true, true), ("chat-b", true, false)]
+        );
+        assert_eq!(
+            doc.resolve("chat", "chat", now).unwrap().deployment_name,
+            "chat-b",
+            "the restricted preferred deployment is skipped"
+        );
+        assert_eq!(doc.served_aliases(now).len(), 1);
+        let usable = |doc: &ConfigDocument| {
+            crate::application::routing::permitted(doc.candidates("chat", "chat", now))
+                .map(|candidates| candidates.len())
+        };
+        assert_eq!(usable(&doc), Ok(1));
+        doc.restricted_models = vec!["m".into(), "n".into()];
+        assert!(doc.resolve("chat", "chat", now).is_none());
+        assert!(doc.served_aliases(now).is_empty());
+        // Refused as restricted while the policy permits a deployment, and
+        // as the policy's refusal once it permits none.
+        assert_eq!(
+            usable(&doc),
+            Err(crate::application::routing::Refusal::Restricted)
+        );
+        doc.routing_policy =
+            Some(serde_json::from_value(json!({"providers": ["bedrock"]})).unwrap());
+        assert_eq!(
+            usable(&doc),
+            Err(crate::application::routing::Refusal::Policy)
+        );
+        doc.routing_policy = None;
+        // Parsed from a published document.
+        let parsed: ConfigDocument = serde_json::from_value(json!({
+            "schema": 1, "release": null, "routes": [], "overrides": [],
+            "restricted_models": ["m"]
+        }))
+        .unwrap();
+        assert_eq!(parsed.restricted_models, ["m"]);
     }
 
     fn price_override(id: u128, from: &str, until: Option<&str>, created: &str) -> Value {

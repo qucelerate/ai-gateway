@@ -442,7 +442,7 @@ async fn requests_reach_only_the_deployments_the_routing_policy_permits() {
             gateway::application::trace_objects::MemoryTraceObjects::default(),
         )));
     let base = serve(gateway::transport::data_plane_router(state)).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     for model in ["both", "eu", "nowhere"] {
         assert_eq!(chat(&client, &base, &seeded.bearer, model).await.0, 200);
     }

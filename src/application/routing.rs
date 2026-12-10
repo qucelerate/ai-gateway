@@ -158,26 +158,49 @@ pub(crate) fn roll(
     u64::from_be_bytes(bytes[..8].try_into().expect("eight bytes"))
 }
 
-/// The candidates the organization's routing policy permits, before
-/// anything else is considered: a deployment it does not permit is never
-/// picked or failed over to. `None` when there were candidates and the
-/// policy permits none of them, so the request is refused rather than sent
-/// somewhere else; an alias with no routes at all stays empty.
-pub(crate) fn permitted(mut candidates: Vec<RouteCandidate>) -> Option<Vec<RouteCandidate>> {
+/// Why every candidate of a route was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refusal {
+    /// The routing policy permits none of them (D-023).
+    Policy,
+    /// The policy permits some, and the organization restricted the model of
+    /// each of those (D-052).
+    Restricted,
+}
+
+/// The candidates routing may use, before anything else is considered: a
+/// deployment the organization's routing policy does not permit (D-023), or
+/// whose model the organization restricted (D-052), is never picked or
+/// failed over to. Refused when there were candidates and none is left, so
+/// the request is refused rather than sent somewhere else: as restricted
+/// when the policy permitted any of them; an alias with no routes at all
+/// stays empty.
+pub(crate) fn permitted(
+    mut candidates: Vec<RouteCandidate>,
+) -> Result<Vec<RouteCandidate>, Refusal> {
     let before = candidates.len();
+    let any_permitted = candidates.iter().any(|candidate| candidate.permitted);
     candidates.retain(|candidate| {
-        if !candidate.permitted {
+        let skipped = if !candidate.permitted {
+            Some("skipped_policy")
+        } else if candidate.restricted {
+            Some("skipped_restricted")
+        } else {
+            None
+        };
+        if let Some(outcome) = skipped {
             metrics().inc(
                 &ROUTE_SELECTIONS,
-                &[
-                    provider_family_label(Some(&candidate.row.family)),
-                    "skipped_policy",
-                ],
+                &[provider_family_label(Some(&candidate.row.family)), outcome],
             );
         }
-        candidate.permitted
+        skipped.is_none()
     });
-    (before == 0 || !candidates.is_empty()).then_some(candidates)
+    match (before, candidates.is_empty()) {
+        (0, _) | (_, false) => Ok(candidates),
+        _ if any_permitted => Err(Refusal::Restricted),
+        _ => Err(Refusal::Policy),
+    }
 }
 
 /// The deployment that serves a request, and those it may fail over to.

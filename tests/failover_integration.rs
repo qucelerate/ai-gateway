@@ -312,7 +312,7 @@ async fn refused_request_fails_over(enrolled: bool) {
             gateway::application::trace_objects::MemoryTraceObjects::default(),
         )));
     let base = serve(gateway::transport::data_plane_router(state)).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
 
     // chat-limited refuses with 429, so chat-dear serves the same request.
     let key = Uuid::new_v4().to_string();
@@ -668,7 +668,7 @@ async fn a_failover_under_a_token_limit_counts_as_the_request_it_continues() {
         .unwrap();
     let provider_base = serve(Router::new().route("/v1/chat/completions", post(provider))).await;
     let base = data_plane(&data_plane_url, &provider_base).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     assert_eq!(chat(&client, &base, &bearer, "rated").await, StatusCode::OK);
     let rows: Vec<(
         Uuid,
@@ -770,7 +770,7 @@ async fn a_request_every_deployment_refuses_is_released_at_zero() {
     let (org, bearer) = seed(&pool).await;
     let provider_base = serve(Router::new().route("/v1/chat/completions", post(provider))).await;
     let base = data_plane(&data_plane_url, &provider_base).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
 
     assert_eq!(
         chat(&client, &base, &bearer, "refused").await,
@@ -869,7 +869,7 @@ async fn inference_accepts_bodies_up_to_its_own_limit() {
     let (_, bearer) = seed(&pool).await;
     let provider_base = serve(Router::new().route("/v1/chat/completions", post(provider))).await;
     let base = data_plane(&data_plane_url, &provider_base).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     let send = |bytes: usize| {
         client
             .post(format!("{base}/api/inference/v1/chat/completions"))

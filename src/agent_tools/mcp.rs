@@ -695,6 +695,25 @@ const TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "get_model_status",
+        description: "The organization's status for a catalog model (D-052): approved (the default) or restricted, with its version and who last set it. Routing never sends a request made with an API key to a restricted model.",
+        words: &["model", "status", "{model}"],
+        params: &[required(
+            "model",
+            Kind::String,
+            "The catalog model identifier, exactly as deployments name it.",
+        )],
+    },
+    Tool {
+        name: "set_model_status",
+        description: "Sets the organization's status for a catalog model: approved, or restricted so that routing never sends a request made with an API key to it (a request naming it is refused with model_restricted, and route and failover candidates serving it are skipped). Applies to every deployment of the model, served now or later. Needs catalog_write; audited as model_status.set.",
+        words: &["model", "status-set", "{model}"],
+        params: &[
+            required("model", Kind::String, "The catalog model identifier."),
+            required("status", Kind::String, "approved or restricted."),
+        ],
+    },
+    Tool {
         name: "import_model_card",
         description: "Imports a Hugging Face Hub model card (license, parameter count, reported evaluations, a link to the repository) as a model's card, shown only when no curated card file matches the model. Needs catalog_write and an operator-enabled Hub.",
         words: &["model", "import", "{model}"],
@@ -1444,6 +1463,7 @@ mod tests {
                     ("method", _) => json!("GET"),
                     ("reported-by", _) => json!("independent"),
                     ("emulated", _) => json!("on"),
+                    ("status", _) => json!("restricted"),
                     ("models", _) => json!(["anthropic.claude-haiku-5-5=offer-1"]),
                     (_, Kind::String) => json!("x"),
                     (_, Kind::Integer) => json!(1),

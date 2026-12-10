@@ -255,6 +255,12 @@ covers the Helm chart, separate API and worker processes, TLS and HTTP/3, OIDC
 sign-in, and scaling. Client libraries are experimental: their APIs may still
 change, and each is checked against one conformance suite.
 
+Telemetry is off by default. If you turn it on (`GATEWAY_TELEMETRY=true`),
+the worker sends one anonymous report a day; the
+[Telemetry](https://gateway.qucelerate.com/operations/telemetry) page lists
+every field. If your organization runs the gateway, please add it to
+[ADOPTERS.md](ADOPTERS.md).
+
 ## Repository layout
 
 | Path | What |

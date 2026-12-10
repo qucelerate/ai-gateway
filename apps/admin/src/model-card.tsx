@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, listFilter, newIdempotencyKey, type ApiProblem, type CardDeployment, type CardNote, type CardEvaluation, type CardFact, type GovernanceEntry, type ModelCard, type PublicCard, type RequestStats, type UsageAggregate } from './api';
+import { api, listFilter, newIdempotencyKey, type ApiProblem, type CardDeployment, type CardNote, type ModelStatus, type CardEvaluation, type CardFact, type GovernanceEntry, type ModelCard, type PublicCard, type RequestStats, type UsageAggregate } from './api';
 import { imageOptionsText } from './image-options';
 import { audioPricesText } from './audio-prices';
 import { formatMoney } from './money';
 import { ReportError, loadFailed, type SignIn } from './screen-feedback';
-import { AppLink, Badge, Button, DataCell, FormField, TextArea, TextInput, DataGrid, Message, TableBody, TableHead, TableHeader, TableRow, formatDate } from './ui';
+import { AppLink, Badge, Button, ConfirmDialog, DataCell, FormField, TextArea, TextInput, DataGrid, Message, TableBody, TableHead, TableHeader, TableRow, formatDate } from './ui';
 
 /** `/admin/models/card/<model>`: the model a card page shows, or null. */
 export function cardModelOf(pathname = location.pathname): string | null {
@@ -81,7 +81,7 @@ export function ModelCardView({ organizationId, model, familyLabels, canChange =
       <div className="section-header">
         <div>
           <h2>{card?.overview.display_name ?? model}</h2>
-          <p className="muted"><code>{model}</code></p>
+          <p className="muted"><code>{model}</code>{card && <> <ModelStatusBadge status={card.organization_status.status} /></>}</p>
         </div>
       </div>
       {!card && !problem && <Message kind="info">Loading the model card…</Message>}
@@ -171,6 +171,9 @@ export function ModelCardView({ organizationId, model, familyLabels, canChange =
           </section>
           <section aria-labelledby="card-governance">
             <h3 id="card-governance">Governance</h3>
+            <ModelStatusControl organizationId={organizationId} model={model} status={card.organization_status} canChange={canChange} onSaved={status => {
+              if (shown === latest.current) setCard(current => current && { ...current, organization_status: status });
+            }} />
             <OrganizationNote organizationId={organizationId} model={model} note={card.organization_note} canChange={canChange} onSaved={note => {
               // A save that finishes after another card (or organization)
               // loaded belongs to the card it started on.
@@ -595,6 +598,71 @@ function HubImport({ organizationId, model, imported, onChanged }: { organizatio
         <Button type="button" variant="ghost" disabled={busy} onClick={() => { setOpen(false); setError(null); }}>Cancel</Button>
       </p>
     </form>
+  );
+}
+
+/** A model's status (D-052) as a tag. */
+export function ModelStatusBadge({ status }: { status: ModelStatus['status'] }) {
+  return status === 'restricted'
+    ? <Badge kind="danger" title="Requests made with API keys never reach this model">Restricted</Badge>
+    : <Badge kind="success">Approved</Badge>;
+}
+
+/** The organization's status for the model (D-052), and changing it. */
+export function ModelStatusControl({ organizationId, model, status, canChange, onSaved }: { organizationId: string; model: string; status: ModelStatus; canChange: boolean; onSaved: (status: ModelStatus) => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState<ApiProblem | null>(null);
+  // One key per attempt at the same change, so a retry is not applied twice.
+  const attempt = useRef<{ to: ModelStatus['status']; key: string } | null>(null);
+  const restricted = status.status === 'restricted';
+  const target: ModelStatus['status'] = restricted ? 'approved' : 'restricted';
+  const save = async () => {
+    if (attempt.current?.to !== target) attempt.current = { to: target, key: newIdempotencyKey() };
+    setSaving(true);
+    setProblem(null);
+    try {
+      const saved = await api.setModelStatus(organizationId, model, target, status, attempt.current.key);
+      attempt.current = null;
+      setConfirming(false);
+      onSaved(saved);
+    } catch (failure) {
+      const { problem: found } = failure as { problem?: ApiProblem };
+      setProblem(found ?? loadFailed(String(failure)));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="model-status">
+      <h4>Status</h4>
+      <p>
+        <ModelStatusBadge status={status.status} />{' '}
+        {restricted
+          ? 'Requests made with API keys never reach this model, from any alias, fallback or batch. This includes the playground, which uses API keys.'
+          : 'Routing may send requests to this model.'}
+      </p>
+      {status.updated_at && <p className="muted">Set {formatDate(status.updated_at)}{status.updated_by?.name ? ` by ${status.updated_by.name}` : ''}.</p>}
+      {canChange && (
+        <Button type="button" variant="ghost" onClick={() => { setProblem(null); setConfirming(true); }}>
+          {restricted ? 'Approve model' : 'Restrict model'}
+        </Button>
+      )}
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        onConfirm={() => void save()}
+        title={restricted ? 'Approve model' : 'Restrict model'}
+        confirmText={restricted ? 'Approve' : 'Restrict'}
+        danger={!restricted}
+        problem={problem}
+        submitting={saving}
+      >
+        {restricted
+          ? <>Routing may send requests to <code>{model}</code> again, on every alias that routes to it, within seconds.</>
+          : <>Requests made with API keys stop reaching <code>{model}</code> within seconds. An alias that routes only to it is refused with <code>model_restricted</code>; other aliases skip it and use their other deployments. Batch jobs not yet sent to it are refused.</>}
+      </ConfirmDialog>
+    </div>
   );
 }
 

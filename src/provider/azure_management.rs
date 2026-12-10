@@ -95,7 +95,7 @@ impl DeploymentLister {
             .and_then(|host| host.split('.').next())
             .ok_or_else(protocol_error)?
             .to_ascii_lowercase();
-        let client = Client::builder()
+        let client = crate::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect_timeout)
             .read_timeout(request_timeout)

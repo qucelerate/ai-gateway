@@ -1002,7 +1002,7 @@ pub async fn run(plan: Plan, tenants: Tenants) -> Result<Stats, String> {
     if regular.is_empty() {
         return Err("the tenants file has no regular organization".into());
     }
-    let client = reqwest::Client::builder()
+    let client = gateway::tls::http_client_builder()
         .pool_max_idle_per_host(4_096)
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)

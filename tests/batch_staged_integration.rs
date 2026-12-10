@@ -243,7 +243,7 @@ impl Stack {
     /// Creates a batch of one chat line per body (its model `fast`); the
     /// status and the answer.
     async fn create(&self, key: &str, bodies: &[Value]) -> (u16, Value) {
-        let http = reqwest::Client::new();
+        let http = gateway::tls::http_client();
         let jsonl = bodies
             .iter()
             .enumerate()
@@ -288,7 +288,7 @@ impl Stack {
     }
 
     async fn batch(&self, id: &str) -> Value {
-        reqwest::Client::new()
+        gateway::tls::http_client()
             .get(format!("{}/api/inference/v1/batches/{id}", self.api))
             .bearer_auth(&self.bearer)
             .send()
@@ -342,7 +342,7 @@ impl Stack {
 
 impl Stack {
     async fn content(&self, file: &str) -> String {
-        reqwest::Client::new()
+        gateway::tls::http_client()
             .get(format!(
                 "{}/api/inference/v1/files/{file}/content",
                 self.api
@@ -885,7 +885,7 @@ async fn a_cancelled_bedrock_batch_stops_its_job_by_arn_and_charges_nothing() {
     let now = chrono::Utc::now();
     let report = runner.run_once(now).await.unwrap();
     assert_eq!(report.submitted, 1, "{report:?}");
-    let response = reqwest::Client::new()
+    let response = gateway::tls::http_client()
         .post(format!(
             "{}/api/inference/v1/batches/{batch}/cancel",
             stack.api
@@ -1389,7 +1389,7 @@ async fn openai_acting(
     if let Some((meanwhile, api, bearer, batch, pool, org)) = action {
         match meanwhile {
             Meanwhile::Cancel => {
-                let response = reqwest::Client::new()
+                let response = gateway::tls::http_client()
                     .post(format!("{api}/api/inference/v1/batches/{batch}/cancel"))
                     .bearer_auth(bearer)
                     .send()
@@ -1861,7 +1861,7 @@ async fn a_cancelled_emulated_batch_sends_nothing_more_and_charges_nothing_unsen
     let batch = stack
         .submit("emulated-cancel", &[("one", 10), ("two", 10)])
         .await;
-    let response = reqwest::Client::new()
+    let response = gateway::tls::http_client()
         .post(format!(
             "{}/api/inference/v1/batches/{batch}/cancel",
             stack.api

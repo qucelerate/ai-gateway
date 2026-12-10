@@ -451,7 +451,7 @@ async fn run(profile: Profile) {
         return;
     };
     let gateway = Arc::new(Gateway::start(&url).await);
-    let client = reqwest::Client::builder()
+    let client = gateway::tls::http_client_builder()
         .pool_max_idle_per_host(profile.concurrency * 2)
         .timeout(Duration::from_secs(30))
         .build()

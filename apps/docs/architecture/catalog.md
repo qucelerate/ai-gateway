@@ -81,6 +81,19 @@ Streaming has no route of its own: a streamed request takes the alias's `chat` r
 
 A batch line takes the alias's `chat_batch` or `embeddings_batch` route. An alias without one batches on the deployments of its `chat` or `embeddings` route that have a capability and a price for the batch operation, with the same weights and priorities; declaring a batch route replaces that default. An alias none of whose deployments has a batch capability and price, or whose batch prices are in more than one currency, has no batch route, and its lines run emulated at the on-demand price where the organization allows it.
 
+### Model status
+
+Each organization can mark a model `approved` or `restricted`. A model is identified as its deployments name it (`model` in the manifest, as on its model card), and a model with no status set is approved. An owner or admin changes it on the model's card in the console (**Restrict model**, **Approve model**), with `PUT /api/admin/v1/organizations/{org}/catalog/models/{model}/status` and `If-Match`, with `gwctl model status-set`, or with the MCP tool `set_model_status`; every change is audited. The model list and each card show the status.
+
+Requests with an API key never reach a restricted model, on any surface (chat, streaming, embeddings, images, audio, realtime, the Gemini-compatible API and batches):
+
+- a deployment of a restricted model is skipped in a route, as the routing policy skips one, so a route that also has an approved deployment sends the request there, and failover never moves to a restricted one;
+- when no deployment the routing policy permits is left, the request is refused with `403` [`model_restricted`](../support/errors.md#model_restricted), before anything is reserved or sent;
+- a batch line whose model is restricted after it was accepted is not sent, and ends with `model_restricted`;
+- a retry under the same `Idempotency-Key` of a request that was sent to a model since restricted is refused with `model_restricted` rather than replayed there.
+
+There is no exception for admins: the console's playground calls the inference API with an API key, so it is refused like any other client. Approve the model again to use it. Restricting a model does not change releases, routes, prices or the routing policy; an alias none of whose permitted deployments is left is no longer listed by `GET /api/inference/v1/models`.
+
 ## Releases and activation
 
 Every change to the catalog, whether made in the console, through the admin API, by automatic offers or price adoption, or with the operator CLI, is a new release. Nothing is edited in place: a release, once stored, never changes, and its digest is the SHA-256 of its manifest. Applying a manifest whose digest matches a stored release reuses that release.
@@ -135,7 +148,7 @@ A new price bills from the activation of its release, or from the start of its o
 
 ## Configuration versions
 
-Routing does not read the catalog on each request. Each organization has a sequence of **configuration versions**: immutable documents, addressed by a SHA-256 digest, that hold its active release's routes (alias, operation, deployments with weights and priorities, adapter instance, capability limits, prices), its routing policy, and its price overrides with their windows. The control plane publishes a new version in the same transaction as each change to those inputs: a release activation, an override created or revoked, and a routing policy change.
+Routing does not read the catalog on each request. Each organization has a sequence of **configuration versions**: immutable documents, addressed by a SHA-256 digest, that hold its active release's routes (alias, operation, deployments with weights and priorities, adapter instance, capability limits, prices), its routing policy, the models it has [restricted](#model-status), and its price overrides with their windows. The control plane publishes a new version in the same transaction as each change to those inputs: a release activation, an override created or revoked, a routing policy change, and a model status change.
 
 What is deliberately **not** versioned is anything that grants or limits access: API keys, service-account and membership state, provider credentials, budgets, rate and concurrency limits, and circuit state. Those are read live on every request, so revoking a key, deleting a credential or lowering a cap takes effect at once in every region, and rolling routing back can never reverse it.
 
@@ -160,7 +173,7 @@ Every published version and every pin change takes the next position in one depl
 
 ### Pins
 
-An owner or admin can **pin** the organization to an earlier configuration version (an audited write with `If-Match`, in *Settings → Routing* or `PUT …/config-versions/pin`). Every instance serves the pinned version from its next poll until the organization is unpinned. Changes made while pinned are still published and marked as not served; fix forward with a new release, then unpin. A pin never undoes a key revocation, a credential deletion or a budget change. Operators have the same controls:
+An owner or admin can **pin** the organization to an earlier configuration version (an audited write with `If-Match`, in *Settings → Routing* or `PUT …/config-versions/pin`). Every instance serves the pinned version from its next poll until the organization is unpinned. Changes made while pinned are still published and marked as not served; fix forward with a new release, then unpin. A pin never undoes a key revocation, a credential deletion or a budget change. It does serve the pinned version's routing policy and model statuses, so a model restricted after that version was published is served again while the pin lasts. Operators have the same controls:
 
 ```bash
 gateway config list  --organization <organization id>

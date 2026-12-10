@@ -176,6 +176,10 @@
       "causes": "The organization's routing policy excludes every provider family or location the alias's deployments use.",
       "action": "An administrator widens the routing policy in the admin console or routes the alias to a permitted deployment."
     },
+    "model_restricted": {
+      "causes": "An organization administrator set the model behind the alias to `restricted` (D-052), and every deployment the alias routes to serves a restricted model. Route and failover candidates serving a restricted model are skipped, so this appears only when none is left; the retry of a request whose earlier attempt went to a now-restricted deployment is refused too.",
+      "action": "Use an alias that routes to an approved model, or ask an administrator to approve the model again (its card in the admin console, or `PUT .../catalog/models/{model}/status` with `approved`). Requests from the console playground use API keys and are refused the same way."
+    },
     "chat_tools_invalid": {
       "causes": "A tool name or JSON schema is invalid, `tool_choice` names an unknown tool, or a tool call has no matching result (or a result has no call).",
       "action": "Fix what `detail` names; send each tool result right after the assistant message with its call."
@@ -1521,6 +1525,15 @@
       "meaning": "The note is too long or has control characters.",
       "causes": "More than 4000 characters.",
       "action": "Shorten the note."
+    },
+    "invalid_model_status": {
+      "status": [
+        422
+      ],
+      "retry": "fix",
+      "meaning": "The model status is not one the gateway knows.",
+      "causes": "`status` is something other than `approved` or `restricted`.",
+      "action": "Send `approved` or `restricted`."
     },
     "invalid_master": {
       "status": [

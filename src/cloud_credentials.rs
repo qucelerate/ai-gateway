@@ -149,7 +149,7 @@ impl<T: Clone + Send> Refreshing<T> {
 /// A client for credential services: bounded, never redirected, never
 /// proxied.
 pub(crate) fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::tls::http_client_builder()
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

@@ -16,10 +16,8 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-use super::{
-    BatchRunError, BatchRunner, Ended, ROUTING_POLICY_DENIED, Step, capped, saved_results,
-    zero_usage,
-};
+use super::{BatchRunError, BatchRunner, Ended, Step, capped, saved_results, zero_usage};
+use crate::persistence::batches::{MODEL_RESTRICTED, ROUTING_POLICY_DENIED};
 use crate::{
     domain::{
         batch::{BatchEndpoint, LineRequest},
@@ -69,11 +67,11 @@ impl BatchRunner {
         if job.state == "pending" {
             self.store.claim_job_lines(job, now).await?;
             // Nothing is sent where the routing policy, as it stands now,
-            // forbids (D-023); a job some of whose lines were sent is
-            // `submitted` and never reaches here.
-            let denied_before = job.provider_status.as_deref() == Some(ROUTING_POLICY_DENIED);
-            if denied_before || !self.store.job_permitted(job).await? {
-                self.end_denied(job, now).await?;
+            // forbids (D-023), or to a model the organization now restricts
+            // (D-052); a job some of whose lines were sent is `submitted`
+            // and never reaches here.
+            if let Some(code) = self.denial(job).await? {
+                self.end_denied(job, code, now).await?;
                 return Ok(Step::Collected);
             }
             self.update(
@@ -107,11 +105,16 @@ impl BatchRunner {
                 self.wait(job, now, 0).await?;
                 return Ok(Step::Polled);
             }
-            // The routing policy as it stands before each group (D-023):
-            // once it forbids the job, nothing more is sent, and the lines
-            // already sent keep their results.
-            if !self.store.job_permitted(job).await? {
-                self.end_emulated(job, "denied", now).await?;
+            // The routing policy and model status as they stand before each
+            // group (D-023, D-052): once either forbids the job, nothing
+            // more is sent, and the lines already sent keep their results.
+            if let Some(code) = self.store.job_denial(job).await? {
+                let state = if code == MODEL_RESTRICTED {
+                    "restricted"
+                } else {
+                    "denied"
+                };
+                self.end_emulated(job, state, now).await?;
                 return Ok(Step::Collected);
             }
             // Cancellation and expiry as they are now, and the group within
@@ -425,11 +428,12 @@ impl BatchRunner {
         now: DateTime<Utc>,
     ) -> Result<(), BatchRunError> {
         self.recover_sent(job, now).await?;
-        // A line the routing policy refused fails, as a denied job's lines
-        // do, charging nothing.
+        // A line the routing policy refused, or whose model was restricted,
+        // fails, as a denied job's lines do, charging nothing.
         let (unsent_state, code, status_code) = match state {
             "cancelled" => ("cancelled", "batch_cancelled", None),
             "denied" => ("failed", ROUTING_POLICY_DENIED, Some(403_u16)),
+            "restricted" => ("failed", MODEL_RESTRICTED, Some(403_u16)),
             _ => ("expired", "batch_expired", None),
         };
         let lines = self.store.job_lines(job).await?;
@@ -507,10 +511,10 @@ impl BatchRunner {
         if deleted.iter().any(Result::is_err) {
             return Err(BatchRunError::Objects);
         }
-        let status = if state == "denied" {
-            ROUTING_POLICY_DENIED
-        } else {
-            state
+        let status = match state {
+            "denied" => ROUTING_POLICY_DENIED,
+            "restricted" => MODEL_RESTRICTED,
+            _ => state,
         };
         self.finish(job, Some(status)).await
     }

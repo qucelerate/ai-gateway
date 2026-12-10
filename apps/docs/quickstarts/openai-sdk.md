@@ -11,7 +11,7 @@ The chat endpoint speaks OpenAI's Chat Completions format, streaming included, s
 With `"stream": true`, `POST /api/inference/v1/chat/completions` answers with OpenAI's server-sent events: `data:` lines, each a `chat.completion.chunk`, ending with `data: [DONE]`.
 
 - A choice's first chunk carries `delta.role` (`assistant`). Text arrives in `delta.content`.
-- Where the provider streams the model's reasoning (llama.cpp and vLLM do, as `reasoning_content`), it arrives in `delta.reasoning_content`.
+- Where the provider streams the model's reasoning (llama.cpp and vLLM do, as `reasoning_content`), it arrives in `delta.reasoning_content`. A client may send it back on the assistant messages of its history, as opencode does; the gateway accepts it there and drops it.
 - A tool call arrives in `delta.tool_calls`. Its first delta carries `index`, `id`, `type` and `function.name`. Later deltas carry the same `index` and fragments of `function.arguments`, to concatenate in order.
 - `finish_reason` is `stop`, `length`, `tool_calls` or `content_filter`.
 - With `"stream_options": {"include_usage": true}`, a last chunk with empty `choices` carries `usage`: `prompt_tokens`, `completion_tokens` and `total_tokens`.
@@ -88,6 +88,8 @@ const client = new OpenAI({
 
 A fresh key per request means a retry is a new request. If your client retries on its own, it can be billed for both attempts. To keep the guarantee, reuse the key when you retry a request yourself.
 
+To skip the header altogether, use a key that generates a missing one: in the console, choose *Generate one when missing* under *Idempotency-Key* when you create the key (or `gwctl keys create … --idempotency generated`). Each request without the header is then a new request, retries included, as with a fresh key per request; this suits opencode and other clients you cannot change.
+
 ## opencode
 
 Add the gateway as a provider in `opencode.json`, with each model you call:
@@ -146,6 +148,6 @@ The chat request takes the fields OpenAI clients send:
 - `response_format` and `reasoning_effort` ([Reasoning effort](/quickstarts/reasoning.md)).
 - `stream`, `stream_options` and `user`.
 
-A field the gateway does not take is refused with `422 request_body_unprocessable`, and `detail` names it (``unknown field `top_k` ``, for example). The gateway never drops a field and answers without it. `reasoning_effort` is refused with `reasoning_effort_unsupported` when the model does not list the level. If your client sends it to a model that does not reason, turn the setting off in the client.
+A field the gateway does not take is refused with `422 request_body_unprocessable`, and `detail` names it (``unknown field `top_k` ``, for example). The gateway never drops a field and answers without it, with one exception: `reasoning_content` on an assistant message, the model's own reasoning from an earlier turn, is accepted and dropped. `reasoning_effort` is refused with `reasoning_effort_unsupported` when the model does not list the level. If your client sends it to a model that does not reason, turn the setting off in the client.
 
 The non-streamed answer has OpenAI's `id`, `object` (`chat.completion`), `created`, `model` and `choices`. Its `usage` uses the gateway's names (`input_tokens`, `output_tokens` and the rest), as on every inference response.

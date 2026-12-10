@@ -791,7 +791,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let agent = Agent {
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         base: base.clone(),
         key: mcp_key.clone(),
     };
@@ -1120,7 +1120,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
 
     // Keys: one without `mcp` is refused; an `mcp` key reaches nothing else.
     let refused = Agent {
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         base: base.clone(),
         key: inference_key.clone(),
     }
@@ -1159,7 +1159,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
     let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "test", "version": "1"}}});
-    let unnamed = reqwest::Client::new()
+    let unnamed = gateway::tls::http_client()
         .post(format!("{base}/api/mcp/v1/alpha"))
         .bearer_auth(&named_key)
         .header("accept", "application/json, text/event-stream")
@@ -1170,7 +1170,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
     assert_eq!(unnamed.status(), 400);
     let body: Value = unnamed.json().await.unwrap();
     assert_eq!(body["code"], "end_user_required");
-    let named = reqwest::Client::new()
+    let named = gateway::tls::http_client()
         .post(format!("{base}/api/mcp/v1/alpha"))
         .bearer_auth(&named_key)
         .header("accept", "application/json, text/event-stream")
@@ -1180,7 +1180,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
         .await
         .unwrap();
     assert_eq!(named.status(), 200);
-    let models = reqwest::Client::new()
+    let models = gateway::tls::http_client()
         .get(format!("{base}/api/inference/v1/models"))
         .bearer_auth(&mcp_key)
         .send()
@@ -1190,7 +1190,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
 
     // Sessions are the key's own.
     let other = Agent {
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         base: base.clone(),
         key: other_mcp_key.clone(),
     };
@@ -1277,7 +1277,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
         .await;
     assert_eq!(large.status, 413, "{}", large.raw);
     assert_eq!(large.messages[0]["code"], "request_too_large");
-    let get = reqwest::Client::new()
+    let get = gateway::tls::http_client()
         .get(format!("{base}/api/mcp/v1/alpha"))
         .bearer_auth(&mcp_key)
         .header("mcp-session-id", &fresh)
@@ -1289,7 +1289,7 @@ async fn agents_reach_approved_tools_through_the_mcp_gateway() {
 
     // DELETE ends the session here and upstream.
     let upstream_sessions = alpha.sessions.lock().unwrap().len();
-    let deleted = reqwest::Client::new()
+    let deleted = gateway::tls::http_client()
         .delete(format!("{base}/api/mcp/v1/alpha"))
         .bearer_auth(&mcp_key)
         .header("mcp-session-id", &fresh)
@@ -1547,7 +1547,7 @@ async fn the_data_plane_serves_the_mcp_gateway_with_its_role() {
         .await
         .unwrap();
     let agent = Agent {
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         base: serve(gateway::transport::data_plane_router(data_plane)).await,
         key: mcp_key,
     };
@@ -1571,7 +1571,7 @@ async fn the_data_plane_serves_the_mcp_gateway_with_its_role() {
     assert_eq!(response["error"]["code"], -32051, "{response}");
     assert_eq!(reason(&response), "timeout");
     assert_eq!(alpha.calls(), ["broken", "slow"]);
-    let deleted = reqwest::Client::new()
+    let deleted = gateway::tls::http_client()
         .delete(format!("{}/api/mcp/v1/alpha", agent.base))
         .bearer_auth(&agent.key)
         .header("mcp-session-id", &session_id)
@@ -1710,7 +1710,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         let base = base.clone();
         async move {
             Agent {
-                client: reqwest::Client::new(),
+                client: gateway::tls::http_client(),
                 base,
                 key: identity
                     .create_api_key(org, account, &[ApiKeyScope::Mcp], None, owner)

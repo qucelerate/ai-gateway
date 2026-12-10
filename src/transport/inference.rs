@@ -363,6 +363,7 @@ mod tests {
                 ProblemCode::McpServerUnavailable => 64,
                 ProblemCode::McpServerTimeout => 65,
                 ProblemCode::McpServerNotPermitted => 66,
+                ProblemCode::ModelRestricted => 75,
             }
         }
         let all = [
@@ -441,6 +442,7 @@ mod tests {
             ProblemCode::AdmissionDeadlineExpired,
             ProblemCode::IdentityRequestInvalid,
             ProblemCode::IdentityUnavailable,
+            ProblemCode::ModelRestricted,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -911,6 +913,9 @@ pub(crate) enum ProblemCode {
     /// The organization's routing policy permits none of the alias's
     /// deployments (D-023).
     RoutingPolicyDenied,
+    /// The organization restricted the model of every deployment the alias
+    /// may reach (D-052).
+    ModelRestricted,
     /// Tools, tool choice, tool calls or results that break D-032's rules.
     ChatToolsInvalid,
     /// The alias's route does not take tools, or its provider cannot honour
@@ -1039,6 +1044,7 @@ impl ProblemCode {
             Self::EndUserVersionConflict => "end_user_version_conflict",
             Self::AdmissionDeadlineExpired => "admission_deadline_expired",
             Self::RoutingPolicyDenied => "routing_policy_denied",
+            Self::ModelRestricted => "model_restricted",
             Self::ChatToolsInvalid => "chat_tools_invalid",
             Self::ToolsUnsupported => "tools_unsupported",
             Self::ChatContentInvalid => "chat_content_invalid",
@@ -1138,6 +1144,9 @@ impl ProblemCode {
             }
             Self::RoutingPolicyDenied => {
                 "the organization's routing policy permits none of this model alias's deployments"
+            }
+            Self::ModelRestricted => {
+                "the organization restricted the model behind this model alias: an administrator approves it again first"
             }
             Self::ChatToolsInvalid => "the request's tools, tool calls or tool results are invalid",
             Self::ToolsUnsupported => {
@@ -2054,6 +2063,12 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::RoutingPolicyDenied => problem(
             StatusCode::FORBIDDEN,
             ProblemCode::RoutingPolicyDenied,
+            path,
+            id,
+        ),
+        InferenceFacadeError::ModelRestricted => problem(
+            StatusCode::FORBIDDEN,
+            ProblemCode::ModelRestricted,
             path,
             id,
         ),

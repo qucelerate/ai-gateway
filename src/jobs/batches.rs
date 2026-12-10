@@ -38,7 +38,7 @@ use crate::{
         AccountingStore, AccountingStoreError, Settlement,
         batches::{
             BatchFileRow, BatchFinal, BatchRow, BatchStore, BatchStoreError, JobChange, JobLine,
-            LeasedJob,
+            LeasedJob, MODEL_RESTRICTED, ROUTING_POLICY_DENIED,
         },
     },
     provider::batch::{
@@ -46,8 +46,6 @@ use crate::{
     },
 };
 
-/// The job and line code of work the routing policy refused (D-023).
-const ROUTING_POLICY_DENIED: &str = "routing_policy_denied";
 /// A job the provider refused to stage or create for the connection's
 /// permissions.
 const PERMISSION_DENIED: &str = "provider_permission_denied";
@@ -206,6 +204,7 @@ fn error_message(code: &str) -> &'static str {
         "batch_unsupported" => "the provider connection runs no batch jobs of this kind",
         "batch_staging_missing" => "the provider connection has no batch staging bucket",
         "routing_policy_denied" => "the organization's routing policy forbids the deployment",
+        "model_restricted" => "the organization restricted the deployment's model",
         "provider_permission_denied" => {
             "the provider connection is not permitted to create the batch job; check its batch permissions"
         }
@@ -480,10 +479,10 @@ impl BatchRunner {
                 return Ok(Step::Collected);
             }
             // Nothing is sent where the routing policy, as it stands now,
-            // forbids (D-023): a job not yet uploaded ends unsent.
-            let denied_before = job.provider_status.as_deref() == Some(ROUTING_POLICY_DENIED);
-            if never_sent && (denied_before || !self.store.job_permitted(job).await?) {
-                self.end_denied(job, now).await?;
+            // forbids (D-023), or to a model the organization now restricts
+            // (D-052): a job not yet uploaded ends unsent.
+            if never_sent && let Some(code) = self.denial(job).await? {
+                self.end_denied(job, code, now).await?;
                 return Ok(Step::Collected);
             }
             let adapter = match self.provider(job).await {
@@ -734,15 +733,35 @@ impl BatchRunner {
         self.finish(job, Some(status)).await
     }
 
-    /// Ends a job the routing policy forbids before anything was sent:
-    /// every line fails with `routing_policy_denied` and charges nothing.
-    async fn end_denied(&self, job: &LeasedJob, now: DateTime<Utc>) -> Result<(), BatchRunError> {
+    /// Why `job` may not be sent, if it may not: the denial a run cut
+    /// short already recorded on it, else [`BatchStore::job_denial`].
+    pub(super) async fn denial(
+        &self,
+        job: &LeasedJob,
+    ) -> Result<Option<&'static str>, BatchRunError> {
+        Ok(match job.provider_status.as_deref() {
+            Some(ROUTING_POLICY_DENIED) => Some(ROUTING_POLICY_DENIED),
+            Some(MODEL_RESTRICTED) => Some(MODEL_RESTRICTED),
+            _ => self.store.job_denial(job).await?,
+        })
+    }
+
+    /// Ends a job the routing policy forbids, or whose model the
+    /// organization restricted, before anything was sent: every line fails
+    /// with `code` (`routing_policy_denied` or `model_restricted`) and
+    /// charges nothing.
+    async fn end_denied(
+        &self,
+        job: &LeasedJob,
+        code: &'static str,
+        now: DateTime<Utc>,
+    ) -> Result<(), BatchRunError> {
         // Recorded before anything is settled, so a run cut short at any
         // point after this resumes the denial instead of sending the lines.
         self.update(
             job,
             JobChange {
-                provider_status: Some(ROUTING_POLICY_DENIED),
+                provider_status: Some(code),
                 ..JobChange::default()
             },
         )
@@ -754,14 +773,14 @@ impl BatchRunner {
                 line,
                 state: "failed",
                 status_code: Some(403),
-                error_code: Some(ROUTING_POLICY_DENIED.to_owned()),
+                error_code: Some(code.to_owned()),
                 usage: Some(zero_usage()),
                 request_id: None,
             })
             .collect();
         self.write_results(job, &ended, &HashMap::new()).await?;
         self.settle_all(job, &ended, now).await?;
-        self.finish(job, Some(ROUTING_POLICY_DENIED)).await
+        self.finish(job, Some(code)).await
     }
 
     /// Ends a job its connection cannot run (no batch API of the kind, or
@@ -1039,19 +1058,21 @@ impl BatchRunner {
         let organization_id = OrganizationId(job.organization_id);
         for end in ended.iter().filter(|end| end.line.state == "pending") {
             let provider_error = end.error_code.as_ref().and_then(|code| {
-                // A line the routing policy refused never reached a provider.
-                (end.state == "failed" && code != ROUTING_POLICY_DENIED).then(|| {
-                    ProviderError::from_parts(
-                        ProviderErrorCategory::InvalidRequest,
-                        Some(job.family.clone()),
-                        end.request_id.clone(),
-                        end.status_code,
-                        Some(code.clone()),
-                        None,
-                        None,
-                    )
-                    .ok()
-                })?
+                // A line the routing policy refused, or whose model was
+                // restricted, never reached a provider.
+                (end.state == "failed" && code != ROUTING_POLICY_DENIED && code != MODEL_RESTRICTED)
+                    .then(|| {
+                        ProviderError::from_parts(
+                            ProviderErrorCategory::InvalidRequest,
+                            Some(job.family.clone()),
+                            end.request_id.clone(),
+                            end.status_code,
+                            Some(code.clone()),
+                            None,
+                            None,
+                        )
+                        .ok()
+                    })?
             });
             let settlement = Settlement {
                 finalization_id: finalization_id(end.line.reservation_id),

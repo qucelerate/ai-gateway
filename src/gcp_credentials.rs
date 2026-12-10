@@ -75,7 +75,7 @@ struct Identity {
 enum Kind {
     ServiceAccount {
         client_email: String,
-        key: Arc<ring::signature::RsaKeyPair>,
+        key: Arc<aws_lc_rs::signature::RsaKeyPair>,
         token_uri: Url,
     },
     AuthorizedUser {
@@ -378,7 +378,7 @@ pub fn service_account_project(email: &str) -> Option<&str> {
 }
 
 /// The RSA key of a service account's PEM `private_key` (PKCS #8).
-fn rsa_key(pem: &str) -> Option<ring::signature::RsaKeyPair> {
+fn rsa_key(pem: &str) -> Option<aws_lc_rs::signature::RsaKeyPair> {
     let body: Zeroizing<String> = Zeroizing::new(
         pem.lines()
             .map(str::trim)
@@ -390,7 +390,7 @@ fn rsa_key(pem: &str) -> Option<ring::signature::RsaKeyPair> {
             .decode(body.as_bytes())
             .ok()?,
     );
-    ring::signature::RsaKeyPair::from_pkcs8(&der).ok()
+    aws_lc_rs::signature::RsaKeyPair::from_pkcs8(&der).ok()
 }
 
 /// A cloneable handle to the bearer token for one scope and principal;
@@ -651,7 +651,7 @@ impl Identity {
 /// A JWT, signed with the service account's key, that asks `audience` for
 /// a token for `scope`.
 fn signed_jwt(
-    key: &ring::signature::RsaKeyPair,
+    key: &aws_lc_rs::signature::RsaKeyPair,
     issuer: &str,
     scope: &str,
     audience: &str,
@@ -671,10 +671,10 @@ fn signed_jwt(
         .as_bytes(),
     );
     let message = format!("{header}.{claims}");
-    let mut signature = vec![0; key.public().modulus_len()];
+    let mut signature = vec![0; key.public_modulus_len()];
     key.sign(
-        &ring::signature::RSA_PKCS1_SHA256,
-        &ring::rand::SystemRandom::new(),
+        &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+        &aws_lc_rs::rand::SystemRandom::new(),
         message.as_bytes(),
         &mut signature,
     )
@@ -1018,9 +1018,11 @@ pub(crate) mod tests {
         assert_eq!(claims["aud"], format!("{}/token", fake.base));
         // The signature verifies with the key's public half.
         let key = rsa_key(&test_pem()).unwrap();
-        let public = ring::signature::UnparsedPublicKey::new(
-            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-            ring::signature::KeyPair::public_key(&key).as_ref().to_vec(),
+        let public = aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
+            aws_lc_rs::signature::KeyPair::public_key(&key)
+                .as_ref()
+                .to_vec(),
         );
         public
             .verify(

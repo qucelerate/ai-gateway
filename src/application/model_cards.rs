@@ -24,9 +24,9 @@ use crate::domain::{
     model_card::{
         CardGovernance, CardImport, CardJoin, CardNote, CardOverview, CardRef, CardUsage,
         GatewayDataHandling, GovernanceEntry, MAX_GOVERNANCE_ENTRIES, MAX_GOVERNANCE_RELEASES,
-        MODEL_CARD_SCHEMA, ModelCard, ModelCardSummary, OmittedSection, PublicCard,
-        REQUEST_WINDOW_DAYS, USAGE_WINDOW_DAYS, UsageWindow, normalized_note, release_changes,
-        valid_model,
+        MODEL_CARD_SCHEMA, ModelCard, ModelCardSummary, ModelStatus, ModelStatusView,
+        OmittedSection, PublicCard, REQUEST_WINDOW_DAYS, USAGE_WINDOW_DAYS, UsageWindow,
+        normalized_note, release_changes, valid_model,
     },
     model_card_files::{CardLibrary, SERVICE_AGENT_PLATFORM, SERVICE_GEMINI_API},
     reporting::{UsageGroupBy, UsageQuery},
@@ -44,11 +44,16 @@ pub const ROUTE_MODEL_CARD_NOTE: &str =
 pub const ROUTE_MODEL_CARD_IMPORT: &str =
     "/api/admin/v1/organizations/{org}/catalog/models/{model}/card/import";
 pub const ROUTE_MODEL_CARDS: &str = "/api/admin/v1/organizations/{org}/catalog/model-cards";
+/// A model's status (D-052).
+pub const ROUTE_MODEL_STATUS: &str =
+    "/api/admin/v1/organizations/{org}/catalog/models/{model}/status";
 
 #[derive(Debug)]
 pub enum ModelCardError {
     InvalidModel,
     InvalidNote,
+    /// A status other than `approved` or `restricted` (D-052).
+    InvalidStatus,
     Forbidden,
     VersionConflict(crate::domain::version::VersionConflict),
     IdempotencyConflict,
@@ -115,7 +120,7 @@ impl HubSource {
             .base
             .join(&format!("api/models/{repository}"))
             .map_err(|_| ModelCardError::HubUnavailable)?;
-        let builder = reqwest::Client::builder()
+        let builder = crate::tls::http_client_builder()
             .user_agent(concat!("gateway/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10));
@@ -331,6 +336,7 @@ impl ModelCardService {
             // A cleared note (empty text) is returned with its version, so
             // a client can set it again without overwriting a newer one.
             organization_note: self.store.note(organization_id, model).await?,
+            organization_status: self.store.status(organization_id, model).await?,
             organization_evaluations: self
                 .store
                 .organization_evaluations(organization_id, model)
@@ -424,6 +430,7 @@ impl ModelCardService {
         let mut models: Vec<String> = rows.iter().map(|row| row.model.clone()).collect();
         models.dedup();
         let imports = self.store.imports(organization_id, &models).await?;
+        let restricted = self.store.restricted_models(organization_id).await?;
         let listing = |key: &str, family: &str, model: &str| -> Option<&ListingRow> {
             listings
                 .iter()
@@ -485,6 +492,11 @@ impl ModelCardService {
                     origin: c.origin,
                 }),
                 provider_families: families,
+                status: if restricted.contains(&model) {
+                    ModelStatus::Restricted
+                } else {
+                    ModelStatus::Approved
+                },
                 model,
             });
         }
@@ -836,6 +848,143 @@ impl ModelCardService {
         }
     }
 
+    /// The organization's status for `model` (D-052): approved, at version
+    /// 0, when none was ever set, served by the active release or not.
+    /// Needs `catalog_read`.
+    pub async fn status(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        model: &str,
+    ) -> Result<ModelStatusView, ModelCardError> {
+        if !valid_model(model) {
+            return Err(ModelCardError::InvalidModel);
+        }
+        self.authorize(actor, organization_id, AdminPermission::CatalogRead)
+            .await?;
+        Ok(self.store.status(organization_id, model).await?)
+    }
+
+    /// Sets the organization's status for `model` (D-052). Needs
+    /// `catalog_write`; idempotent, versioned and audited
+    /// (`model_status.set`). A status may be set on any model identifier,
+    /// served now or not, so it survives a release that drops the model and
+    /// applies to one that brings it back. The write publishes a
+    /// configuration version in the same transaction, so every process
+    /// routes by it once it loads that version.
+    pub async fn set_status(
+        &self,
+        actor: UserAccountId,
+        organization_id: OrganizationId,
+        model: &str,
+        status: &str,
+        if_match: crate::domain::version::IfMatch,
+        idempotency_key: crate::domain::admin::AdminIdempotencyKey,
+        request_id: Uuid,
+    ) -> Result<(ModelStatusView, bool, bool), ModelCardError> {
+        use crate::domain::admin::{AdminOperation, IdempotencyResultMetadata};
+        use crate::domain::audit::AuditSnapshot;
+        use crate::persistence::admin::{AdminMutationRequest, MutationStart};
+        if !valid_model(model) {
+            return Err(ModelCardError::InvalidModel);
+        }
+        let status = ModelStatus::parse(status).ok_or(ModelCardError::InvalidStatus)?;
+        let target_id = status_id(organization_id, model);
+        let request = AdminMutationRequest {
+            actor_id: actor,
+            organization_id,
+            scope: AdminScope::Organization(organization_id),
+            permission: AdminPermission::CatalogWrite,
+            route: ROUTE_MODEL_STATUS.into(),
+            method: "PUT".into(),
+            operation: AdminOperation::new("model_status.set")
+                .expect("operation constant is valid"),
+            idempotency_key,
+            target_id,
+            parent_id: None,
+            target: AuditTargetResource::ModelStatus,
+            audit_action: AuditAction::new("model_status.set")
+                .expect("audit action constant is valid"),
+            if_match,
+            request_id,
+            body: serde_json::json!({
+                "model": model,
+                "status": status.as_str(),
+            }),
+        };
+        match self
+            .admin
+            .coordinator()
+            .begin(request)
+            .await
+            .map_err(map_admin_error)?
+        {
+            // The recorded response, even if the status has since changed.
+            MutationStart::Replay(record) => {
+                let snapshot = record
+                    .response_metadata
+                    .and_then(|metadata| metadata.snapshot)
+                    .ok_or(ModelCardError::NotFound)?;
+                let stored: ModelStatusView = serde_json::from_value(snapshot).map_err(|_| {
+                    ModelCardError::Store(sqlx::Error::Protocol(
+                        "recorded response snapshot is invalid".into(),
+                    ))
+                })?;
+                Ok((stored, false, true))
+            }
+            MutationStart::New(mut mutation) => {
+                let tx = mutation.transaction();
+                let before = ModelCardStore::status_in(tx, organization_id, model).await?;
+                let created = ModelCardStore::set_status(
+                    tx,
+                    organization_id,
+                    target_id,
+                    model,
+                    status,
+                    actor.0,
+                )
+                .await?;
+                let stored = ModelCardStore::status_in(tx, organization_id, model)
+                    .await?
+                    .ok_or(ModelCardError::NotFound)?;
+                let next = mutation.next_version();
+                // The version this commit writes, which is also the ETag.
+                let stored = ModelStatusView {
+                    version: next.get(),
+                    ..stored
+                };
+                let snapshot = serde_json::to_value(&stored).map_err(|_| {
+                    ModelCardError::Store(sqlx::Error::Protocol(
+                        "response snapshot is not serializable".into(),
+                    ))
+                })?;
+                mutation
+                    .commit(
+                        before.map(|before| AuditSnapshot {
+                            // Whether routing may use the model.
+                            enabled: Some(before.status == ModelStatus::Approved),
+                            version: next.get().checked_sub(1).filter(|v| *v > 0),
+                            ..Default::default()
+                        }),
+                        Some(AuditSnapshot {
+                            enabled: Some(stored.status == ModelStatus::Approved),
+                            version: Some(next.get()),
+                            ..Default::default()
+                        }),
+                        Some(IdempotencyResultMetadata {
+                            resource_id: target_id,
+                            version: Some(next.get()),
+                            secret_unavailable_on_replay: false,
+                            snapshot: Some(snapshot),
+                        }),
+                    )
+                    .await
+                    .map_err(map_admin_error)?;
+                Ok((stored, created, false))
+            }
+        }
+    }
+
     async fn usage(
         &self,
         organization_id: OrganizationId,
@@ -923,6 +1072,15 @@ pub fn import_id(organization_id: OrganizationId, model: &str) -> Uuid {
 pub fn note_id(organization_id: OrganizationId, model: &str) -> Uuid {
     crate::application::admin_identities::deterministic_target_id(&[
         "model_card_note",
+        &organization_id.0.to_string(),
+        model,
+    ])
+}
+
+/// A status's resource id: one per organization and model (D-052).
+pub fn status_id(organization_id: OrganizationId, model: &str) -> Uuid {
+    crate::application::admin_identities::deterministic_target_id(&[
+        "model_status",
         &organization_id.0.to_string(),
         model,
     ])
@@ -1332,6 +1490,13 @@ pub(crate) mod tests {
                 updated_at: now,
                 updated_by: entry.actor.clone(),
             }),
+            organization_status: ModelStatusView {
+                model: "bedrock-x".into(),
+                status: ModelStatus::Restricted,
+                version: 2,
+                updated_at: Some(now),
+                updated_by: entry.actor.clone(),
+            },
             omitted: vec![],
         };
         let root = serde_json::json!({"$ref": "#/components/schemas/ModelCard"});
@@ -1364,6 +1529,7 @@ pub(crate) mod tests {
                     requires: "tracing_read",
                 },
             ],
+            organization_status: ModelStatusView::unset("bedrock-x"),
             ..full
         };
         check(
@@ -1372,8 +1538,15 @@ pub(crate) mod tests {
             &serde_json::to_value(&restricted).unwrap(),
             "ModelCard",
         );
+        check(
+            &contract,
+            &serde_json::json!({"$ref": "#/components/schemas/ModelStatus"}),
+            &serde_json::to_value(ModelStatusView::unset("m")).unwrap(),
+            "ModelStatus",
+        );
         let summary = ModelCardSummary {
             model: "m".into(),
+            status: ModelStatus::Restricted,
             provider_families: vec!["bedrock".into()],
             card: Some(CardRef {
                 id: "v/m".into(),
@@ -1486,6 +1659,23 @@ pub(crate) mod tests {
         assert_ne!(note_id(org, "m"), note_id(OrganizationId::new(), "m"));
         assert!(crate::domain::admin::AdminOperation::new("model_card_note.set").is_ok());
         assert!(AuditAction::new("model_card_note.set").is_ok());
+    }
+
+    #[test]
+    fn statuses_are_one_per_organization_and_model() {
+        let org = OrganizationId::new();
+        assert_eq!(status_id(org, "m"), status_id(org, "m"));
+        assert_ne!(status_id(org, "m"), status_id(org, "n"));
+        assert_ne!(status_id(org, "m"), note_id(org, "m"));
+        assert!(crate::domain::admin::AdminOperation::new("model_status.set").is_ok());
+        assert!(AuditAction::new("model_status.set").is_ok());
+        assert_eq!(
+            ModelStatus::parse("restricted"),
+            Some(ModelStatus::Restricted)
+        );
+        assert_eq!(ModelStatus::parse("approved"), Some(ModelStatus::Approved));
+        assert_eq!(ModelStatus::parse("under_review"), None);
+        assert_eq!(ModelStatus::default(), ModelStatus::Approved);
     }
 
     /// The form `{:x}` gave sha2 0.10 digests, which stored idempotency

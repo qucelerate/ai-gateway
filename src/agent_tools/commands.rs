@@ -259,6 +259,8 @@ Commands:
   audit [--action A,B] [--outcome O] [--q TEXT] … | audit summary --group-by DIM[,DIM]
   model cards | card MODEL | note MODEL | note-set MODEL --note TEXT
        (MODEL as deployments name it; an empty --note clears it)
+  model status MODEL | status-set MODEL --status approved|restricted
+       (routing never sends an API key's request to a restricted model)
   model import MODEL --repository OWNER/NAME --reported-by provider|independent
        | import-show MODEL | import-remove MODEL
        (a Hugging Face model card, shown when no card file matches)
@@ -634,6 +636,16 @@ fn command(words: &[&str], args: &mut Args, read_json: JsonSource) -> Result<Cal
                 .body(json!({ "note": args.require("note")? }))
                 .precondition(Precondition::Fetch(path))
         }
+        ["model", "status", model] => Call::get(model_status(model)),
+        ["model", "status-set", model] => {
+            let status = args.require("status")?;
+            if !matches!(status.as_str(), "approved" | "restricted") {
+                return Err("--status must be approved or restricted".into());
+            }
+            Call::new("PUT", model_status(model))
+                .body(json!({ "status": status }))
+                .precondition(Precondition::Fetch(model_status(model)))
+        }
         ["model", "import", model] => {
             let path = format!("{}/import", model_card(model));
             let provider_repository = match args.require("reported-by")?.as_str() {
@@ -863,6 +875,11 @@ fn end_user(account: &str, user: &str) -> String {
 /// Bedrock and Vertex identifiers are encoded.
 fn model_card(model: &str) -> String {
     format!("{ORG}/catalog/models/{}/card", segment(model))
+}
+
+/// A model's status (D-052), by the same encoded identifier as its card.
+fn model_status(model: &str) -> String {
+    format!("{ORG}/catalog/models/{}/status", segment(model))
 }
 
 fn model_master(master: &str) -> String {
@@ -1468,6 +1485,22 @@ mod tests {
             Precondition::Fetch(format!("{ORG}/catalog/models/m/card/note"))
         );
         assert!(plan_of(&["model", "note-set", "m"]).is_err());
+        let call = plan_of(&["model", "status", "us.amazon.nova-2-lite-v1:0"]).unwrap();
+        assert_eq!(call.method, "GET");
+        assert_eq!(
+            call.path,
+            format!("{ORG}/catalog/models/us.amazon.nova-2-lite-v1%3A0/status")
+        );
+        let call = plan_of(&["model", "status-set", "m", "--status", "restricted"]).unwrap();
+        assert_eq!(call.method, "PUT");
+        assert_eq!(call.path, format!("{ORG}/catalog/models/m/status"));
+        assert_eq!(call.body, Some(json!({"status": "restricted"})));
+        assert_eq!(
+            call.precondition,
+            Precondition::Fetch(format!("{ORG}/catalog/models/m/status"))
+        );
+        assert!(plan_of(&["model", "status-set", "m"]).is_err());
+        assert!(plan_of(&["model", "status-set", "m", "--status", "review"]).is_err());
         let call = plan_of(&[
             "model",
             "import",

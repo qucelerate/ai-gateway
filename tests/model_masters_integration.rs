@@ -1658,7 +1658,7 @@ async fn an_alias_over_unrelated_models_publishes_and_routes() {
             gateway::application::trace_objects::MemoryTraceObjects::default(),
         )));
     let base = serve(gateway::transport::data_plane_router(state)).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     let mut answers = std::collections::BTreeSet::new();
     for _ in 0..40 {
         let response = client

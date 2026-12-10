@@ -91,6 +91,61 @@ pub fn valid_model(model: &str) -> bool {
     !model.is_empty() && model.len() <= MAX_MODEL_LEN && !model.chars().any(char::is_control)
 }
 
+/// An organization's status for a catalog model (D-052): routing
+/// never sends a request made with an API key to a `restricted` model. A
+/// model with no status set is `approved`.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelStatus {
+    #[default]
+    Approved,
+    Restricted,
+}
+
+impl ModelStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Restricted => "restricted",
+        }
+    }
+
+    /// `None` for anything but `approved` or `restricted`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "approved" => Some(Self::Approved),
+            "restricted" => Some(Self::Restricted),
+            _ => None,
+        }
+    }
+}
+
+/// A model's status as the admin API returns it.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct ModelStatusView {
+    pub model: String,
+    pub status: ModelStatus,
+    /// 0 until the status is first set.
+    pub version: u64,
+    /// `null` until the status is first set.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// Who last set it; `null` until then, or once that account is gone.
+    pub updated_by: Option<GovernanceActor>,
+}
+
+impl ModelStatusView {
+    /// The status of a model nobody set one for: approved.
+    pub fn unset(model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            status: ModelStatus::Approved,
+            version: 0,
+            updated_at: None,
+            updated_by: None,
+        }
+    }
+}
+
 /// The card document.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelCard {
@@ -115,6 +170,9 @@ pub struct ModelCard {
     pub governance: Option<CardGovernance>,
     /// The organization's own note on the model; `null` when none is set.
     pub organization_note: Option<CardNote>,
+    /// The organization's status for the model (D-052): `approved` unless
+    /// an administrator restricted it.
+    pub organization_status: ModelStatusView,
     /// Each of the organization's evaluation sets that scored the model,
     /// with its latest run's score: the organization's own, not a
     /// benchmark.
@@ -187,6 +245,8 @@ pub fn normalized_note(note: &str) -> Option<String> {
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelCardSummary {
     pub model: String,
+    /// The organization's status for the model (D-052).
+    pub status: ModelStatus,
     pub provider_families: Vec<String>,
     /// The matching card file; `null` when no card is on file.
     pub card: Option<CardRef>,

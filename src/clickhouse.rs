@@ -346,7 +346,7 @@ const SETTINGS: &[(&str, &str)] = &[
 
 impl ClickHouse {
     pub fn new(config: &ClickHouseConfig) -> Result<Self, ClickHouseError> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::tls::http_client_builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)

@@ -83,6 +83,10 @@ network:
 env:
   RUST_LOG: info
   OIDC_ENABLED: "false"
+  # Anonymous telemetry, off by default: one report a day from the worker
+  # with a random installation id, the version and coarse counts
+  # (https://gateway.qucelerate.com/operations/telemetry).
+  # GATEWAY_TELEMETRY: "true"
 
 api:
   replicas: 1

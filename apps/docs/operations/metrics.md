@@ -40,7 +40,7 @@ Counters reset when a process restarts, so read them with `rate()` and `increase
 | `gateway_provider_call_duration_seconds` | histogram | `provider_family`, `operation`; streams until their end | api, data plane |
 | `gateway_provider_retries_total` | counter | `provider_family`, `operation`, `reason` (`not_sent`, `rate_limited`) | api, data plane |
 | `gateway_provider_circuit_transitions_total` | counter | `transition` (`opened`, `closed`, `reopened`) | api, data plane |
-| `gateway_route_selections_total` | counter | `provider_family`, `outcome` (`picked`, `skipped_circuit_open`, `skipped_rate_limited`, `skipped_unavailable`, `picked_unhealthy` for routes of more than one deployment; `skipped_policy` for routes of any size) | api, data plane |
+| `gateway_route_selections_total` | counter | `provider_family`, `outcome` (`picked`, `skipped_circuit_open`, `skipped_rate_limited`, `skipped_unavailable`, `picked_unhealthy` for routes of more than one deployment; `skipped_policy` and `skipped_restricted` for routes of any size) | api, data plane |
 | `gateway_route_failovers_total` | counter | `provider_family` (of the deployment that failed), `reason` (`not_sent`, `rate_limited`, `circuit_open`, `refused`) | api, data plane |
 | `gateway_mcp_tool_calls_total` | counter | `server`, `tool` (`other` when not approved), `outcome` (`ok`, `tool_error`, `refused`, `upstream_failure`, `timeout`) | api, data plane |
 | `gateway_mcp_tool_call_duration_seconds` | histogram | `server`, `tool`; until the server's response or the refusal | api, data plane |

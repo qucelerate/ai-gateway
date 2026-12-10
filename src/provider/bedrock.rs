@@ -121,7 +121,7 @@ impl BedrockAdapter {
             config.control_base_url.trim_end_matches('/')
         ))
         .map_err(|_| protocol_error())?;
-        let client = Client::builder()
+        let client = crate::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.connect_timeout)
             // A total timeout would terminate an otherwise healthy long-lived
@@ -130,7 +130,7 @@ impl BedrockAdapter {
             .read_timeout(config.request_timeout)
             .build()
             .map_err(|_| internal_error())?;
-        let bidi_client = Client::builder()
+        let bidi_client = crate::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(config.connect_timeout)
             .http2_prior_knowledge()

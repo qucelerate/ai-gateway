@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitepress'
 import { writeLlmsFiles } from '../scripts/llms.mjs'
 import { APPLY_THEME_SCRIPT, COMPANY_SITE } from './theme/site-theme'
+import { ANALYTICS_SCRIPT } from './theme/analytics.mjs'
 
 // The public site: GitHub Pages at this host (public/CNAME), served from /.
 const SITE = 'https://gateway.qucelerate.com'
@@ -24,7 +25,10 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/png', href: '/images/favicon.png' }],
     // The theme the visitor chose on this site or on qucelerate.com, applied
     // before the first paint (theme/site-theme.ts).
-    ['script', {}, APPLY_THEME_SCRIPT]
+    ['script', {}, APPLY_THEME_SCRIPT],
+    // Google Tag Manager with consent denied by default, on the public site
+    // only: other copies of these docs measure nothing (theme/analytics.mjs).
+    ['script', {}, ANALYTICS_SCRIPT]
   ],
   // Each page names its Markdown copy, for tools that read the site.
   transformHead: ({ pageData }) => [
@@ -94,7 +98,7 @@ export default defineConfig({
         { text: 'Quickstarts', items: [{ text: 'Overview', link: '/quickstarts/' }, { text: 'Installation', link: '/quickstarts/installation' }, { text: 'Authentication', link: '/quickstarts/authentication' }, { text: 'Chat', link: '/quickstarts/chat' }, { text: 'Streaming', link: '/quickstarts/streaming' }, { text: 'Tool calling', link: '/quickstarts/tools' }, { text: 'Images', link: '/quickstarts/images' }, { text: 'Structured output', link: '/quickstarts/structured-output' }, { text: 'Reasoning effort', link: '/quickstarts/reasoning' }, { text: 'Image generation', link: '/quickstarts/image-generation' }, { text: 'Audio', link: '/quickstarts/audio' }, { text: 'Realtime voice', link: '/quickstarts/realtime' }, { text: 'OpenAI SDK and coding agents', link: '/quickstarts/openai-sdk' }, { text: 'Gemini API apps', link: '/quickstarts/gemini-api' }, { text: 'MCP servers', link: '/quickstarts/mcp' }, { text: 'Embeddings', link: '/quickstarts/embeddings' }, { text: 'Errors', link: '/quickstarts/errors' }] }
       ],
       '/reference/': [{ text: 'API reference', items: [{ text: 'Overview', link: '/reference/' }, { text: 'HTTP endpoints', link: '/reference/endpoints' }, { text: 'Stability and compatibility', link: '/reference/compatibility' }, { text: 'Error codes', link: '/support/errors' }, { text: 'Client libraries', link: '/clients/' }, { text: 'OpenAPI artifact', link: '/openapi/inference-v1.json', target: '_blank' }] }],
-      '/operations/': [{ text: 'Operations', items: [{ text: 'Deployment', link: '/operations/' }, { text: 'Reliability signals', link: '/operations/signals' }, { text: 'Metrics', link: '/operations/metrics' }, { text: 'Budgets and their limits', link: '/operations/budgets' }, { text: 'Backup and recovery', link: '/operations/recovery' }, { text: 'Rollback and incidents', link: '/operations/incidents' }] }],
+      '/operations/': [{ text: 'Operations', items: [{ text: 'Deployment', link: '/operations/' }, { text: 'Reliability signals', link: '/operations/signals' }, { text: 'Metrics', link: '/operations/metrics' }, { text: 'Telemetry', link: '/operations/telemetry' }, { text: 'Budgets and their limits', link: '/operations/budgets' }, { text: 'Backup and recovery', link: '/operations/recovery' }, { text: 'Rollback and incidents', link: '/operations/incidents' }] }],
       '/security/': [{ text: 'Security & privacy', items: [{ text: 'Boundaries and reporting', link: '/security/' }, { text: 'Security model', link: '/architecture/security' }] }],
       '/support/': [{ text: 'Support', items: [{ text: 'Getting help', link: '/support/' }, { text: 'Troubleshooting guide', link: '/support/troubleshooting' }, { text: 'Error codes', link: '/support/errors' }] }],
       '/troubleshooting/': [{ text: 'Troubleshooting', items: [{ text: 'Common problems', link: '/troubleshooting/' }, { text: 'Troubleshooting guide', link: '/support/troubleshooting' }, { text: 'Releases & upgrades', link: '/troubleshooting/releases' }] }],

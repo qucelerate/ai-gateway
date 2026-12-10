@@ -1,10 +1,12 @@
 // HTTP transport for model cards:
 // `GET /api/admin/v1/organizations/{org}/catalog/models/{model}/card`, the
 // organization's note on it (`GET`/`PUT .../card/note`), and the card facts
-// of every model the active release serves (`GET .../catalog/model-cards`).
+// of every model the active release serves (`GET .../catalog/model-cards`),
+// and the organization's status for a model (`GET`/`PUT
+// .../catalog/models/{model}/status`, D-052).
 //
-// Setting a note requires `Idempotency-Key` and `If-Match` (`*` for any
-// state).
+// Setting a note or a status requires `Idempotency-Key` and `If-Match` (`*`
+// for any state).
 //
 // Requires a session or an agent token, and responds with
 // `Cache-Control: no-store`. `{model}` is the catalog model identifier,
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use crate::{
     application::model_cards::{
         HubSource, ModelCardError, ModelCardService, ROUTE_MODEL_CARD, ROUTE_MODEL_CARD_IMPORT,
-        ROUTE_MODEL_CARD_NOTE, ROUTE_MODEL_CARDS,
+        ROUTE_MODEL_CARD_NOTE, ROUTE_MODEL_CARDS, ROUTE_MODEL_STATUS,
     },
     domain::{auth::AuthCrypto, identity::OrganizationId, model_card_files::CardLibrary},
     persistence::{
@@ -57,6 +59,7 @@ pub fn router(
         .route(ROUTE_MODEL_CARD, get(model_card))
         .route(ROUTE_MODEL_CARD_NOTE, get(get_note).put(set_note))
         .route(ROUTE_MODEL_CARDS, get(list_cards))
+        .route(ROUTE_MODEL_STATUS, get(get_status).put(set_status))
         .route(
             ROUTE_MODEL_CARD_IMPORT,
             get(get_import).put(set_import).delete(remove_import),
@@ -198,6 +201,89 @@ async fn set_note(
             };
             let version = note.version;
             let mut response = (status, Json(note)).into_response();
+            set_etag(&mut response, version);
+            response
+        }
+        Err(error) => card_problem(error, path, &id),
+    }
+}
+
+/// A model's status: approved at version 0 (no ETag) until one is set.
+async fn get_status(
+    State(state): State<ModelCardState>,
+    headers: HeaderMap,
+    Path((organization_id, model)): Path<(OrganizationId, String)>,
+) -> Response {
+    let (id, _) = request_context(&headers);
+    let path = ROUTE_MODEL_STATUS;
+    let actor = match actor(&state, &headers, path, &id).await {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    match state.service.status(actor, organization_id, &model).await {
+        Ok(status) => {
+            let version = status.version;
+            let mut response = (StatusCode::OK, Json(status)).into_response();
+            if version > 0 {
+                set_etag(&mut response, version);
+            }
+            response
+        }
+        Err(error) => card_problem(error, path, &id),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusInput {
+    status: String,
+}
+
+async fn set_status(
+    State(state): State<ModelCardState>,
+    headers: HeaderMap,
+    Path((organization_id, model)): Path<(OrganizationId, String)>,
+    body: Result<Json<StatusInput>, JsonRejection>,
+) -> Response {
+    let (id, request_id) = request_context(&headers);
+    let path = ROUTE_MODEL_STATUS;
+    let actor = match actor(&state, &headers, path, &id).await {
+        Ok(actor) => actor,
+        Err(response) => return response,
+    };
+    let idempotency_key = match require_idempotency_key(&headers, path, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let if_match = match require_if_match(&headers, path, &id) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Json(input) = match body {
+        Ok(body) => body,
+        Err(rejection) => return body_rejection(rejection, path, &id),
+    };
+    match state
+        .service
+        .set_status(
+            actor,
+            organization_id,
+            &model,
+            &input.status,
+            if_match,
+            idempotency_key,
+            request_id,
+        )
+        .await
+    {
+        Ok((status, created, replayed)) => {
+            let code = if created && !replayed {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let version = status.version;
+            let mut response = (code, Json(status)).into_response();
             set_etag(&mut response, version);
             response
         }
@@ -407,6 +493,13 @@ fn card_problem(error: ModelCardError, path: &str, id: &str) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY,
             "import_unusable",
             format!("the Hub's model card cannot be imported: {why}"),
+            path,
+            id,
+        ),
+        ModelCardError::InvalidStatus => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_model_status",
+            "status must be approved or restricted",
             path,
             id,
         ),

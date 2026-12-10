@@ -2560,17 +2560,20 @@ mod tests {
             kat_hex(&sealed.ciphertext),
             "a5a5a5a5a5a5a5a5a5a5a5a5490ee9bd26dcf60dfdbd3c50dedf9a892ec6ae7fe455acc0119d16453f3c79d7a8f88f076e701f5eeb71ac0b8f15229bfae1b5ca14b79a0d11c9da8a1d26"
         );
-        // An independent AES-256-GCM (ring) agrees on the same inputs.
+        // An independent AES-256-GCM (aws-lc-rs) agrees on the same inputs.
         let derived = KeyMaterial::derive(&KAT_KEY).unwrap();
-        let ring_key = ring::aead::LessSafeKey::new(
-            ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, derived.encryption_key.as_ref())
-                .unwrap(),
+        let aws_lc_key = aws_lc_rs::aead::LessSafeKey::new(
+            aws_lc_rs::aead::UnboundKey::new(
+                &aws_lc_rs::aead::AES_256_GCM,
+                derived.encryption_key.as_ref(),
+            )
+            .unwrap(),
         );
         let mut in_out = plaintext.to_vec();
-        ring_key
+        aws_lc_key
             .seal_in_place_append_tag(
-                ring::aead::Nonce::assume_unique_for_key(KAT_NONCE),
-                ring::aead::Aad::from(binding.aad()),
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(KAT_NONCE),
+                aws_lc_rs::aead::Aad::from(binding.aad()),
                 &mut in_out,
             )
             .unwrap();

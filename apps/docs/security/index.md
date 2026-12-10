@@ -13,7 +13,11 @@ This public guide is intentionally general. Your deployment remains responsible 
 
 ## Data boundaries
 
-This site does not collect tenant data, credentials, prompts, vectors, or analytics. Its search runs in your browser over an index built with the site, and sends nothing anywhere; the site sets no cookies and measures no use. It makes no retention or provider-training promise beyond the contract shown here; confirm those policies for the deployment you use.
+This site does not collect tenant data, credentials, prompts or vectors. Its search runs in your browser over an index built with the site, and sends nothing anywhere. It remembers your light or dark theme in a cookie, `qc_theme`, shared with qucelerate.com.
+
+The public copy of this site, at gateway.qucelerate.com, measures how it is used with Google Tag Manager and Google Analytics, under Google Consent Mode: until you accept in the cookie banner, no analytics cookies are set and Google receives only consent-denied pings without identifiers. Your choice is kept in your browser's local storage (`qc_consent`); clear the site's data to choose again. Any other copy of these docs, such as the docs image your deployment runs, measures nothing and shows no banner.
+
+This site makes no retention or provider-training promise beyond the contract shown here; confirm those policies for the deployment you use.
 
 ## Reporting a vulnerability
 

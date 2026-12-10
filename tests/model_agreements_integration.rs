@@ -479,7 +479,7 @@ async fn stack(url: &str, bedrock: &str, tenant_role: bool) -> Stack {
         org,
         owner,
         reader,
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
     };
     if tenant_role {
         let (status, body) = stack

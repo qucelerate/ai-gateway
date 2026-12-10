@@ -14,6 +14,10 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents},
+};
 use axum::{
     Form, Json, Router,
     body::Body,
@@ -34,10 +38,6 @@ use gateway::{
     persistence::IdentityStore,
 };
 use http_body_util::BodyExt;
-use ring::{
-    rand::SystemRandom,
-    signature::{RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents},
-};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
@@ -153,7 +153,7 @@ impl Idp {
         );
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
         let input = format!("{header}.{payload}");
-        let mut signature = vec![0; self.rsa.public().modulus_len()];
+        let mut signature = vec![0; self.rsa.public_modulus_len()];
         self.rsa
             .sign(
                 &RSA_PKCS1_SHA256,
@@ -190,7 +190,7 @@ async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
 }
 
 async fn keys(State(idp): State<Arc<Idp>>) -> Json<Value> {
-    let rsa = RsaPublicKeyComponents::<Vec<u8>>::from(idp.rsa.public());
+    let rsa = RsaPublicKeyComponents::<Vec<u8>>::from(idp.rsa.public_key());
     Json(json!({"keys": [{
         "kty": "RSA", "kid": "rsa-1", "use": "sig", "alg": "RS256",
         "n": URL_SAFE_NO_PAD.encode(&rsa.n), "e": URL_SAFE_NO_PAD.encode(&rsa.e),

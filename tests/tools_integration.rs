@@ -356,7 +356,7 @@ async fn tools_reach_each_provider_in_its_shape_and_calls_come_back() {
     let stack = Stack {
         base: serve(gateway::transport::data_plane_router(state)).await,
         bearer,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
     let ask = json!([{"role": "user", "content": "Weather in Paris and Rome?"}]);
 

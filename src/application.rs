@@ -1939,6 +1939,13 @@ pub async fn connect_worker(config: &AppConfig) -> Result<crate::jobs::Worker, A
             call_stale: config.mcp.call_timeout + mcp::CALL_GRACE,
         },
         cache: crate::persistence::semantic_cache::SemanticCacheStore::new(pool.clone()),
+        telemetry: config.telemetry.clone().map(|url| {
+            crate::jobs::telemetry::TelemetryRunner::new(
+                crate::persistence::telemetry::TelemetryStore::new(pool.clone()),
+                url,
+                config.profile,
+            )
+        }),
     })
 }
 

@@ -201,6 +201,20 @@ function checkJson(at, body) {
     if (!secret(json)) fail(at, `client secret example does not match RealtimeClientSecret: ${errorsOf(secret)}`);
     return;
   }
+  // The anonymous telemetry report (D-050): exactly the fields the gateway
+  // sends, read from the struct that sends them, so the page that tells
+  // operators what leaves their installation can't fall behind it.
+  if (json && typeof json === 'object' && !Array.isArray(json) && 'installation_id' in json) {
+    const source = readFileSync(join(ROOT, '../../src/jobs/telemetry.rs'), 'utf8');
+    const struct = source.match(/pub struct Report \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const sent = [...struct.matchAll(/^\s*pub (\w+):/gm)].map(m => m[1]).sort();
+    const shown = Object.keys(json).sort();
+    if (!sent.length) fail(at, 'telemetry report: src/jobs/telemetry.rs has no `pub struct Report`');
+    else if (sent.join() !== shown.join()) {
+      fail(at, `telemetry report example shows ${shown.join(', ')} but the gateway sends ${sent.join(', ')}`);
+    }
+    return;
+  }
   // A problem document is the other response shape shown on its own: any
   // object using its fields is one, and is checked whole, so dropping a
   // required field fails rather than escaping the check.

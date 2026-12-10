@@ -3,7 +3,7 @@
   "info": {
     "title": "Gateway admin model cards API",
     "version": "1.0.0",
-    "description": "Model cards (the architecture docs): one catalog model's card, built from what the gateway already knows about it: the deployments that serve it and their prices, availability evidence, this organization's usage and how its requests went, and the catalog activations that changed it. Curated public facts come from card files shipped with the gateway and the operator's `GATEWAY_MODEL_CARDS_DIR`, joined by an exact model identifier per provider family; every fact names its source, its retrieval date and who reported it. A model no card file matches has `public_card.status` `not_on_file`. Responses carry `Cache-Control: no-store`. Errors are `application/problem+json`. The organization's own evaluation sets and runs (`/catalog/evaluation-sets`) score models from completed batches; a card shows each set's latest score for its model. Master model records (`/catalog/model-masters`) group deployments of one model across providers: a card's id, matched exactly, or the organization's own link or record; route proposals built from them reach routing only through a release."
+    "description": "Model cards (the architecture docs): one catalog model's card, built from what the gateway already knows about it: the deployments that serve it and their prices, availability evidence, this organization's usage and how its requests went, and the catalog activations that changed it. Curated public facts come from card files shipped with the gateway and the operator's `GATEWAY_MODEL_CARDS_DIR`, joined by an exact model identifier per provider family; every fact names its source, its retrieval date and who reported it. A model no card file matches has `public_card.status` `not_on_file`. Responses carry `Cache-Control: no-store`. Errors are `application/problem+json`. The organization's own evaluation sets and runs (`/catalog/evaluation-sets`) score models from completed batches; a card shows each set's latest score for its model. Master model records (`/catalog/model-masters`) group deployments of one model across providers: a card's id, matched exactly, or the organization's own link or record; route proposals built from them reach routing only through a release. Each model has a status the organization sets (`/catalog/models/{model}/status`, D-052): `approved` by default, or `restricted`, which routing never sends a request made with an API key to."
   },
   "security": [
     {
@@ -384,6 +384,270 @@
           },
           "422": {
             "description": "`invalid_note`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`authentication_required`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`service_unavailable` or `authentication_unavailable`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "`if_match_required`: no `If-Match`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/organizations/{org}/catalog/models/{model}/status": {
+      "get": {
+        "operationId": "getModelStatus",
+        "summary": "The organization's status for a model",
+        "description": "Needs `catalog_read`. A model nobody set a status for is `approved`, at `version` 0, with no `ETag`; otherwise the `ETag` is the status's version. The model need not be served by the active release.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "model",
+            "in": "path",
+            "required": true,
+            "description": "The catalog model identifier, exactly as deployments name it, percent-encoded (`us.amazon.nova-2-lite-v1%3A0`).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The status.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_model`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: no `catalog_read`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`authentication_required`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`service_unavailable` or `authentication_unavailable`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "setModelStatus",
+        "summary": "Set the organization's status for a model",
+        "description": "Sets the model `approved` or `restricted` (D-052). Routing never sends a request made with an API key to a restricted model: a request whose alias reaches only restricted deployments is refused with `403 model_restricted`, and route and failover candidates serving it are skipped. It applies to every deployment that names the model, in this release and later ones, so it outlives a release that drops the model. The change publishes a configuration version, so every gateway process routes by it once it loads that version (seconds; isolated data planes on their next poll); batch jobs not yet sent are refused when the worker next takes them. Requests already sent are not affected. Needs `catalog_write`, `Idempotency-Key` and `If-Match` (`\"v0\"` when none was ever set, `*` for any state); audited as `model_status.set`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "model",
+            "in": "path",
+            "required": true,
+            "description": "The catalog model identifier, exactly as deployments name it, percent-encoded (`us.amazon.nova-2-lite-v1%3A0`).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "restricted"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replaced (or replayed).",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStatus"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Set for the first time.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`invalid_model`, a missing `Idempotency-Key`, or an invalid `If-Match`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: no `catalog_write`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`version_conflict`, `idempotency_conflict` or `idempotency_in_progress`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_model_status`: not `approved` or `restricted`; or `request_body_unprocessable`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2693,7 +2957,8 @@
           "deployments",
           "omitted",
           "organization_note",
-          "organization_evaluations"
+          "organization_evaluations",
+          "organization_status"
         ],
         "properties": {
           "schema": {
@@ -2751,6 +3016,10 @@
               }
             ],
             "description": "The organization's own note on the model (Governance), shown to every role that reads the catalog. `null` when none was ever set (write the first with `If-Match: \"v0\"`); a cleared note has an empty `note` and keeps its `version`, the `If-Match` for setting it again."
+          },
+          "organization_status": {
+            "$ref": "#/components/schemas/ModelStatus",
+            "description": "The organization's status for the model (D-052): `approved` unless an administrator restricted it. Its `version` is the `If-Match` for changing it."
           },
           "organization_evaluations": {
             "type": "array",
@@ -3926,6 +4195,59 @@
           }
         }
       },
+      "ModelStatusValue": {
+        "type": "string",
+        "enum": [
+          "approved",
+          "restricted"
+        ],
+        "description": "`approved` (the default) or `restricted`: routing never sends a request made with an API key to a restricted model (D-052)."
+      },
+      "ModelStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "status",
+          "version",
+          "updated_at",
+          "updated_by"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The catalog model identifier, exactly as deployments name it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ModelStatusValue"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 until the status is first set (write it with `If-Match: \"v0\"`)."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "`null` until the status is first set."
+          },
+          "updated_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceActor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who last set it; `null` until then, or once that account is gone."
+          }
+        },
+        "description": "The organization's status for a catalog model (D-052)."
+      },
       "CardRef": {
         "type": "object",
         "additionalProperties": false,
@@ -3955,6 +4277,7 @@
         "additionalProperties": false,
         "required": [
           "model",
+          "status",
           "provider_families",
           "card",
           "context_window_tokens",
@@ -3965,6 +4288,10 @@
         "properties": {
           "model": {
             "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ModelStatusValue",
+            "description": "The organization's status for the model (D-052)."
           },
           "provider_families": {
             "type": "array",

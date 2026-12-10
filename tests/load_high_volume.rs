@@ -634,7 +634,7 @@ async fn load_high_volume() {
         .collect();
     let seconds: u64 = env_or("LOAD_STEP_SECONDS", 20);
     let bench = Arc::new(Bench::start(&url).await);
-    let client = reqwest::Client::builder()
+    let client = gateway::tls::http_client_builder()
         .pool_max_idle_per_host(steps.iter().copied().max().unwrap_or(100) * 2)
         .timeout(Duration::from_secs(120))
         .build()

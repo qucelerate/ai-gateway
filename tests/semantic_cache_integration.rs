@@ -371,7 +371,7 @@ async fn stack() -> Option<Stack> {
         pool,
         calls,
         base,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     })
 }
 

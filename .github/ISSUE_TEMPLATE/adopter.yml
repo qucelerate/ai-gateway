@@ -1,0 +1,45 @@
+name: Add my organization to ADOPTERS.md
+description: Tell us you run the gateway, and we will list your organization.
+title: "Adopter: "
+labels: ["adopter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. Everything in this form is public, and we copy it into [ADOPTERS.md](https://github.com/qucelerate/ai-gateway/blob/main/ADOPTERS.md). You can also open a pull request that adds the row yourself.
+  - type: input
+    id: organization
+    attributes:
+      label: Organization
+      description: Its name, as you want it shown.
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: Website
+      placeholder: https://example.com
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Stage
+      options:
+        - production
+        - pilot
+        - evaluation
+    validations:
+      required: true
+  - type: textarea
+    id: use
+    attributes:
+      label: Use
+      description: One or two sentences on what the gateway does for you.
+    validations:
+      required: true
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Permission
+      options:
+        - label: I can speak for this organization, and it agrees to be listed publicly.
+          required: true

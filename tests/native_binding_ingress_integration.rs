@@ -374,7 +374,7 @@ async fn native_http_admission(enrolled: bool) {
     let base = endpoint(&data_url, &provider_base, true, true).await;
     let disabled = endpoint(&data_url, &provider_base, false, true).await;
     let missing_issuer = endpoint(&data_url, &provider_base, true, false).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     // These operational guards run before body/authentication/facade/provider work.
     for target in [&disabled, &missing_issuer] {
         let r = client

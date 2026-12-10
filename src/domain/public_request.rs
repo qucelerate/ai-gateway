@@ -102,6 +102,12 @@ pub struct PublicMessage {
     /// The call a `tool` message answers.
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// A model's reasoning on an earlier assistant turn, as the OpenAI-format
+    /// stream sends it (D-049). OpenAI clients and coding agents send it back
+    /// with the history; it is accepted and dropped, never sent to the
+    /// provider, as OpenAI-compatible servers do.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 /// A message's content: text, or parts in OpenAI's shape. Parts are read by
@@ -658,6 +664,11 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
         let calls = message.tool_calls.unwrap_or_default();
         if !calls.is_empty() && role != ChatRole::Assistant {
             return Err(tools_invalid("only assistant messages carry tool_calls"));
+        }
+        if message.reasoning_content.is_some() && role != ChatRole::Assistant {
+            return Err(RequestBoundError::ChatContentInvalid(
+                "only an assistant message carries reasoning_content",
+            ));
         }
         if message.tool_call_id.is_some() != (role == ChatRole::Tool) {
             return Err(tools_invalid(
@@ -1289,6 +1300,39 @@ mod tool_tests {
             Err(RequestBoundError::ChatToolsInvalid(detail)) => detail,
             other => panic!("expected chat_tools_invalid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reasoning_sent_back_on_an_assistant_turn_is_accepted_and_dropped() {
+        let mut messages = turn();
+        messages[1]["reasoning_content"] = json!("The user wants Paris's weather.");
+        let body = json!({"model": "m", "messages": messages.clone(), "tools": [weather()]});
+        let request = parse(body).expect("an echoed reasoning_content is accepted");
+        let without =
+            parse(json!({"model": "m", "messages": turn(), "tools": [weather()]})).unwrap();
+        // Dropped: the domain request is the one without it.
+        assert_eq!(format!("{request:?}"), format!("{without:?}"));
+        // A client that clears it sends null.
+        messages[1]["reasoning_content"] = Value::Null;
+        parse(json!({"model": "m", "messages": messages.clone(), "tools": [weather()]}))
+            .expect("a null reasoning_content is accepted");
+        // Only on an assistant message: elsewhere it is refused, not dropped.
+        let mut on_user = turn();
+        on_user[0]["reasoning_content"] = json!("x");
+        match parse(json!({"model": "m", "messages": on_user, "tools": [weather()]})) {
+            Err(RequestBoundError::ChatContentInvalid(detail)) => {
+                assert!(detail.contains("reasoning_content"))
+            }
+            other => panic!("expected chat_content_invalid, got {other:?}"),
+        }
+        // Anything but text or null is refused, as the contract says.
+        messages[1]["reasoning_content"] = json!({"a": 1});
+        assert!(
+            serde_json::from_value::<ChatBody>(
+                json!({"model": "m", "messages": messages, "tools": [weather()]})
+            )
+            .is_err()
+        );
     }
 
     #[test]

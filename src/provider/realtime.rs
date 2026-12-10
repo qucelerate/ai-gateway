@@ -1,5 +1,5 @@
 //! The upstream side of a realtime session (D-039): a WebSocket to OpenAI's
-//! or Azure OpenAI's Realtime API, over rustls (ring) with webpki trust
+//! or Azure OpenAI's Realtime API, over rustls (aws-lc-rs, D-051) with webpki trust
 //! roots, carrying OpenAI Realtime events as text frames.
 //!
 //! The adapters only open the socket, with the deployment's credential and
@@ -74,7 +74,7 @@ pub(crate) fn websocket_url(base: &Url, path: &str) -> Result<Url, ProviderError
     Ok(url)
 }
 
-/// The TLS configuration every upstream realtime socket uses: ring, the
+/// The TLS configuration every upstream realtime socket uses: aws-lc-rs (D-051), the
 /// webpki roots, no client certificate.
 fn tls() -> Result<Arc<rustls::ClientConfig>, ProviderError> {
     static CONFIG: std::sync::OnceLock<Option<Arc<rustls::ClientConfig>>> =

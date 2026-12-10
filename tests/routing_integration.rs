@@ -304,7 +304,7 @@ async fn an_alias_spreads_by_weight_and_skips_unhealthy_deployments() {
             gateway::application::trace_objects::MemoryTraceObjects::default(),
         )));
     let base = serve(gateway::transport::data_plane_router(state)).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
 
     // By weight: 3 to 1. Sixty requests at 3:1 put chat-a outside 30..=55
     // with odds far below one in a million.

@@ -316,7 +316,7 @@ async fn images_reach_each_provider_in_its_shape_and_are_bounded() {
     let stack = Stack {
         base: serve(gateway::transport::data_plane_router(state)).await,
         bearer,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
     let image = png(1024, 768);
     let url = format!("data:image/png;base64,{}", base64(&image));

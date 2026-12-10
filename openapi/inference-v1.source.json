@@ -2235,7 +2235,7 @@
         }
       },
       "Problem403": {
-        "description": "Forbidden, including `end_user_revoked`: the app permanently revoked this end-user ID; `end_user_not_registered`: the end user has no plan and the service account no default (D-028); and `routing_policy_denied`: the organization's routing policy permits none of the alias's deployments (D-023).",
+        "description": "Forbidden, including `end_user_revoked`: the app permanently revoked this end-user ID; `end_user_not_registered`: the end user has no plan and the service account no default (D-028); `routing_policy_denied`: the organization's routing policy permits none of the alias's deployments (D-023); and `model_restricted`: the organization restricted the model behind every deployment the alias may reach (D-052).",
         "headers": {
           "X-Request-Id": {
             "$ref": "#/components/headers/RequestId"
@@ -2550,6 +2550,10 @@
             "minLength": 1,
             "maxLength": 8192,
             "description": "Tool messages only, and required on them: the id of the call this message answers."
+          },
+          "reasoning_content": {
+            "type": ["string", "null"],
+            "description": "Assistant messages only (on any other role it is refused with `chat_content_invalid`): the model's reasoning on that turn, as the OpenAI-format stream sent it (D-049). Accepted so clients can send their history back unchanged, and dropped: it is never sent to the provider."
           }
         }
       },
@@ -3270,7 +3274,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Open string: `invalid_json_line`, `invalid_custom_id`, `duplicate_custom_id`, `invalid_method`, `mismatched_url`, `invalid_body`, a single endpoint's bound code, `model_unavailable`, `insufficient_scope`, `routing_policy_denied`, `accounting_bound_exceeded`, `batch_line_too_large`, `too_many_lines`, `empty_file`, `invalid_file_encoding`, and others later."
+            "description": "Open string: `invalid_json_line`, `invalid_custom_id`, `duplicate_custom_id`, `invalid_method`, `mismatched_url`, `invalid_body`, a single endpoint's bound code, `model_unavailable`, `insufficient_scope`, `routing_policy_denied`, `model_restricted`, `accounting_bound_exceeded`, `batch_line_too_large`, `too_many_lines`, `empty_file`, `invalid_file_encoding`, and others later."
           },
           "message": {
             "type": "string"

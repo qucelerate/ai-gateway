@@ -155,7 +155,7 @@ async fn run(mut flags: Flags) -> Result<bool, String> {
 
     let mut fake_stats = Vec::new();
     for url in flags.all("fake-stats") {
-        let value = match reqwest::get(&url).await {
+        let value = match gateway::tls::http_client().get(&url).send().await {
             Ok(response) => response
                 .json::<serde_json::Value>()
                 .await

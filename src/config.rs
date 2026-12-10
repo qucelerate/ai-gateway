@@ -294,7 +294,7 @@ impl OpenAiCompatibleConfig {
 
     /// The client settings the adapter uses, for a client built elsewhere.
     pub(crate) fn client_builder(&self) -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
+        crate::tls::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(self.connect_timeout)
             // A total timeout would terminate an otherwise healthy long-lived
@@ -1087,6 +1087,10 @@ pub struct AppConfig {
     /// process takes instead of locking the policies' rows per request
     /// (D-030); off by default.
     pub(crate) rate_limit_leases: bool,
+    /// `GATEWAY_TELEMETRY` (and `GATEWAY_TELEMETRY_URL`): where the worker
+    /// sends its daily anonymous installation report (D-050); `None`, the
+    /// default, sends nothing.
+    pub(crate) telemetry: Option<url::Url>,
     /// `GATEWAY_MODEL_CARDS_DIR`: the operator's model card and
     /// data-handling files, added to and replacing the shipped ones.
     pub(crate) model_cards_dir: Option<std::path::PathBuf>,
@@ -1326,6 +1330,7 @@ impl fmt::Debug for AppConfig {
             .field("mcp", &self.mcp)
             .field("budget_leases", &self.budget_leases)
             .field("rate_limit_leases", &self.rate_limit_leases)
+            .field("telemetry", &self.telemetry.as_ref().map(url::Url::as_str))
             .field("model_cards_dir", &self.model_cards_dir)
             .field("model_card_hub_url", &self.model_card_hub_url)
             .field(
@@ -1459,6 +1464,10 @@ pub enum ConfigError {
     InvalidBudgetLeases,
     #[error("GATEWAY_RATE_LIMIT_LEASES must be true or false")]
     InvalidRateLimitLeases,
+    #[error("GATEWAY_TELEMETRY must be true or false")]
+    InvalidTelemetry,
+    #[error("GATEWAY_TELEMETRY_URL must be an https URL without credentials, query or fragment")]
+    InvalidTelemetryUrl,
     #[error("{name} must be an https URL")]
     InvalidPriceSheetUrl { name: String },
     #[error(
@@ -1841,6 +1850,7 @@ impl AppConfig {
             mcp: crate::application::mcp::McpSettings::default(),
             budget_leases: false,
             rate_limit_leases: false,
+            telemetry: None,
             model_cards_dir: None,
             model_card_hub_url: None,
             price_sheets: Vec::new(),
@@ -2094,6 +2104,7 @@ fn load_provider_configs(
         config.rate_limit_leases = optional_bool(provider_env, "GATEWAY_RATE_LIMIT_LEASES")
             .map_err(|_| ConfigError::InvalidRateLimitLeases)?
             .unwrap_or(false);
+        config.telemetry = telemetry_from_env(provider_env)?;
         config.model_cards_dir = provider_env("GATEWAY_MODEL_CARDS_DIR")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -3311,6 +3322,36 @@ fn secret_bytes_exact(
 
 /// A boolean variable: `None` when unset or empty, an error for anything
 /// but `true` or `false`.
+/// The public endpoint anonymous installation reports go to (D-050).
+pub const DEFAULT_TELEMETRY_URL: &str = "https://telemetry.qucelerate.com/v1/reports";
+
+/// `GATEWAY_TELEMETRY`: off unless `true`; then `GATEWAY_TELEMETRY_URL`, or
+/// the public endpoint, is where reports go (D-050). The URL is checked even
+/// with telemetry off, so a mistake shows before it is turned on.
+fn telemetry_from_env(
+    config_env: &impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<url::Url>, ConfigError> {
+    let enabled = optional_bool(config_env, "GATEWAY_TELEMETRY")
+        .map_err(|_| ConfigError::InvalidTelemetry)?
+        .unwrap_or(false);
+    let raw = config_env("GATEWAY_TELEMETRY_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_TELEMETRY_URL.to_owned());
+    let url = url::Url::parse(&raw).map_err(|_| ConfigError::InvalidTelemetryUrl)?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidTelemetryUrl);
+    }
+    Ok(enabled.then_some(url))
+}
+
 fn optional_bool(
     config_env: &impl Fn(&str) -> Result<String, env::VarError>,
     name: &str,
@@ -3564,6 +3605,57 @@ mod tests {
             load(Some("yes")).unwrap_err(),
             ConfigError::InvalidBudgetLeases
         );
+    }
+
+    #[test]
+    fn telemetry_is_off_unless_turned_on() {
+        let load = |enabled: Option<&'static str>, url: Option<&'static str>| {
+            AppConfig::from_lookup(GatewayCommand::Run, &move |name: &str| {
+                match name {
+                    "DATABASE_URL" => Some("postgres://gateway_app:secret@localhost/gateway"),
+                    "GATEWAY_PROFILE" => Some("all-in-one"),
+                    "API_KEY_PEPPER" => Some("pepper-0000000000000000"),
+                    "GATEWAY_TELEMETRY" => enabled,
+                    "GATEWAY_TELEMETRY_URL" => url,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert_eq!(load(None, None).unwrap().telemetry, None);
+        assert_eq!(load(Some("false"), None).unwrap().telemetry, None);
+        assert_eq!(
+            load(Some("true"), None)
+                .unwrap()
+                .telemetry
+                .unwrap()
+                .as_str(),
+            DEFAULT_TELEMETRY_URL
+        );
+        assert_eq!(
+            load(Some("true"), Some("https://collector.example.com/r"))
+                .unwrap()
+                .telemetry
+                .unwrap()
+                .as_str(),
+            "https://collector.example.com/r"
+        );
+        assert_eq!(
+            load(Some("on"), None).unwrap_err(),
+            ConfigError::InvalidTelemetry
+        );
+        for bad in [
+            "http://collector.example.com/r",
+            "https://user:pw@collector.example.com/r",
+            "https://collector.example.com/r?id=1",
+            "not a url",
+        ] {
+            assert_eq!(
+                load(Some("false"), Some(bad)).unwrap_err(),
+                ConfigError::InvalidTelemetryUrl,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

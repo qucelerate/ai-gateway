@@ -24,7 +24,7 @@ async fn serve(address: &str) -> Option<SocketAddr> {
 }
 
 async fn status(url: &str) -> u16 {
-    reqwest::Client::builder()
+    gateway::tls::http_client_builder()
         .no_proxy()
         .build()
         .unwrap()

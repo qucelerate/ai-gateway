@@ -429,7 +429,7 @@ async fn gemini_api_requests_are_served_and_settled() {
     let stack = Stack {
         base: serve(gateway::transport::data_plane_router(state)).await,
         key,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
 
     // generateContent on an OpenAI route: Gemini's shape both ways.

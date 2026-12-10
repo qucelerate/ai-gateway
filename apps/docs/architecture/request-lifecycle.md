@@ -95,7 +95,7 @@ A route names one or more deployments, each with a `weight` and a `priority`. Th
 - its provider's `429` back-off (`Retry-After`) is running; or
 - the account's availability evidence for the model is `refused` or `requires_action`.
 
-The organization's routing policy can restrict provider families and deployment locations. It narrows the candidates before weights apply; a request that no permitted deployment can serve is refused with `routing_policy_denied` rather than sent elsewhere.
+The organization's routing policy can restrict provider families and deployment locations. It narrows the candidates before weights apply; a request that no permitted deployment can serve is refused with `routing_policy_denied` rather than sent elsewhere. A deployment whose model the organization has [restricted](catalog.md#model-status) is skipped the same way; when every deployment the policy permits is restricted, the request is refused with `model_restricted`.
 
 Before anything is reserved, the request is checked against the route's contract: its input size, its `max_tokens`, its tools and their options. Every deployment of a route takes the tightest limits of all of them, so a request never fits one deployment and not another.
 
@@ -163,7 +163,7 @@ A reservation that is never settled, because its process died, expires. The work
 | --- | --- | --- |
 | Authentication | `401 invalid_api_key`, `403 insufficient_scope` | No |
 | Idempotency | `409 idempotency_conflict`, `idempotency_in_progress`, `idempotency_terminal` | No new reservation |
-| Routing | `model_unavailable`, `routing_policy_denied`, `tools_unsupported`, `images_unsupported`, `503 provider_circuit_open` | No |
+| Routing | `model_unavailable`, `routing_policy_denied`, `model_restricted`, `tools_unsupported`, `images_unsupported`, `503 provider_circuit_open` | No |
 | Admission | `429 rate_limit_exceeded`, `concurrency_limit_exceeded`, `quota_exceeded` | No |
 | Provider call | `provider_rate_limited`, `provider_unavailable`, `provider_timeout`, `provider_failure` | Released, or held as `unknown` |
 

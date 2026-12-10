@@ -39,3 +39,4 @@ apps/admin/.vitest/
 
 # Test coverage reports (apps/admin: npm run test:coverage)
 coverage/
+__pycache__/

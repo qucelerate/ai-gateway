@@ -343,6 +343,10 @@ pub enum InferenceFacadeError {
     /// policy does not permit (D-023).
     #[error("the organization's routing policy permits none of the alias's deployments")]
     RoutingPolicyDenied,
+    /// Every deployment the alias may reach serves a model the organization
+    /// restricted (D-052).
+    #[error("the organization restricted the model of every deployment the alias may reach")]
+    ModelRestricted,
     /// The request uses tools and the alias's route does not take them, or
     /// its provider cannot honour a tool option the request sets (D-032).
     #[error("{0}")]
@@ -802,16 +806,25 @@ impl InferenceFacade {
             .routes_or_refresh(identity.organization_id, name, operation.as_str())
             .await;
         // Whether the alias may fail over is the configured route's, not
-        // what the routing policy leaves of it: a request that failed over
-        // before the policy changed still replays its latest attempt.
+        // what the routing policy and model statuses leave of it: a request
+        // that failed over before either changed still replays its latest
+        // attempt.
         let several = configured.len() > 1;
         let forbidden: Vec<uuid::Uuid> = configured
             .iter()
             .filter(|candidate| !candidate.permitted)
             .map(|candidate| candidate.row.route_id)
             .collect();
-        let candidates = super::routing::permitted(configured)
-            .ok_or(InferenceFacadeError::RoutingPolicyDenied)?;
+        let restricted: Vec<uuid::Uuid> = configured
+            .iter()
+            .filter(|candidate| candidate.restricted)
+            .map(|candidate| candidate.row.route_id)
+            .collect();
+        let candidates =
+            super::routing::permitted(configured).map_err(|refusal| match refusal {
+                super::routing::Refusal::Policy => InferenceFacadeError::RoutingPolicyDenied,
+                super::routing::Refusal::Restricted => InferenceFacadeError::ModelRestricted,
+            })?;
         let latest = match idempotency_key {
             Some(key) if several => self
                 .accounting
@@ -826,14 +839,18 @@ impl InferenceFacade {
             _ => None,
         };
         // A retry whose latest attempt went to a deployment the policy now
-        // forbids is refused: replaying it elsewhere under that attempt's
-        // key would be a different request.
-        if latest
+        // forbids, or whose model is now restricted (D-052), is refused:
+        // replaying it elsewhere under that attempt's key would be a
+        // different request.
+        let latest_route = latest
             .as_ref()
             .and_then(|reservation| reservation.catalog_provenance.as_ref())
-            .is_some_and(|provenance| forbidden.contains(&provenance.route_id))
-        {
+            .map(|provenance| provenance.route_id);
+        if latest_route.is_some_and(|route| forbidden.contains(&route)) {
             return Err(InferenceFacadeError::RoutingPolicyDenied);
+        }
+        if latest_route.is_some_and(|route| restricted.contains(&route)) {
+            return Err(InferenceFacadeError::ModelRestricted);
         }
         let selection = super::routing::select(
             identity.organization_id,
@@ -1311,8 +1328,8 @@ impl InferenceFacade {
 
     /// The aliases `identity`'s key may call, each with the operations it
     /// serves (chat streams under `chat`), sorted by name: those with a
-    /// deployment the routing policy permits, for operations the key's
-    /// scopes cover.
+    /// deployment the routing policy permits and whose model is not
+    /// restricted (D-052), for operations the key's scopes cover.
     pub async fn models(&self, identity: &VerifiedIdentity) -> Vec<ListedModel> {
         let served: Vec<(String, PublicOperation, Option<u32>)> = match &self.config {
             Some(config) => config

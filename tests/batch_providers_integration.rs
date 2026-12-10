@@ -219,7 +219,7 @@ impl Stack {
     /// Creates a batch of one chat line per body (its model `fast`); the
     /// status and the answer.
     async fn create(&self, key: &str, bodies: &[Value]) -> (u16, Value) {
-        let http = reqwest::Client::new();
+        let http = gateway::tls::http_client();
         let jsonl = bodies
             .iter()
             .enumerate()
@@ -264,7 +264,7 @@ impl Stack {
     }
 
     async fn batch(&self, id: &str) -> Value {
-        reqwest::Client::new()
+        gateway::tls::http_client()
             .get(format!("{}/api/inference/v1/batches/{id}", self.api))
             .bearer_auth(&self.bearer)
             .send()

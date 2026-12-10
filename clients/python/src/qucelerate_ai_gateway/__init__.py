@@ -12,7 +12,7 @@ settlement stay on the gateway. Every inference call sends an Idempotency-Key
 the request before reserving anything.
 """
 
-__version__ = "2026.12.13"
+__version__ = "2026.12.14"
 
 from ._async import AsyncChatStream, AsyncClient  # noqa: E402
 from ._base import realtime_subprotocols  # noqa: E402

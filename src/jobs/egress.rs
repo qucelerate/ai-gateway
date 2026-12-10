@@ -137,7 +137,7 @@ mod tests {
         pinned_client(
             &Url::parse(url).unwrap(),
             policy,
-            reqwest::Client::builder(),
+            crate::tls::http_client_builder(),
         )
         .await
     }

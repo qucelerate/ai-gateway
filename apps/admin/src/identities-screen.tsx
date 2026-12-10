@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ComboBox, Toggle } from '@carbon/react';
-import { allPages, api, type ApiKeyScope, type ApiProblem, type BudgetPolicy, type CatalogDeployment, type RateLimitPolicy, type Context, type ServiceAccount, type ApiKey } from './api';
+import { allPages, api, type ApiKeyIdempotency, type ApiKeyScope, type ApiProblem, type BudgetPolicy, type CatalogDeployment, type RateLimitPolicy, type Context, type ServiceAccount, type ApiKey } from './api';
 import { uncoveredCurrencies } from './budget-coverage';
 import { formatCount } from './money';
 import { BudgetUse } from './policies-screen';
@@ -26,6 +26,7 @@ import {
   uuidHint,
   Tabs,
   CheckOption,
+  RadioOption,
   TabPanel,
   useRouteTab,
   Message,
@@ -462,9 +463,10 @@ function ServiceAccountDetail({
   const [deactivateOpen, setDeactivateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [createKeyOpen, setCreateKeyOpen] = useState(false);
-  const createKeyButton = <Button onClick={() => { setSelectedScopes(['Inference']); setExpiry(''); setCreateKeyOpen(true); }}>Create key</Button>;
+  const createKeyButton = <Button onClick={() => { setSelectedScopes(['Inference']); setExpiry(''); setIdempotency('required'); setCreateKeyOpen(true); }}>Create key</Button>;
   const [selectedScopes, setSelectedScopes] = useState<ApiKeyScope[]>(['Inference']);
   const [expiry, setExpiry] = useState('');
+  const [idempotency, setIdempotency] = useState<ApiKeyIdempotency>('required');
   const [rotatingKey, setRotatingKey] = useState<ApiKey | null>(null);
   const [revokingKey, setRevokingKey] = useState<ApiKey | null>(null);
   const [section, setSection] = useState<AccountSection>('keys');
@@ -485,6 +487,7 @@ function ServiceAccountDetail({
     setRevokingKey(null);
     setSelectedScopes(['Inference']);
     setExpiry('');
+    setIdempotency('required');
   };
 
   const saveName = async () => {
@@ -539,6 +542,7 @@ function ServiceAccountDetail({
       const { data, meta } = await api.createApiKey(organizationId, account.id, {
         scopes: selectedScopes,
         expires_at: expiresAt,
+        idempotency,
       });
       if (data.secret) {
         onReveal(data.secret, `New API key for ${account.name}`, meta.requestId, account);
@@ -745,6 +749,16 @@ function ServiceAccountDetail({
               onChange={event => setExpiry(event.target.value)}
             />
           </FormField>
+          <FormField
+            label="Idempotency-Key"
+            htmlFor="key-idempotency"
+            hint="Generate one for clients that never send the header, such as the OpenAI SDKs and coding agents like opencode. Each request without it is then a new request, retries included."
+          >
+            <div id="key-idempotency" className="checkbox-group">
+              <RadioOption id="key-idempotency-required" name="key-idempotency" value="required" checked={idempotency === 'required'} onChange={() => setIdempotency('required')}>Require it</RadioOption>
+              <RadioOption id="key-idempotency-generated" name="key-idempotency" value="generated" checked={idempotency === 'generated'} onChange={() => setIdempotency('generated')}>Generate one when missing</RadioOption>
+            </div>
+          </FormField>
           <InlineError problem={mutation.problem} />
           <div className="dialog-actions">
             <Button variant="ghost" type="button" onClick={reset} disabled={mutation.submitting}>
@@ -878,8 +892,13 @@ const keyColumns: Column<ApiKey>[] = [
   { id: 'expires', label: 'Expires', filter: 'date', value: key => key.expires_at, title: key => key.expires_at ?? undefined, render: key => formatDate(key.expires_at) },
   { id: 'last_used', label: 'Last used', filter: 'date', value: key => key.last_used_at, title: key => key.last_used_at ?? undefined, render: key => formatRelativeDate(key.last_used_at) },
   { id: 'created', label: 'Created', filter: 'date', hidden: true, value: key => key.created_at, render: key => formatDate(key.created_at) },
+  { id: 'idempotency', label: 'Idempotency-Key', filter: 'category', hidden: true, value: key => idempotencyLabel(key), render: key => idempotencyLabel(key) },
   { id: 'version', label: 'Version', hidden: true, value: key => key.version, render: key => `v${key.version}` },
 ];
+
+function idempotencyLabel(key: ApiKey) {
+  return key.idempotency === 'generated' ? 'Generated when missing' : 'Required';
+}
 
 /** A key's identifiers and lifecycle, in full. */
 function KeyDetail({ apiKey, budgets, limits }: { apiKey: ApiKey; budgets: Map<string, BudgetPolicy> | null; limits: Map<string, RateLimitPolicy> | null }) {
@@ -889,6 +908,7 @@ function KeyDetail({ apiKey, budgets, limits }: { apiKey: ApiKey; budgets: Map<s
       <dt>Key ID</dt><dd><code>{apiKey.id}</code></dd>
       <dt>Replaces</dt><dd>{apiKey.successor_of ? <code>{apiKey.successor_of}</code> : <span className="muted">—</span>}</dd>
       <dt>Scopes</dt><dd>{apiKey.scopes.join(', ')}</dd>
+      <dt>Idempotency-Key</dt><dd>{idempotencyLabel(apiKey)}</dd>
       <dt>Created</dt><dd>{when(apiKey.created_at)}</dd>
       <dt>Expires</dt><dd>{apiKey.expires_at ? when(apiKey.expires_at) : 'Never'}</dd>
       <dt>Last used</dt><dd>{when(apiKey.last_used_at)}</dd>

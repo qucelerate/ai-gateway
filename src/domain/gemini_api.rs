@@ -82,6 +82,7 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
             content: Some(PublicContent::Text(system_text(system)?)),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         });
     }
     let mut calls = Calls::default();
@@ -307,6 +308,7 @@ fn user_messages(
                 content: Some(PublicContent::Text(result.to_string())),
                 tool_calls: None,
                 tool_call_id: Some(gateway_id),
+                reasoning_content: None,
             });
         } else {
             said.push(user_part(part, index)?);
@@ -326,6 +328,7 @@ fn user_messages(
         content: Some(content),
         tool_calls: None,
         tool_call_id: None,
+        reasoning_content: None,
     });
     Ok(())
 }
@@ -469,6 +472,7 @@ fn model_message(
         content: (!text.is_empty() || tool_calls.is_empty()).then_some(PublicContent::Text(text)),
         tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
         tool_call_id: None,
+        reasoning_content: None,
     });
     Ok(())
 }

@@ -38,6 +38,7 @@ pub mod discovery;
 pub mod egress;
 pub mod pricing;
 pub mod retention;
+pub mod telemetry;
 pub mod trace_content;
 pub mod usage_export;
 pub mod webhooks;
@@ -306,6 +307,9 @@ pub struct Worker {
     /// The response cache (D-045): entries past their TTL are ended and
     /// their answers cleared.
     pub cache: crate::persistence::semantic_cache::SemanticCacheStore,
+    /// Sends the daily anonymous installation report (D-050); `None`
+    /// unless the operator turned telemetry on.
+    pub telemetry: Option<telemetry::TelemetryRunner>,
 }
 
 /// What the MCP sweep needs: the store and how long sessions and calls
@@ -482,6 +486,32 @@ pub async fn run_worker(worker: Worker) -> Result<(), WorkerError> {
         () = analytics_sink_loop(&worker.analytics_sink) => Ok(()),
         () = mcp_loop(&worker.mcp) => Ok(()),
         () = cache_loop(&worker.cache) => Ok(()),
+        () = telemetry_loop(worker.telemetry.as_ref()) => Ok(()),
+    }
+}
+
+/// Sends the daily anonymous report when telemetry is on (D-050); checks
+/// hourly, so a failed report is retried within the hour. A failure is
+/// logged at debug only: an installation that cannot reach the endpoint
+/// loses nothing by it.
+async fn telemetry_loop(runner: Option<&telemetry::TelemetryRunner>) {
+    let Some(runner) = runner else {
+        return std::future::pending().await;
+    };
+    tracing::info!(
+        endpoint = %runner.url(),
+        "anonymous telemetry is on (GATEWAY_TELEMETRY): one report a day with a random installation id, the version, the profile and coarse counts (D-050)"
+    );
+    let mut tick = ticker(telemetry::CHECK_INTERVAL);
+    loop {
+        tick.tick().await;
+        let result = runner.run_once(Utc::now()).await;
+        ran("telemetry", result.is_ok());
+        match result {
+            Ok(telemetry::Outcome::Sent) => tracing::debug!("telemetry report sent"),
+            Ok(telemetry::Outcome::NotDue) => {}
+            Err(error) => tracing::debug!(%error, "telemetry report not sent"),
+        }
     }
 }
 

@@ -343,7 +343,7 @@ async fn batch_validated_routed_and_reserved(enrolled: bool) {
         .unwrap()
         .with_trace_objects(Some(objects.clone() as Arc<dyn TraceObjects>));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     let tenant = tenant(&pool, 1_000_000).await;
@@ -746,7 +746,7 @@ async fn a_batch_is_one_request_against_the_rate_limit() {
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     // One request a minute: a three-line batch takes it, and the next is
@@ -805,7 +805,7 @@ async fn a_batch_no_budget_covers_is_refused_with_nothing_held() {
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     // Enough for two lines, not three: no line is cut to fit.
@@ -886,7 +886,7 @@ async fn an_alias_with_no_batch_route_batches_on_its_chat_deployment() {
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     let tenant = tenant(&pool, 1_000_000).await;
@@ -1009,7 +1009,7 @@ async fn a_batch_is_split_into_jobs_whose_results_the_worker_can_read() {
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     let tenant = tenant(&pool, 1_000_000).await;
@@ -1172,7 +1172,7 @@ async fn a_batch_the_key_budget_blocks_is_not_blamed_on_the_users_credits() {
         .with_trace_objects(Some(
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
     let base = serve(gateway::transport::router(state)).await;
     let create = |bearer: String, key: &'static str, file: Value, user: &'static str| {
         let (client, base) = (client.clone(), base.clone());
@@ -1280,7 +1280,7 @@ async fn a_batch_is_one_request_against_its_end_users_plan_limit() {
             Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
         ));
     let client = Client {
-        http: reqwest::Client::new(),
+        http: gateway::tls::http_client(),
         base: serve(gateway::transport::router(state)).await,
     };
     // The user's plan allows one request a minute; the service account's

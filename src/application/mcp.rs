@@ -195,7 +195,7 @@ impl McpGateway {
     /// release is created or activated, as every connection checks it again.
     pub async fn check_destination(&self, url: &str) -> Result<(), UpstreamError> {
         let url = url::Url::parse(url).map_err(|_| UpstreamError::NotAllowed)?;
-        pinned_client(&url, self.policy(&url), reqwest::Client::builder())
+        pinned_client(&url, self.policy(&url), crate::tls::http_client_builder())
             .await
             .map(|_| ())
             .map_err(egress_error)
@@ -257,7 +257,7 @@ impl McpGateway {
                 Some((name, value))
             }
         };
-        let builder = reqwest::Client::builder()
+        let builder = crate::tls::http_client_builder()
             .connect_timeout(self.settings.connect_timeout)
             .read_timeout(self.settings.read_timeout);
         let client = pinned_client(&url, self.policy(&url), builder)

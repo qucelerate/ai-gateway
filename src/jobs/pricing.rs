@@ -237,7 +237,7 @@ impl PriceSource for AwsPriceListSource {
 
 /// GETs `url` through a pinned client and returns its body.
 async fn get(url: &Url, policy: DeliveryPolicy) -> Result<Vec<u8>, &'static str> {
-    let builder = reqwest::Client::builder()
+    let builder = crate::tls::http_client_builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(FETCH_TIMEOUT);

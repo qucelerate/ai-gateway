@@ -145,8 +145,9 @@ pub static ROUTE_SELECTIONS: Family = counter(
      family and outcome: picked, skipped_circuit_open, skipped_rate_limited, \
      skipped_unavailable (its evidence is refused or requires action), picked_unhealthy \
      (no deployment was healthy, so the preferred one was tried anyway), or \
-     skipped_policy (the organization's routing policy does not permit it; counted for \
-     routes of any size).",
+     skipped_policy (the organization's routing policy does not permit it) or \
+     skipped_restricted (the organization restricted its model, D-052); the last two \
+     are counted for routes of any size).",
     &["provider_family", "outcome"],
 );
 pub static ROUTE_FAILOVERS: Family = counter(

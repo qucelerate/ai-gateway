@@ -463,7 +463,7 @@ async fn amazon_and_gemini_audio_are_held_sent_and_settled() {
     let stack = Stack {
         base: serve(gateway::transport::router(state)).await,
         bearer,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
 
     // Polly: the 13 characters held at the neural price and settled on the

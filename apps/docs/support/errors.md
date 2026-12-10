@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 75 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 76 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -59,6 +59,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 403 | [`end_user_revoked`](#end_user_revoked) | no |
 | 403 | [`insufficient_scope`](#insufficient_scope) | no |
 | 403 | [`mcp_server_not_permitted`](#mcp_server_not_permitted) | no |
+| 403 | [`model_restricted`](#model_restricted) | no |
 | 403 | [`routing_policy_denied`](#routing_policy_denied) | no |
 | 404 | [`batch_not_found`](#batch_not_found) | no |
 | 404 | [`file_not_found`](#file_not_found) | no |
@@ -375,6 +376,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Likely causes | The MCP server has an access policy (D-044), and it names neither the API key's service account nor that account's team. Once a server has a policy that sets access, everyone it does not name is refused, from `initialize` on, including requests in a session opened before the policy was set. |
 | What to do | Use a key of a service account the policy names, or ask an administrator to add the account or its team to the server's policy (`PUT .../catalog/mcp-servers/{server}/policy`, or the console's MCP servers page). |
 | Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
+### model_restricted {#model_restricted}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 403 |
+| Code | `model_restricted` |
+| Meaning | The organization restricted the model behind every deployment the model alias may reach (D-052); an administrator approves the model again, or the alias is routed to an approved model, first. |
+| Likely causes | An organization administrator set the model behind the alias to `restricted` (D-052), and every deployment the alias routes to serves a restricted model. Route and failover candidates serving a restricted model are skipped, so this appears only when none is left; the retry of a request whose earlier attempt went to a now-restricted deployment is refused too. |
+| What to do | Use an alias that routes to an approved model, or ask an administrator to approve the model again (its card in the admin console, or `PUT .../catalog/models/{model}/status` with `approved`). Requests from the console playground use API keys and are refused the same way. |
+| Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
 ### routing_policy_denied {#routing_policy_denied}
@@ -1015,7 +1028,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 
 ## Admin API
 
-Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 180 codes.
+Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 181 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -1150,6 +1163,7 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | 422 | [`invalid_invitation`](#invalid_invitation) | no |
 | 422 | [`invalid_manifest`](#invalid_manifest) | no |
 | 422 | [`invalid_mcp_policy`](#invalid_mcp_policy) | no |
+| 422 | [`invalid_model_status`](#invalid_model_status) | no |
 | 422 | [`invalid_name`](#invalid_name) | no |
 | 422 | [`invalid_note`](#invalid_note) | no |
 | 422 | [`invalid_onboarding_input`](#invalid_onboarding_input) | no |
@@ -2639,6 +2653,17 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | Meaning | The MCP server policy is not valid; nothing was changed. |
 | Likely causes | More than 200 service accounts or teams, more than 1024 tools in a list or map, an empty or over-long tool name, a limit with neither `calls_per_minute` nor `max_concurrent` or one outside 1 to 1000000, a currency that is not three capital letters, a price below 0 or above 1000000000000, or a team or service account the organization does not have. |
 | What to do | Fix the field `detail` names and send the policy again. |
+| Retryable | No: change the request, credential or configuration first. |
+
+### invalid_model_status {#invalid_model_status}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `invalid_model_status` |
+| Meaning | The model status is not one the gateway knows. |
+| Likely causes | `status` is something other than `approved` or `restricted`. |
+| What to do | Send `approved` or `restricted`. |
 | Retryable | No: change the request, credential or configuration first. |
 
 ### invalid_name {#invalid_name}

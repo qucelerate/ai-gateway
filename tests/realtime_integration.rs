@@ -453,7 +453,7 @@ async fn stack(app_url: &str) -> Stack {
     Stack {
         base: serve(gateway::transport::router(state.clone())).await,
         state,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
         store,
         openai,
         azure,

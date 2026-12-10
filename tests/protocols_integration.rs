@@ -112,7 +112,7 @@ impl Servers {
     /// A client trusting the test certificate; HTTP/2 by ALPN unless
     /// `http1`.
     fn tls_client(&self, http1: bool) -> reqwest::Client {
-        let builder = reqwest::Client::builder()
+        let builder = gateway::tls::http_client_builder()
             .add_root_certificate(reqwest::Certificate::from_der(&self.der).unwrap());
         let builder = if http1 { builder.http1_only() } else { builder };
         builder.build().unwrap()
@@ -343,10 +343,17 @@ async fn every_listener_serves_the_same_router_over_its_protocols() {
     // The plain listener: HTTP/1.1, and HTTP/2 with prior knowledge as an
     // ingress may speak it. Not direct: a proxy stands in front.
     let plain = format!("http://{}/echo", servers.plain);
-    let body: Value = reqwest::get(&plain).await.unwrap().json().await.unwrap();
+    let body: Value = gateway::tls::http_client()
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(body["version"], "HTTP/1.1");
     assert_eq!(body["direct"], false);
-    let h2c = reqwest::Client::builder()
+    let h2c = gateway::tls::http_client_builder()
         .http2_prior_knowledge()
         .build()
         .unwrap();
@@ -523,7 +530,13 @@ async fn shutdown_lets_streams_in_flight_finish() {
     assert_eq!(&rest[..], b"data: 1\n\ndata: 2\n\n");
     stopping.await.unwrap();
     // Every listener has stopped.
-    assert!(reqwest::get(format!("http://{plain}/echo")).await.is_err());
+    assert!(
+        gateway::tls::http_client()
+            .get(format!("http://{plain}/echo"))
+            .send()
+            .await
+            .is_err()
+    );
 }
 
 /// A provider that offers HTTP/2 is called over it, its events streamed as
@@ -541,7 +554,7 @@ async fn provider_calls_negotiate_http2_and_keep_their_timeouts() {
         );
     let servers = Servers::start(provider).await;
     // As the provider adapters build their clients, plus the test's root.
-    let client = reqwest::Client::builder()
+    let client = gateway::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .read_timeout(Duration::from_millis(500))
@@ -715,13 +728,13 @@ async fn the_gateway_streams_a_completion_over_every_protocol() {
     };
     let path = "/api/inference/v1/chat/completions/stream";
     let authorization = format!("Bearer {bearer}");
-    let h2c = reqwest::Client::builder()
+    let h2c = gateway::tls::http_client_builder()
         .http2_prior_knowledge()
         .build()
         .unwrap();
     let clients = [
         (
-            reqwest::Client::new(),
+            gateway::tls::http_client(),
             format!("http://{}{path}", servers.plain),
             Version::HTTP_11,
         ),

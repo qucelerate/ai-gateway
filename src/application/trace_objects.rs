@@ -80,7 +80,7 @@ impl S3TraceObjects {
             ))
             .ok()?,
         };
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http_client_builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)

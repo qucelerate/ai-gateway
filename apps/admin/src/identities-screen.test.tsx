@@ -100,7 +100,42 @@ describe('identities screen', () => {
     expect(detail.textContent).toContain('k-2');
     expect(detail.textContent).toContain('Replacesk-1');
     expect(detail.textContent).toContain('ExpiresNever');
+    expect(detail.textContent).toContain('Idempotency-KeyRequired');
     keys = [];
+  });
+
+  it('shows a key that generates a missing Idempotency-Key', async () => {
+    keys = [{ ...key, idempotency: 'generated' }];
+    act(() => root.render(<IdentitiesScreen organizationId="org-1" userId="u-1" context={ctx} />));
+    await settle();
+    act(() => (container.querySelector('button[aria-label="Expand gw_live_ab"]') as HTMLButtonElement).click());
+    const detail = container.querySelector('[role="region"][aria-label="Details of gw_live_ab"]')!;
+    expect(detail.textContent).toContain('Idempotency-KeyGenerated when missing');
+    keys = [];
+  });
+
+  it('creates a key that requires Idempotency-Key unless told to generate one', async () => {
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    const created = () => fetchMock.mock.calls
+      .filter(([url, init]) => String(url).includes('/keys') && (init as RequestInit | undefined)?.method === 'POST')
+      .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
+    act(() => root.render(<IdentitiesScreen organizationId="org-1" userId="u-1" context={ctx} />));
+    await settle();
+    act(() => buttons('Create key')[0].click());
+    await settle();
+    expect((document.getElementById('key-idempotency-required') as HTMLInputElement).checked).toBe(true);
+    expect(document.body.textContent).toContain('OpenAI SDKs and coding agents like opencode');
+    act(() => buttons('Create key')[1].click());
+    await settle();
+    expect(created()[0]).toMatchObject({ scopes: ['Inference'], idempotency: 'required' });
+
+    act(() => buttons('Create key')[0].click());
+    await settle();
+    act(() => (document.getElementById('key-idempotency-generated') as HTMLInputElement).click());
+    await settle();
+    act(() => buttons('Create key')[1].click());
+    await settle();
+    expect(created()[1]).toMatchObject({ scopes: ['Inference'], idempotency: 'generated' });
   });
 
   it('shows each key’s own rate limit, or that its account’s apply', async () => {

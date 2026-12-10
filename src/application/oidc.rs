@@ -137,7 +137,7 @@ impl HttpOidcBackend {
     }
 
     fn client_builder() -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
+        crate::tls::http_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("qucelerate-gateway/", env!("CARGO_PKG_VERSION")))
@@ -544,7 +544,7 @@ fn verify_signature(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), OidcBackendError> {
-    use ring::signature::{
+    use aws_lc_rs::signature::{
         ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents,
         UnparsedPublicKey,
     };
@@ -627,18 +627,18 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use axum::{
-        Form, Json, Router,
-        extract::State,
-        http::{HeaderMap, StatusCode as HttpStatus},
-        routing::{get, post},
-    };
-    use ring::{
+    use aws_lc_rs::{
         rand::SystemRandom,
         signature::{
             ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
             RsaPublicKeyComponents,
         },
+    };
+    use axum::{
+        Form, Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode as HttpStatus},
+        routing::{get, post},
     };
     use serde_json::json;
 
@@ -684,7 +684,7 @@ mod tests {
             let input = format!("{header}.{payload}");
             let signature = match alg {
                 "RS256" => {
-                    let mut out = vec![0; self.rsa.public().modulus_len()];
+                    let mut out = vec![0; self.rsa.public_modulus_len()];
                     self.rsa
                         .sign(
                             &RSA_PKCS1_SHA256,
@@ -707,7 +707,7 @@ mod tests {
         }
 
         fn jwks(&self) -> Value {
-            let rsa = RsaPublicKeyComponents::<Vec<u8>>::from(self.rsa.public());
+            let rsa = RsaPublicKeyComponents::<Vec<u8>>::from(self.rsa.public_key());
             let point = self.ec.public_key().as_ref();
             json!({"keys": [
                 {"kty": "RSA", "kid": "rsa-1", "use": "sig", "alg": "RS256",
@@ -799,7 +799,6 @@ mod tests {
                 )
                 .unwrap()
                 .as_ref(),
-                &SystemRandom::new(),
             )
             .unwrap(),
             token: StdMutex::new((200, Value::Null, "RS256")),

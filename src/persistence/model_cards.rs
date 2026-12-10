@@ -12,8 +12,8 @@ use crate::domain::{
     identity::{OrganizationId, TeamId},
     model_card::{
         CardAvailability, CardDeployment, CardImport, CardListing, CardNote, CardOperation,
-        CardPrice, CardRoute, CountBy, FinishReasonCount, GovernanceActor, RequestStats,
-        is_safety_finish_reason,
+        CardPrice, CardRoute, CountBy, FinishReasonCount, GovernanceActor, ModelStatus,
+        ModelStatusView, RequestStats, is_safety_finish_reason,
     },
 };
 
@@ -138,6 +138,15 @@ pub struct CredentialKindRow {
 #[derive(FromRow)]
 struct NoteRow {
     note: String,
+    version: Option<i64>,
+    updated_at: DateTime<Utc>,
+    updated_by: Option<Uuid>,
+    updated_by_name: Option<String>,
+}
+
+#[derive(FromRow)]
+struct StatusRow {
+    status: String,
     version: Option<i64>,
     updated_at: DateTime<Utc>,
     updated_by: Option<Uuid>,
@@ -618,6 +627,100 @@ impl ModelCardStore {
         .execute(&mut *conn)
         .await?;
         Ok(created)
+    }
+
+    /// The organization's status for `model` (D-052): approved, at version
+    /// 0, when none was ever set.
+    pub async fn status(
+        &self,
+        organization_id: OrganizationId,
+        model: &str,
+    ) -> Result<ModelStatusView, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(Self::status_in(&mut conn, organization_id, model)
+            .await?
+            .unwrap_or_else(|| ModelStatusView::unset(model)))
+    }
+
+    /// The status of `model`, if one was ever set.
+    pub async fn status_in(
+        conn: &mut sqlx::PgConnection,
+        organization_id: OrganizationId,
+        model: &str,
+    ) -> Result<Option<ModelStatusView>, sqlx::Error> {
+        let row = sqlx::query_as::<_, StatusRow>(
+            "SELECT s.status, v.version, s.updated_at, s.updated_by,
+                    u.display_name AS updated_by_name
+             FROM gateway.model_status s
+             LEFT JOIN gateway.admin_resource_version v
+               ON v.organization_id = s.organization_id
+              AND v.resource_type = 'model_status' AND v.resource_id = s.id
+             LEFT JOIN gateway.user_account u ON u.id = s.updated_by
+             WHERE s.organization_id = $1 AND s.model = $2",
+        )
+        .bind(organization_id.0)
+        .bind(model)
+        .fetch_optional(&mut *conn)
+        .await?;
+        row.map(|row| {
+            Ok(ModelStatusView {
+                model: model.to_owned(),
+                status: ModelStatus::parse(&row.status).ok_or_else(|| {
+                    sqlx::Error::Decode(format!("unknown model status {}", row.status).into())
+                })?,
+                version: row.version.and_then(|v| u64::try_from(v).ok()).unwrap_or(1),
+                updated_at: Some(row.updated_at),
+                updated_by: row.updated_by.map(|id| GovernanceActor {
+                    actor_type: "user".into(),
+                    id: Some(id),
+                    name: row.updated_by_name,
+                }),
+            })
+        })
+        .transpose()
+    }
+
+    /// The models of the organization that are restricted (D-052).
+    pub async fn restricted_models(
+        &self,
+        organization_id: OrganizationId,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT model FROM gateway.model_status
+             WHERE organization_id = $1 AND status = 'restricted'
+             ORDER BY model",
+        )
+        .bind(organization_id.0)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Sets `model`'s status. Returns true when its row was created. The
+    /// row's trigger publishes a configuration version in the same
+    /// transaction (migration 0190).
+    pub async fn set_status(
+        conn: &mut sqlx::PgConnection,
+        organization_id: OrganizationId,
+        id: Uuid,
+        model: &str,
+        status: ModelStatus,
+        actor: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar::<_, bool>(
+            "INSERT INTO gateway.model_status (organization_id, id, model, status, updated_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (organization_id, model) DO UPDATE
+             SET status = EXCLUDED.status, updated_by = EXCLUDED.updated_by,
+                 updated_at = CURRENT_TIMESTAMP
+             RETURNING (xmax = 0)",
+        )
+        .bind(organization_id.0)
+        .bind(id)
+        .bind(model)
+        .bind(status.as_str())
+        .bind(actor)
+        .fetch_one(&mut *conn)
+        .await
     }
 
     /// The organization's evaluations of `model` (latest run per set).

@@ -234,7 +234,7 @@ async fn verified_key_identity_is_isolated_zero_inference_metadata() {
     .await;
     let (base, task) = endpoint(&data_url, true, &provider).await;
     let (missing, missing_task) = endpoint(&data_url, false, &provider).await;
-    let client = reqwest::Client::builder()
+    let client = gateway::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();

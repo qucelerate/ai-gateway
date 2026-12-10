@@ -279,7 +279,7 @@ async fn a_generating_key_serves_requests_without_an_idempotency_key() {
             gateway::application::trace_objects::MemoryTraceObjects::default(),
         )));
     let base = serve(gateway::transport::data_plane_router(state)).await;
-    let client = reqwest::Client::new();
+    let client = gateway::tls::http_client();
 
     // A `required` key is refused without the header, exactly as before,
     // before anything is reserved or sent.

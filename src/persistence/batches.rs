@@ -516,6 +516,12 @@ impl BatchStore {
     }
 }
 
+/// The job and line code of work the routing policy refused (D-023).
+pub const ROUTING_POLICY_DENIED: &str = "routing_policy_denied";
+/// The job and line code of work whose model the organization restricted
+/// (D-052).
+pub const MODEL_RESTRICTED: &str = "model_restricted";
+
 /// A provider job leased to one worker run, with what its batch says.
 #[derive(Clone, Debug, FromRow)]
 pub struct LeasedJob {
@@ -642,25 +648,34 @@ impl BatchStore {
         .await?)
     }
 
-    /// Whether this job may be sent under the organization's routing policy
-    /// (D-023), as the configuration version it serves now says (a pinned
-    /// organization keeps its pinned version's policy, as inference does).
+    /// Why this job may not be sent, if it may not: `routing_policy_denied`
+    /// where the organization's routing policy forbids its deployment
+    /// (D-023), `model_restricted` where the organization restricted its
+    /// model (D-052), as the configuration version it serves now says (a
+    /// pinned organization keeps its pinned version's, as inference does).
     /// A job is sent long after its batch was routed, so the worker checks
     /// again before anything goes out. A job some of whose lines were
-    /// already denied stays denied, so a run cut short between settling
-    /// them and finishing the job resumes the denial rather than sending.
-    pub async fn job_permitted(&self, job: &LeasedJob) -> Result<bool, BatchStoreError> {
-        let denied: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM gateway.batch_line
-                            WHERE organization_id = $1 AND job_id = $2
-                              AND error_code = 'routing_policy_denied')",
+    /// already denied stays denied, for the same reason, so a run cut short
+    /// between settling them and finishing the job resumes the denial rather
+    /// than sending.
+    pub async fn job_denial(
+        &self,
+        job: &LeasedJob,
+    ) -> Result<Option<&'static str>, BatchStoreError> {
+        let denied: Option<String> = sqlx::query_scalar(
+            "SELECT error_code FROM gateway.batch_line
+             WHERE organization_id = $1 AND job_id = $2
+               AND error_code IN ('routing_policy_denied', 'model_restricted')
+             LIMIT 1",
         )
         .bind(job.organization_id)
         .bind(job.id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        if denied {
-            return Ok(false);
+        match denied.as_deref() {
+            Some("model_restricted") => return Ok(Some(MODEL_RESTRICTED)),
+            Some(_) => return Ok(Some(ROUTING_POLICY_DENIED)),
+            None => {}
         }
         let served = super::config_versions::ConfigStore::new(self.pool.clone())
             .served_now(crate::domain::identity::OrganizationId(job.organization_id))
@@ -673,8 +688,14 @@ impl BatchStore {
                     sqlx::Error::Decode(format!("configuration version {id} is not valid").into()),
                 ),
             })?;
-        let Some(policy) = served.and_then(|version| version.document.routing_policy) else {
-            return Ok(true);
+        let Some(document) = served.map(|version| version.document) else {
+            return Ok(None);
+        };
+        let Some(policy) = document.routing_policy else {
+            return Ok(document
+                .restricted_models
+                .contains(&job.model)
+                .then_some(MODEL_RESTRICTED));
         };
         let location: Option<Option<String>> = sqlx::query_scalar(
             "SELECT d.location
@@ -691,12 +712,18 @@ impl BatchStore {
         .bind(job.id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(crate::domain::routing_policy::permits(
+        if !crate::domain::routing_policy::permits(
             policy.providers.as_deref(),
             policy.locations.as_deref(),
             &job.family,
             location.flatten().as_deref(),
-        ))
+        ) {
+            return Ok(Some(ROUTING_POLICY_DENIED));
+        }
+        Ok(document
+            .restricted_models
+            .contains(&job.model)
+            .then_some(MODEL_RESTRICTED))
     }
 
     pub async fn job_lines(&self, job: &LeasedJob) -> Result<Vec<JobLine>, BatchStoreError> {

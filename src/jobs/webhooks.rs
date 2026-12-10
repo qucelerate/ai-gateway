@@ -178,7 +178,7 @@ impl WebhookDeliverer {
     /// A client that can only reach `url`'s host at addresses resolved and
     /// checked when it is built.
     async fn client_for(&self, url: &Url) -> Result<reqwest::Client, &'static str> {
-        let builder = reqwest::Client::builder()
+        let builder = crate::tls::http_client_builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT);

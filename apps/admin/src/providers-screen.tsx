@@ -26,7 +26,7 @@ import { Pricing } from './pricing-section';
 import { EvaluationsSection } from './evaluations-section';
 import { RoutingPolicySection } from './routing-policy-section';
 import { HealthBadge, healthFor, healthReadAt, useDeploymentHealth, type HealthLoad } from './route-health';
-import { ModelCardView, cardPath, useCardModel } from './model-card';
+import { ModelCardView, ModelStatusBadge, cardPath, useCardModel } from './model-card';
 import { ModelMasters } from './model-masters';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { everyPage, useCollection } from './use-collection';
@@ -377,12 +377,24 @@ const deploymentColumns: Column<CatalogDeployment>[] = [
   },
 ];
 
-/** The columns read from the model's card: its published context window
- * and when the provider retires it (a listed date, else the card's
- * commitment). */
+/** The columns read from the model's card: the organization's status for
+ * the model (D-052), its published context window and when the provider
+ * retires it (a listed date, else the card's commitment). */
 export function cardColumns(cards: Map<string, ModelCardSummary>): Column<CatalogDeployment>[] {
   const of = (deployment: CatalogDeployment) => cards.get(deployment.model);
   return [
+    {
+      id: 'status',
+      label: 'Status',
+      value: deployment => {
+        const status = of(deployment)?.status;
+        return status === 'restricted' ? 'Restricted' : status === 'approved' ? 'Approved' : null;
+      },
+      render: deployment => {
+        const status = of(deployment)?.status;
+        return status ? <ModelStatusBadge status={status} /> : <span className="muted">—</span>;
+      },
+    },
     {
       id: 'context',
       label: 'Context window',

@@ -390,7 +390,7 @@ async fn openai_clients_stream_tool_calls_through_the_chat_endpoint() {
         )));
     let stack = Stack {
         base: serve(gateway::transport::data_plane_router(state)).await,
-        client: reqwest::Client::new(),
+        client: gateway::tls::http_client(),
     };
     let user = |text: &str| json!([{"role": "user", "content": text}]);
 

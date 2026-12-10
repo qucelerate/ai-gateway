@@ -29,8 +29,14 @@ use uuid::Uuid;
 
 static DATABASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Serializes the tests that share the database. A test that panics while
+/// holding it poisons it; the next test takes it anyway, so one failure
+/// does not fail the rest of the suite with `PoisonError`.
 fn database_guard() -> MutexGuard<'static, ()> {
-    DATABASE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    DATABASE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 async fn pool() -> Option<PgPool> {
@@ -4846,26 +4852,112 @@ async fn high_limits_admit_exactly_up_to_the_limit_under_contention() {
     assert_eq!((counted_flight, counted_admissions), (0, 400));
 }
 
-/// Write transactions (each takes one transaction id) since `before`, less
-/// the one that reads the counter.
-async fn writes_since(pool: &PgPool, before: i64) -> i64 {
-    let after: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::BIGINT")
-        .fetch_one(pool)
+/// Answers as `SuccessfulProvider` does, after recording which transaction
+/// last wrote the organization's reservation: the one that reserved it.
+struct ReservationXidProvider {
+    observation: Arc<Mutex<Option<(PgPool, Uuid)>>>,
+    reserved_by: Arc<Mutex<Option<i64>>>,
+}
+
+#[async_trait::async_trait]
+impl InferenceProviderAdapter for ReservationXidProvider {
+    async fn count_chat_input_tokens(
+        &self,
+        context: &InferenceContext,
+        request: &ChatRequest,
+    ) -> Result<u64, ProviderError> {
+        exact_chat_count(context, request).await
+    }
+
+    async fn chat(
+        &self,
+        context: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        let observation = self.observation.lock().unwrap().clone();
+        if let Some((pool, organization_id)) = observation {
+            let xid: i64 = sqlx::query_scalar(
+                "SELECT xmin::text::BIGINT FROM gateway.accounting_reservation
+                 WHERE organization_id = $1",
+            )
+            .bind(organization_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            *self.reserved_by.lock().unwrap() = Some(xid);
+        }
+        SuccessfulProvider.chat(context, request).await
+    }
+
+    async fn chat_stream(
+        &self,
+        context: InferenceContext,
+        request: ChatRequest,
+    ) -> Result<ChatEventStream, ProviderError> {
+        SuccessfulProvider.chat_stream(context, request).await
+    }
+
+    async fn embeddings(
+        &self,
+        context: InferenceContext,
+        request: EmbeddingRequest,
+    ) -> Result<EmbeddingResponse, ProviderError> {
+        SuccessfulProvider.embeddings(context, request).await
+    }
+}
+
+/// The transactions, after `before`, that last wrote a row of the
+/// organization in any `gateway` table with an `organization_id`. Only this
+/// organization's rows count, so other connections to the database (another
+/// test binary, a job on the same runner) do not.
+async fn organization_writers(pool: &PgPool, organization_id: Uuid, before: i64) -> Vec<i64> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I', c.table_schema, c.table_name)
+         FROM information_schema.columns c
+         JOIN information_schema.tables t
+           ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+         WHERE c.table_schema = 'gateway' AND c.column_name = 'organization_id'
+           AND t.table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut writers = Vec::new();
+    for table in tables {
+        let xids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT DISTINCT xmin::text::BIGINT FROM {table} WHERE organization_id = $1"
+        )))
+        .bind(organization_id)
+        .fetch_all(pool)
         .await
         .unwrap();
-    after - before - 1
+        writers.extend(xids.into_iter().filter(|xid| *xid > before));
+    }
+    writers.sort_unstable();
+    writers.dedup();
+    writers
 }
 
 #[tokio::test]
-async fn a_request_writes_in_two_commits_its_reservation_and_its_settlement() {
+async fn a_request_commits_its_reservation_then_its_settlement_and_nothing_else_last() {
     let _guard = database_guard();
-    let Some((pool, service, identity)) = setup().await else {
+    let observation = Arc::new(Mutex::new(None));
+    let reserved_by = Arc::new(Mutex::new(None));
+    let provider = Arc::new(ReservationXidProvider {
+        observation: observation.clone(),
+        reserved_by: reserved_by.clone(),
+    });
+    let Some((pool, service, identity)) = setup_with(provider, 10).await else {
         return;
     };
-    let before: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::BIGINT")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    // `xmin` is the low 32 bits of the transaction id; the test database
+    // never wraps around.
+    let before: i64 =
+        sqlx::query_scalar("SELECT (pg_current_xact_id()::text::BIGINT % 4294967296)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    *observation.lock().unwrap() = Some((pool.clone(), identity.organization_id.0));
     let key = format!("two-commits-{}", Uuid::new_v4());
     service
         .chat(
@@ -4876,13 +4968,15 @@ async fn a_request_writes_in_two_commits_its_reservation_and_its_settlement() {
         )
         .await
         .unwrap();
-    // The reservation is written claimed, and the request's timings go on
-    // its trace in the settlement's transaction.
-    assert_eq!(writes_since(&pool, before).await, 2);
-    let (state, latency): (String, Option<i32>) = sqlx::query_as(
-        "SELECT r.state, t.provider_latency_ms FROM gateway.accounting_reservation r
-         JOIN gateway.inference_trace t ON t.id = r.trace_id
-         WHERE r.organization_id = $1 AND r.idempotency_key = $2",
+    let reserved_by = reserved_by
+        .lock()
+        .unwrap()
+        .expect("the reservation is committed before generation");
+    let (state, latency, settled_by, traced_by): (String, Option<i32>, i64, i64) = sqlx::query_as(
+        "SELECT r.state, t.provider_latency_ms, r.xmin::text::BIGINT, t.xmin::text::BIGINT
+             FROM gateway.accounting_reservation r
+             JOIN gateway.inference_trace t ON t.id = r.trace_id
+             WHERE r.organization_id = $1 AND r.idempotency_key = $2",
     )
     .bind(identity.organization_id.0)
     .bind(&key)
@@ -4893,6 +4987,22 @@ async fn a_request_writes_in_two_commits_its_reservation_and_its_settlement() {
     assert!(
         latency.is_some(),
         "the timings are recorded with the settlement"
+    );
+    // The reservation is committed claimed before generation; the settlement
+    // and the request's timings on its trace are one later commit. Every row
+    // of the organization written since the start was last written by one of
+    // those two. `xmin` keeps only a row's last writer, so this cannot see a
+    // commit whose rows a later one overwrote or deleted; the database-wide
+    // transaction count that could was flaky (#556).
+    assert_ne!(reserved_by, settled_by);
+    assert_eq!(traced_by, settled_by);
+    let writers = organization_writers(&pool, identity.organization_id.0, before).await;
+    assert!(
+        writers.contains(&settled_by)
+            && writers
+                .iter()
+                .all(|xid| [reserved_by, settled_by].contains(xid)),
+        "the reservation and the settlement are the last writers: {writers:?}"
     );
 }
 

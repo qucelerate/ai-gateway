@@ -1,0 +1,6 @@
+disallowed-methods = [
+  { path = "reqwest::Client::new", reason = "use gateway::tls::http_client, which sets the TLS crypto provider (D-051)" },
+  { path = "reqwest::Client::builder", reason = "use gateway::tls::http_client_builder, which sets the TLS crypto provider (D-051)" },
+  { path = "reqwest::ClientBuilder::new", reason = "use gateway::tls::http_client_builder, which sets the TLS crypto provider (D-051)" },
+  { path = "reqwest::get", reason = "use gateway::tls::http_client, which sets the TLS crypto provider (D-051)" },
+]

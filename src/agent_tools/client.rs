@@ -61,7 +61,7 @@ const MAX_PAGES: usize = 1000;
 
 impl Client {
     pub fn new(settings: Settings) -> Result<Self, Failure> {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
             .user_agent(concat!("gwctl/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(300))

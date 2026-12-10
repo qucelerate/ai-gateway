@@ -1,0 +1,244 @@
+-- Per-model status (D-052): an organization marks each catalog
+-- model `approved` (the default) or `restricted`, and routing never sends a
+-- request made with an API key to a restricted one. There is no review
+-- workflow; an organization admin sets the status, and it is versioned and
+-- audited (`model_status.set`).
+--
+-- A status belongs to one catalog model identifier, exactly as deployments
+-- name it (`catalog_deployment.model`), as a card note does (0110), and is
+-- kept whether or not the active release still serves the model. No row
+-- means approved. Setting a model back to approved keeps its row, so its
+-- version carries on.
+SET LOCAL lock_timeout = '3s';
+
+CREATE TABLE gateway.model_status (
+    organization_id UUID NOT NULL REFERENCES gateway.organization (id) ON DELETE CASCADE,
+    -- Stable per organization and model: the admin version resource's id.
+    id UUID NOT NULL UNIQUE,
+    model TEXT NOT NULL CHECK (octet_length(model) BETWEEN 1 AND 255),
+    status TEXT NOT NULL CHECK (status IN ('approved', 'restricted')),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_by UUID REFERENCES gateway.user_account (id) ON DELETE SET NULL,
+    PRIMARY KEY (organization_id, model)
+);
+
+-- Routing comes from configuration versions (data planes never read the
+-- catalog's tables), so the restricted models are carried in them:
+-- `restricted_models` at the top, sorted, and absent while none is, so
+-- organizations that restrict nothing keep their documents' digests and get
+-- no new version from this change. Otherwise as in 0183.
+CREATE OR REPLACE FUNCTION gateway.publish_config_version(organization UUID)
+RETURNS UUID LANGUAGE plpgsql AS $$
+DECLARE
+    active UUID;
+    doc JSONB;
+    doc_digest BYTEA;
+    newest_id UUID;
+    newest_digest BYTEA;
+    created UUID;
+    policy_providers TEXT[];
+    policy_locations TEXT[];
+    restricted TEXT[];
+BEGIN
+    -- Taken before the inputs are read and held until commit: concurrent
+    -- publishers then build their documents one after another, each seeing
+    -- the changes committed before it, and number their entries in commit
+    -- order.
+    PERFORM pg_advisory_xact_lock(hashtextextended('config:feed', 0));
+
+    SELECT release_id INTO active
+    FROM gateway.catalog_active_release WHERE organization_id = organization;
+    SELECT p.providers, p.locations INTO policy_providers, policy_locations
+    FROM gateway.routing_policy p WHERE p.organization_id = organization;
+    SELECT array_agg(s.model ORDER BY s.model) INTO restricted
+    FROM gateway.model_status s
+    WHERE s.organization_id = organization AND s.status = 'restricted';
+
+    doc := jsonb_build_object(
+        'schema', 1,
+        'release', (
+            SELECT jsonb_build_object('id', r.id, 'digest', encode(r.digest, 'hex'))
+            FROM gateway.catalog_release r
+            WHERE r.organization_id = organization AND r.id = active
+        ),
+        'routes', COALESCE((
+            SELECT jsonb_agg((jsonb_build_object(
+                'route_id', r.id,
+                'alias', r.alias,
+                'operation', r.operation,
+                'deployment_id', d.id,
+                'deployment', d.name,
+                'model', d.model,
+                'adapter_instance_key', d.adapter_instance_key,
+                'family', p.family,
+                'price', jsonb_build_object(
+                    'id', pr.id,
+                    'input_minor_per_token', pr.input_minor_per_token,
+                    'output_minor_per_token', pr.output_minor_per_token,
+                    'cached_input_minor_per_token', pr.cached_input_minor_per_token,
+                    'reasoning_minor_per_token', pr.reasoning_minor_per_token,
+                    'other_minor_per_token', pr.other_minor_per_token,
+                    'currency', pr.currency::TEXT,
+                    'source', pr.source,
+                    'source_version', pr.source_version,
+                    'confidence', pr.confidence
+                ) || CASE WHEN pr.image_prices IS NOT NULL
+                          THEN jsonb_build_object('image_prices', pr.image_prices)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN pr.audio_input_minor_per_token <> 0
+                          THEN jsonb_build_object('audio_input_minor_per_token',
+                                                  pr.audio_input_minor_per_token)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN pr.audio_output_minor_per_token <> 0
+                          THEN jsonb_build_object('audio_output_minor_per_token',
+                                                  pr.audio_output_minor_per_token)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN pr.minor_per_second <> 0
+                          THEN jsonb_build_object('minor_per_second', pr.minor_per_second)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN pr.minor_per_character <> 0
+                          THEN jsonb_build_object('minor_per_character', pr.minor_per_character)
+                          ELSE '{}'::JSONB END,
+                'capability', jsonb_build_object(
+                    'max_input_bytes', c.max_input_bytes,
+                    'max_output_tokens', c.max_output_tokens,
+                    'max_tokens_per_byte', c.max_tokens_per_byte,
+                    'tokenizer', c.tokenizer,
+                    'reservation_ttl_seconds', c.reservation_ttl_seconds,
+                    'chat_input_count_mode', c.chat_input_count_mode
+                ) || CASE WHEN c.reasoning_allowance_tokens > 0
+                          THEN jsonb_build_object('reasoning_allowance_tokens',
+                                                  c.reasoning_allowance_tokens)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.tools THEN jsonb_build_object('tools', true)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.images THEN jsonb_build_object('images', true)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.structured_output
+                          THEN jsonb_build_object('structured_output', true)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN cardinality(c.reasoning_efforts) > 0
+                          THEN jsonb_build_object('reasoning_efforts',
+                                                  to_jsonb(c.reasoning_efforts))
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.image_options IS NOT NULL
+                          THEN jsonb_build_object('image_options', c.image_options)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.audio_input THEN jsonb_build_object('audio_input', true)
+                          ELSE '{}'::JSONB END
+                  || CASE WHEN c.realtime_session_seconds IS NOT NULL
+                          THEN jsonb_build_object('realtime', jsonb_build_object(
+                                   'max_session_seconds', c.realtime_session_seconds,
+                                   'max_input_tokens', c.realtime_input_tokens))
+                          ELSE '{}'::JSONB END
+            ) || CASE WHEN r.weight <> 1 THEN jsonb_build_object('weight', r.weight)
+                      ELSE '{}'::JSONB END
+              || CASE WHEN r.priority <> 1 THEN jsonb_build_object('priority', r.priority)
+                      ELSE '{}'::JSONB END
+              || CASE WHEN policy_locations IS NOT NULL AND d.location IS NOT NULL
+                      THEN jsonb_build_object('location', d.location)
+                      ELSE '{}'::JSONB END
+            ) ORDER BY r.alias, r.operation, r.id)
+            FROM gateway.catalog_served_routes(organization, active) r
+            JOIN gateway.catalog_deployment d
+              ON d.organization_id = organization AND d.release_id = active
+             AND d.id = r.deployment_id
+            JOIN gateway.catalog_provider_account p
+              ON p.organization_id = d.organization_id AND p.release_id = d.release_id
+             AND p.id = d.provider_account_id AND p.adapter_instance_key = d.adapter_instance_key
+            JOIN gateway.catalog_capability c
+              ON c.organization_id = organization AND c.release_id = active
+             AND c.id = r.capability_id AND c.deployment_id = r.deployment_id
+             AND c.operation = r.operation
+            JOIN gateway.catalog_price pr
+              ON pr.organization_id = organization AND pr.release_id = active
+             AND pr.id = r.price_id AND pr.deployment_id = r.deployment_id
+             AND pr.operation = r.operation
+        ), '[]'::JSONB),
+        -- Windows are evaluated when a request is routed, so an override
+        -- that starts or ends needs no new version.
+        'overrides', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+                'id', o.id,
+                'deployment', o.deployment,
+                'operation', o.operation,
+                'input_minor_per_token', o.input_minor_per_token,
+                'output_minor_per_token', o.output_minor_per_token,
+                'cached_input_minor_per_token', o.cached_input_minor_per_token,
+                'reasoning_minor_per_token', o.reasoning_minor_per_token,
+                'other_minor_per_token', o.other_minor_per_token,
+                'currency', o.currency::TEXT,
+                'confidence', o.confidence,
+                'version', o.version,
+                'effective_from', gateway.config_timestamp(o.effective_from),
+                'effective_until', gateway.config_timestamp(o.effective_until),
+                'created_at', gateway.config_timestamp(o.created_at)
+            ) ORDER BY o.deployment, o.operation, o.effective_from, o.created_at, o.id)
+            FROM gateway.catalog_price_override o
+            WHERE o.organization_id = organization AND o.revoked_at IS NULL
+              AND (o.effective_until IS NULL OR o.effective_until > now())
+        ), '[]'::JSONB)
+    ) || CASE WHEN policy_providers IS NULL AND policy_locations IS NULL THEN '{}'::JSONB
+              ELSE jsonb_build_object('routing_policy',
+                       jsonb_strip_nulls(jsonb_build_object(
+                           'providers', to_jsonb(policy_providers),
+                           'locations', to_jsonb(policy_locations))))
+         END
+      || CASE WHEN restricted IS NULL THEN '{}'::JSONB
+              ELSE jsonb_build_object('restricted_models', to_jsonb(restricted))
+         END;
+    doc_digest := sha256(convert_to(doc::TEXT, 'UTF8'));
+
+    SELECT v.id, v.digest INTO newest_id, newest_digest
+    FROM gateway.config_feed f
+    JOIN gateway.config_version v ON v.organization_id = f.organization_id AND v.id = f.version_id
+    WHERE f.organization_id = organization AND f.kind = 'version'
+    ORDER BY f.sequence DESC LIMIT 1;
+    IF newest_digest = doc_digest THEN
+        RETURN newest_id;
+    END IF;
+
+    created := gen_random_uuid();
+    INSERT INTO gateway.config_version (id, organization_id, digest, document, release_id)
+    VALUES (created, organization, doc_digest, doc, active);
+    INSERT INTO gateway.config_feed (entry_id, organization_id, kind, version_id)
+    VALUES (gen_random_uuid(), organization, 'version', created);
+    RETURN created;
+END;
+$$;
+
+CREATE TRIGGER model_status_publish
+    AFTER INSERT OR UPDATE OR DELETE ON gateway.model_status
+    FOR EACH ROW EXECUTE FUNCTION gateway.publish_config_version_trigger();
+
+-- New admin resource and audit target type. The lists are extended in
+-- place rather than restated, so a type another migration added is kept.
+DO $$
+DECLARE
+    added CONSTANT TEXT := ', ''model_status''::text]';
+    def TEXT;
+BEGIN
+    SELECT pg_get_constraintdef(oid) INTO STRICT def FROM pg_constraint
+    WHERE conname = 'audit_event_entity_type_ck'
+      AND conrelid = 'gateway.audit_event'::regclass;
+    def := regexp_replace(def, '\s*NOT VALID\s*$', '');
+    IF def !~ '\]\)\)\)$' THEN
+        RAISE EXCEPTION 'unexpected audit_event_entity_type_ck: %', def;
+    END IF;
+    def := regexp_replace(def, '\]\)\)\)$', added || ')))');
+    EXECUTE 'ALTER TABLE gateway.audit_event DROP CONSTRAINT audit_event_entity_type_ck, '
+        || 'ADD CONSTRAINT audit_event_entity_type_ck ' || def || ' NOT VALID';
+
+    SELECT pg_get_constraintdef(oid) INTO STRICT def FROM pg_constraint
+    WHERE conname = 'admin_resource_version_type_ck'
+      AND conrelid = 'gateway.admin_resource_version'::regclass;
+    def := regexp_replace(def, '\s*NOT VALID\s*$', '');
+    IF def !~ '\]\)\)\)$' THEN
+        RAISE EXCEPTION 'unexpected admin_resource_version_type_ck: %', def;
+    END IF;
+    def := regexp_replace(def, '\]\)\)\)$', added || ')))');
+    EXECUTE 'ALTER TABLE gateway.admin_resource_version '
+        || 'DROP CONSTRAINT admin_resource_version_type_ck, '
+        || 'ADD CONSTRAINT admin_resource_version_type_ck ' || def;
+END
+$$;

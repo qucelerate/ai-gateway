@@ -317,7 +317,7 @@ impl KmsClient {
         region: String,
         credentials: AwsCredentials,
     ) -> Result<Self, KmsError> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http_client_builder()
             .timeout(KMS_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()

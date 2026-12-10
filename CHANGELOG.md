@@ -17,6 +17,53 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.14] - 2026-12-10
+
+### Added
+
+- Model status: an owner or admin can mark a catalog model `approved` (the
+  default) or `restricted` for the organization, on its model card in the
+  console, with `PUT …/catalog/models/{model}/status`, `gwctl model
+  status-set` or the MCP tool `set_model_status`; changes are audited. Routing
+  never sends a request made with an API key to a restricted model: its
+  deployments are skipped in routes and failover, and a request with none
+  left is refused with the new `403 model_restricted` error, on every
+  inference surface and for batch jobs not yet sent. Model cards and the
+  model list show the status (D-052).
+- `gateway_route_selections_total` counts `skipped_restricted`.
+- Opt-in anonymous telemetry: with `GATEWAY_TELEMETRY=true` the worker
+  sends one report a day with a random installation id, the version, the
+  profile, whether it runs in Kubernetes, and the number of organizations
+  and of requests in the last 24 hours as coarse ranges; nothing else. Off
+  by default; the documentation's Telemetry page lists every field (D-050).
+- `ADOPTERS.md`, and an issue form to add your organization to it.
+- The console's *Create API key* dialog can create a key that generates a
+  missing `Idempotency-Key`, and a key's details show which it does.
+
+### Changed
+
+- The public documentation site, gateway.qucelerate.com, now measures its
+  use with Google Tag Manager and Google Analytics, behind a cookie banner:
+  nothing is measured with cookies until a visitor accepts. Copies of the
+  docs served anywhere else, including the docs image, measure nothing and
+  show no banner. *Security & privacy* says what is collected.
+
+### Fixed
+
+- An assistant message may carry `reasoning_content`, as OpenAI clients and
+  coding agents such as opencode send the reasoning of an earlier turn back
+  with the history. It was refused with 422 `request_body_unprocessable`,
+  which ended an agent's turn after its first tool call on a reasoning
+  model; it is now accepted and dropped (D-049).
+
+### Security
+
+- Post-quantum TLS: every TLS connection the gateway accepts or makes
+  (HTTPS and HTTP/3 listeners, provider and webhook calls, PostgreSQL,
+  realtime WebSockets, `doctor`) now uses the aws-lc-rs crypto provider and
+  offers the hybrid key exchange X25519MLKEM768 first. Peers without it
+  negotiate X25519 or a NIST curve as before (D-051).
+
 ## [2026.12.13] - 2026-12-10
 
 ### Added
@@ -756,7 +803,10 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.11...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...main
+[2026.12.14]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.13...v2026.12.14
+[2026.12.13]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.12...v2026.12.13
+[2026.12.12]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.11...v2026.12.12
 [2026.12.11]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.10...v2026.12.11
 [2026.12.10]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.9...v2026.12.10
 [2026.12.9]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.8...v2026.12.9
