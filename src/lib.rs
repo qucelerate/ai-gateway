@@ -16,6 +16,7 @@ pub mod net;
 pub mod os_random;
 pub mod persistence;
 pub mod provider;
+pub mod tls;
 pub mod transport;
 
 pub use application::AppState;
@@ -42,8 +43,8 @@ pub use domain::audit::{
 pub use domain::auth::{OidcBackend, OidcBackendError, OidcClaims, UnavailableOidcBackend};
 pub use domain::catalog::{CatalogDigest, CatalogManifest, CatalogOperation, ProviderFamily};
 pub use domain::identity::{
-    ApiKeyScope, CreatedApiKey, MembershipRole, OrganizationId, ServiceAccountId, TeamId,
-    UserAccountId, VerifiedIdentity,
+    ApiKeyIdempotency, ApiKeyScope, CreatedApiKey, MembershipRole, OrganizationId,
+    ServiceAccountId, TeamId, UserAccountId, VerifiedIdentity,
 };
 pub use domain::keys::{ApiKeyMutationRequest, ApiKeyOperationResponse, ApiKeyReplayError};
 pub use domain::keys::{ApiKeyPepper, KeyError};

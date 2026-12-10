@@ -1,6 +1,6 @@
 # Streaming chat
 
-Streaming uses `POST /api/inference/v1/chat/completions/stream` and `text/event-stream`. It is **non-resumable**: if the connection breaks, start a new request with a new idempotency key according to your retry policy.
+Streaming uses `POST /api/inference/v1/chat/completions/stream` and `text/event-stream`. For OpenAI's streaming format, the one OpenAI SDKs and coding agents read, send `"stream": true` to `/chat/completions` instead ([OpenAI SDK and coding agents](/quickstarts/openai-sdk.md)). It is **non-resumable**: if the connection breaks, start a new request with a new idempotency key according to your retry policy.
 
 ```sh
 curl -N "$GATEWAY_BASE_URL/api/inference/v1/chat/completions/stream" \

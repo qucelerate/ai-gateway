@@ -968,6 +968,7 @@ mod tests {
             revoked_at: None,
             disabled_at: None,
             status: "active".into(),
+            idempotency: Default::default(),
         };
         let response = secret_response(
             StatusCode::CREATED,
@@ -991,6 +992,7 @@ mod tests {
             revoked_at: None,
             disabled_at: None,
             status: "active".into(),
+            idempotency: Default::default(),
         };
         let replayed = secret_response(
             StatusCode::OK,

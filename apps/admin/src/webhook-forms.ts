@@ -11,6 +11,7 @@ export const eventTypeHints: Record<WebhookEventType, string> = {
   'reconciliation.resolved': 'A reconciliation item was resolved.',
   'usage_export.failing': 'Writes to the usage export destination have failed for an hour; records stay queued.',
   'notification.created': 'A notification was raised in the organization: a budget past its threshold, a key or token near expiry, a webhook or price source failing, a price change held or adopted.',
+  'end_user.revoked': 'An app’s end user was revoked for good; carries the app’s ID for the user and its reason.',
 };
 
 export type WebhookFormValues = { url: string; description: string; eventTypes: WebhookEventType[]; enabled: boolean };

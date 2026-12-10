@@ -13,8 +13,8 @@
       "action": "Issue a key with the needed scope, or call an endpoint the key covers."
     },
     "idempotency_key_required": {
-      "causes": "The `Idempotency-Key` header is missing. Every inference POST needs one.",
-      "action": "Send a fresh, unique `Idempotency-Key` (a UUID) with every new request; reuse it only to retry that same request."
+      "causes": "The `Idempotency-Key` header is missing, and the API key requires one (`idempotency: required`, the default). OpenAI SDKs never send it.",
+      "action": "Send a fresh, unique `Idempotency-Key` (a UUID) with every new request; reuse it only to retry that same request. For a client that cannot send one, create a key with `idempotency: generated`."
     },
     "idempotency_key_invalid": {
       "causes": "The `Idempotency-Key` value is empty or longer than 255 characters.",
@@ -53,8 +53,8 @@
       "action": "Send a value from 0 to 2, or leave it out."
     },
     "max_tokens_invalid": {
-      "causes": "`max_tokens` is below 1, above 4096, or above the model's output limit.",
-      "action": "Send a smaller `max_tokens`, or leave it out to use the route's default."
+      "causes": "`max_tokens` is below 1 or above 1,048,576, or `max_tokens` and `max_completion_tokens` were both sent. A value above the model's output limit is not refused: the gateway lowers it to the deployment's limit and to what the budget can cover.",
+      "action": "Send one of the two fields, in range, or leave both out to use the route's default."
     },
     "embedding_request_out_of_bounds": {
       "causes": "Too many inputs, an empty input list, or an input larger than the documented bounds.",
@@ -182,7 +182,7 @@
     },
     "tools_unsupported": {
       "causes": "The alias's route does not take tools, or its provider cannot honour a tool option the request sets.",
-      "action": "Use an alias whose model supports tools, or drop the unsupported option."
+      "action": "Use an alias whose model supports tools, or drop the unsupported option. Where the model can call tools but its deployments are not set to (self-hosted and other OpenAI-compatible deployments start without it), an administrator turns on Tool calling on each deployment in Providers & catalog, or through the admin catalog API."
     },
     "chat_content_invalid": {
       "causes": "An image is not a base64 `data:` URL (the gateway does not fetch URLs), is not PNG, JPEG, GIF or WebP, does not match its declared type, is over 3.75 MB or 8,000 pixels on a side, or is on a message other than a user message; or a content part has another type.",
@@ -1917,6 +1917,15 @@
       "meaning": "The MCP server policy is not valid; nothing was changed.",
       "causes": "More than 200 service accounts or teams, more than 1024 tools in a list or map, an empty or over-long tool name, a limit with neither `calls_per_minute` nor `max_concurrent` or one outside 1 to 1000000, a currency that is not three capital letters, a price below 0 or above 1000000000000, or a team or service account the organization does not have.",
       "action": "Fix the field `detail` names and send the policy again."
+    },
+    "end_user_revoked": {
+      "status": [
+        409
+      ],
+      "retry": "fix",
+      "meaning": "The end user is revoked; their plan cannot change and they cannot be granted credits.",
+      "causes": "A plan change or a credit grant for an end user the app revoked (D-046). Revocation is permanent.",
+      "action": "Do not retry. Reversals of earlier grants still work, and the user's records stay readable. A repeated revocation returns 200 with the user."
     }
   }
 }

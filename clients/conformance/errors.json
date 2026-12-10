@@ -97,7 +97,7 @@
       "status": 422,
       "reserved": false,
       "retry": "fix",
-      "description": "max_tokens is outside 1 to 4096 or above the model's limit."
+      "description": "max_tokens (or max_completion_tokens) is outside 1 to 1048576, or the request sent both."
     },
     {
       "code": "embedding_request_out_of_bounds",

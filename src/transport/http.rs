@@ -820,12 +820,7 @@ fn session_may_reach(path: &str, scope: OrganizationId) -> SessionReach {
 /// its operation and outcome.
 async fn track(request: Request, next: Next) -> Response {
     use crate::metrics::{
-        HTTP_DURATION, HTTP_REQUESTS, HTTP_VERSIONS, INFERENCE_REQUESTS, ProblemCode,
-        global as metrics,
-    };
-    use crate::transport::inference::{
-        CHAT_PATH, EMBEDDINGS_PATH, IMAGE_GENERATIONS_PATH, SPEECH_PATH, STREAM_PATH,
-        TRANSCRIPTIONS_PATH,
+        HTTP_DURATION, HTTP_REQUESTS, HTTP_VERSIONS, INFERENCE_REQUESTS, global as metrics,
     };
 
     let started = Instant::now();
@@ -861,7 +856,30 @@ async fn track(request: Request, next: Next) -> Response {
     registry.inc(&HTTP_REQUESTS, &[&route, method, status]);
     registry.inc(&HTTP_VERSIONS, &[version]);
     registry.observe(&HTTP_DURATION, &[&route], started.elapsed());
-    let operation = match route.as_str() {
+    if let Some((operation, outcome)) = inference_count(&route, &response) {
+        registry.inc(&INFERENCE_REQUESTS, &[operation, outcome]);
+    }
+    response
+}
+
+/// The inference request count a finished response adds, as `(operation,
+/// outcome)`, or `None` when it adds none: a route that is not inference,
+/// or a started stream, which counts its own outcome when it ends
+/// (`CountedStream`). A handler that names the operation it served wins over
+/// the route's: `/chat/completions` serves an OpenAI-format stream as
+/// `chat_stream`, and the Gemini API serves several operations on one route.
+fn inference_count(route: &str, response: &Response) -> Option<(&'static str, &'static str)> {
+    use crate::metrics::{InferenceOperation, ProblemCode};
+    use crate::transport::inference::{
+        CHAT_PATH, EMBEDDINGS_PATH, IMAGE_GENERATIONS_PATH, SPEECH_PATH, STREAM_PATH,
+        TRANSCRIPTIONS_PATH,
+    };
+
+    let named = response
+        .extensions()
+        .get::<InferenceOperation>()
+        .map(|operation| operation.0);
+    let operation = named.or(match route {
         CHAT_PATH => Some("chat"),
         STREAM_PATH | crate::transport::native_stream::PATH => Some("chat_stream"),
         EMBEDDINGS_PATH => Some("embeddings"),
@@ -869,28 +887,19 @@ async fn track(request: Request, next: Next) -> Response {
         TRANSCRIPTIONS_PATH => Some("transcription"),
         SPEECH_PATH => Some("speech"),
         crate::transport::realtime::REALTIME_PATH => Some("realtime"),
-        // A route that serves several operations names the one it served.
-        _ => response
-            .extensions()
-            .get::<crate::metrics::InferenceOperation>()
-            .map(|operation| operation.0),
+        _ => None,
+    })?;
+    // A realtime session that opened (D-039) succeeded too.
+    let opened = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let outcome = match response.extensions().get::<ProblemCode>() {
+        Some(ProblemCode(code)) => *code,
+        None if response.status().is_success() && operation == "chat_stream" => return None,
+        None if response.status().is_success() => "ok",
+        None if opened => "ok",
+        // A rejection the handler never saw, such as an oversized body.
+        None => "rejected",
     };
-    if let Some(operation) = operation {
-        let outcome = match response.extensions().get::<ProblemCode>() {
-            Some(ProblemCode(code)) => Some(*code),
-            // A started stream counts its own outcome when it ends.
-            None if response.status().is_success() && operation == "chat_stream" => None,
-            None if response.status().is_success() => Some("ok"),
-            // A realtime session that opened (D-039).
-            None if response.status() == StatusCode::SWITCHING_PROTOCOLS => Some("ok"),
-            // A rejection the handler never saw, such as an oversized body.
-            None => Some("rejected"),
-        };
-        if let Some(outcome) = outcome {
-            registry.inc(&INFERENCE_REQUESTS, &[operation, outcome]);
-        }
-    }
-    response
+    Some((operation, outcome))
 }
 
 async fn healthz(State(_state): State<AppState>) -> impl IntoResponse {
@@ -2173,6 +2182,44 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_openai_stream_on_the_chat_route_is_counted_once_by_its_stream() {
+        use crate::metrics::{InferenceOperation, ProblemCode};
+        use crate::transport::inference::CHAT_PATH;
+        let response = |status: StatusCode, operation: Option<&'static str>| {
+            let mut response = Response::new(axum::body::Body::empty());
+            *response.status_mut() = status;
+            if let Some(operation) = operation {
+                response
+                    .extensions_mut()
+                    .insert(InferenceOperation(operation));
+            }
+            response
+        };
+        // A non-streamed chat counts here.
+        assert_eq!(
+            inference_count(CHAT_PATH, &response(StatusCode::OK, None)),
+            Some(("chat", "ok"))
+        );
+        // A started OpenAI-format stream counts nothing here: its stream
+        // counts it as chat_stream when it ends.
+        assert_eq!(
+            inference_count(CHAT_PATH, &response(StatusCode::OK, Some("chat_stream"))),
+            None
+        );
+        // A stream refused before it started counts its problem.
+        let mut refused = response(StatusCode::TOO_MANY_REQUESTS, Some("chat_stream"));
+        refused.extensions_mut().insert(ProblemCode("rate_limited"));
+        assert_eq!(
+            inference_count(CHAT_PATH, &refused),
+            Some(("chat_stream", "rate_limited"))
+        );
+        assert_eq!(
+            inference_count("/healthz", &response(StatusCode::OK, None)),
+            None
+        );
+    }
     use axum::body::Body;
     use http_body_util::BodyExt;
     use sqlx::postgres::PgPoolOptions;

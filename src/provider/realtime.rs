@@ -83,12 +83,12 @@ fn tls() -> Result<Arc<rustls::ClientConfig>, ProviderError> {
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .ok()
-            .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .ok()
+                .map(|builder| {
+                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+                })
         })
         .clone()
         .ok_or_else(internal)

@@ -1,6 +1,6 @@
 {
   "name": "@gateway/docs",
-  "version": "2026.12.12",
+  "version": "2026.12.13",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,7 +17,7 @@
     "@axe-core/playwright": "4.14.1",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "vitepress": "1.6.4"
   },
   "overrides": {

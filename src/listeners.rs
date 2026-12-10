@@ -217,7 +217,7 @@ pub struct CertificateFiles {
 
 impl CertificateFiles {
     pub fn load(cert_file: &Path, key_file: &Path) -> Result<Arc<Self>, ListenerError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::crypto_provider());
         let key = certified_key(&provider, cert_file, key_file)?;
         Ok(Arc::new(Self {
             cert_file: cert_file.to_owned(),

@@ -21,7 +21,7 @@ use axum::{
 use gateway::{
     domain::{
         auth::AuthCrypto,
-        identity::{ApiKeyId, ApiKeyScope, MembershipRole},
+        identity::{ApiKeyId, ApiKeyIdempotency, ApiKeyScope, MembershipRole},
         keys::ApiKeyPepper,
     },
     persistence::{AdminStore, AuthStore, IdentityStore},
@@ -2349,4 +2349,220 @@ async fn lists_filter_disabled_accounts_and_unusable_keys() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "invalid_query");
+}
+
+/// D-048: a key's `idempotency` is set when it is created (default
+/// `required`), shown on create, get, list and replay, recorded in the audit
+/// snapshot, part of the admin idempotency fingerprint only when it is not the
+/// default, copied on rotation, and read by bearer verification.
+#[tokio::test]
+async fn key_idempotency_is_set_at_creation_shown_everywhere_and_copied_on_rotation() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let pool = connect_test_pool(&database_url).await;
+    apply_migrations(&pool).await;
+    let harness = Harness::new(pool.clone());
+    let org = harness.create_org("idem-setting").await;
+    let owner = harness.create_user(org, "owner").await;
+    harness
+        .add_org_membership(org, owner, MembershipRole::Owner)
+        .await;
+    backfill_admin_role_bindings(&pool).await;
+    let session = harness.session(owner).await;
+    let create = |key: &str, body: Value| {
+        request(
+            "POST",
+            &uri_service_accounts(org.0),
+            Some(&session),
+            Some(key),
+            None,
+            Some(body),
+        )
+    };
+    let (status, body, _) = send(&harness.router, create("sa", json!({ "name": "sdk-bot" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let account = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+    let create_key = |key: &str, body: Value| {
+        request(
+            "POST",
+            &uri_keys(org.0, account),
+            Some(&session),
+            Some(key),
+            None,
+            Some(body),
+        )
+    };
+
+    // Without the field a key is `required`, as before.
+    let (status, body, _) = send(
+        &harness.router,
+        create_key("plain", json!({ "scopes": ["Inference"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["metadata"]["idempotency"], "required");
+    let plain_bearer = body["secret"].as_str().unwrap().to_owned();
+    // Naming the default replays the same request: it is not in the
+    // fingerprint.
+    let (status, body, _) = send(
+        &harness.router,
+        create_key(
+            "plain",
+            json!({ "scopes": ["Inference"], "idempotency": "required" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replay"], true);
+    assert_eq!(body["metadata"]["idempotency"], "required");
+    // `generated` is a different request under the same admin key.
+    let (status, body, _) = send(
+        &harness.router,
+        create_key(
+            "plain",
+            json!({ "scopes": ["Inference"], "idempotency": "generated" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // An unknown value is refused.
+    let (status, body, _) = send(
+        &harness.router,
+        create_key(
+            "bad",
+            json!({ "scopes": ["Inference"], "idempotency": "auto" }),
+        ),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {body}");
+
+    let (status, body, _) = send(
+        &harness.router,
+        create_key(
+            "sdk",
+            json!({ "scopes": ["Inference"], "idempotency": "generated" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["metadata"]["idempotency"], "generated");
+    let key = Uuid::parse_str(body["metadata"]["id"].as_str().unwrap()).unwrap();
+    let bearer = body["secret"].as_str().unwrap().to_owned();
+    let (status, body, _) = send(
+        &harness.router,
+        create_key(
+            "sdk",
+            json!({ "scopes": ["Inference"], "idempotency": "generated" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replay"], true);
+    assert_eq!(body["metadata"]["idempotency"], "generated");
+
+    let (status, body, _) = send(
+        &harness.router,
+        request(
+            "GET",
+            &uri_key(org.0, account, key),
+            Some(&session),
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["idempotency"], "generated");
+    let (status, body, _) = send(
+        &harness.router,
+        request(
+            "GET",
+            &uri_keys(org.0, account),
+            Some(&session),
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Vec<(String, String)> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item["idempotency"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(listed.len(), 2, "{body}");
+    assert!(listed.contains(&(key.to_string(), "generated".to_owned())));
+    assert!(listed.iter().any(|(_, setting)| setting == "required"));
+
+    // The audit snapshot records the setting.
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT after_metadata->>'idempotency' FROM gateway.audit_event
+         WHERE organization_id = $1 AND entity_id = $2 AND action = 'api_key.created'",
+    )
+    .bind(org.0)
+    .bind(key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded.as_deref(), Some("generated"));
+
+    // Rotation copies the predecessor's setting.
+    let (status, body, _) = send(
+        &harness.router,
+        request(
+            "POST",
+            &uri_rotate(org.0, account, key),
+            Some(&session),
+            Some("rotate-sdk"),
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["metadata"]["idempotency"], "generated");
+    let successor_bearer = body["secret"].as_str().unwrap().to_owned();
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT after_metadata->>'idempotency' FROM gateway.audit_event
+         WHERE organization_id = $1 AND entity_id = $2 AND action = 'api_key.rotated'",
+    )
+    .bind(org.0)
+    .bind(Uuid::parse_str(body["metadata"]["id"].as_str().unwrap()).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded.as_deref(), Some("generated"));
+
+    // Verification carries each key's setting onto its identity.
+    for (bearer, expected) in [
+        (&plain_bearer, ApiKeyIdempotency::Required),
+        (&bearer, ApiKeyIdempotency::Generated),
+        (&successor_bearer, ApiKeyIdempotency::Generated),
+    ] {
+        let identity = harness
+            .identity
+            .verify_bearer_key(bearer, ApiKeyScope::Inference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.idempotency, expected);
+    }
+
+    // The store's own rotation copies it too.
+    let rotated = harness
+        .identity
+        .rotate_api_key(org, ApiKeyId(key), owner)
+        .await
+        .unwrap();
+    assert_eq!(rotated.idempotency, ApiKeyIdempotency::Generated);
 }

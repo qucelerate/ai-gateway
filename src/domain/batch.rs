@@ -536,6 +536,13 @@ fn parse_line(raw: &str, number: u32, endpoint: BatchEndpoint) -> Result<ParsedL
                     "body is not a chat completion request",
                 )
             })?;
+            if body.stream == Some(true) {
+                return Err(LineError::line(
+                    number,
+                    "invalid_body",
+                    "a batch line cannot stream: leave out stream",
+                ));
+            }
             let (alias, request) = public_request::chat_request(body).map_err(|error| {
                 let message = match error {
                     public_request::RequestBoundError::ChatToolsInvalid(detail)

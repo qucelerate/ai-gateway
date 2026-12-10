@@ -3,7 +3,7 @@
   "info": {
     "title": "Gateway admin webhooks API",
     "version": "1.0.0",
-    "description": "Webhook endpoints receive the organization's outbox events (`inference.finalized`, `reconciliation.opened`, `reconciliation.updated`, `reconciliation.resolved`, `usage_export.failing`, `notification.created`). `reconciliation.updated` reports that an open item opened by expiry recovery (`expired-after-claim`) took the reason of a finalization that arrived later; `data` is `{item_id, reservation_id, previous_reason, reason, updated_at}` and the item stays open. `usage_export.failing` reports that the organization's usage export has failed to write for an hour; `data` is `{export_id, kind, failing_since, last_error, queued_records}` (see `openapi/admin-usage-export-v1.json`), and it is sent once until a write succeeds or the destination changes. `notification.created` reports a notification newly raised in the organization (a condition opened, or an event recorded; a condition raised again while open is not sent again); `data` is `NotificationCreated`. It carries the notification's text, which names the resources it is about (a team, a service account, a webhook host), and is sent whatever permission a member would need to see it in the console (`required_permission`). Authenticated with a session cookie or an agent token (`Authorization: Bearer gwa_\u2026`), which acts only in its agent's organization.\n\nDelivery: each event is POSTed as JSON `{id, type, organization_id, occurred_at, data}` and signed per Standard Webhooks: headers `webhook-id` (the event id), `webhook-timestamp` (Unix seconds) and `webhook-signature` (`v1,` followed by the base64 HMAC-SHA256 of `{webhook-id}.{webhook-timestamp}.{body}`, keyed with the base64-decoded part of the `whsec_` secret). Any 2xx response acknowledges the delivery. Other responses, timeouts and connection failures are retried with exponential backoff from 5 seconds up to 1 hour; after 24 attempts the delivery is parked until an operator redelivers it. Delivery is at least once and not ordered, so receivers deduplicate by `webhook-id`. Redirects are not followed, and connections are made only to public addresses."
+    "description": "Webhook endpoints receive the organization's outbox events (`inference.finalized`, `reconciliation.opened`, `reconciliation.updated`, `reconciliation.resolved`, `usage_export.failing`, `notification.created`, `end_user.revoked`). `reconciliation.updated` reports that an open item opened by expiry recovery (`expired-after-claim`) took the reason of a finalization that arrived later; `data` is `{item_id, reservation_id, previous_reason, reason, updated_at}` and the item stays open. `usage_export.failing` reports that the organization's usage export has failed to write for an hour; `data` is `{export_id, kind, failing_since, last_error, queued_records}` (see `openapi/admin-usage-export-v1.json`), and it is sent once until a write succeeds or the destination changes. `notification.created` reports a notification newly raised in the organization (a condition opened, or an event recorded; a condition raised again while open is not sent again); `data` is `NotificationCreated`. It carries the notification's text, which names the resources it is about (a team, a service account, a webhook host), and is sent whatever permission a member would need to see it in the console (`required_permission`). `end_user.revoked` reports that an app's end user was revoked for good (D-046), sent once by the request that revoked them; `data` is `EndUserRevoked`, which carries the app's ID for the user and its reason. Authenticated with a session cookie or an agent token (`Authorization: Bearer gwa_\u2026`), which acts only in its agent's organization.\n\nDelivery: each event is POSTed as JSON `{id, type, organization_id, occurred_at, data}` and signed per Standard Webhooks: headers `webhook-id` (the event id), `webhook-timestamp` (Unix seconds) and `webhook-signature` (`v1,` followed by the base64 HMAC-SHA256 of `{webhook-id}.{webhook-timestamp}.{body}`, keyed with the base64-decoded part of the `whsec_` secret). Any 2xx response acknowledges the delivery. Other responses, timeouts and connection failures are retried with exponential backoff from 5 seconds up to 1 hour; after 24 attempts the delivery is parked until an operator redelivers it. Delivery is at least once and not ordered, so receivers deduplicate by `webhook-id`. Redirects are not followed, and connections are made only to public addresses."
   },
   "security": [
     {
@@ -950,7 +950,8 @@
           "reconciliation.updated",
           "reconciliation.resolved",
           "usage_export.failing",
-          "notification.created"
+          "notification.created",
+          "end_user.revoked"
         ]
       },
       "WebhookEndpointInput": {
@@ -1305,6 +1306,45 @@
             "description": "The permission a member needs to see it in the console."
           },
           "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "EndUserRevoked": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "`data` of an `end_user.revoked` event.",
+        "required": [
+          "service_account_id",
+          "end_user_id",
+          "end_user",
+          "reason",
+          "revoked_at"
+        ],
+        "properties": {
+          "service_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The app's service account."
+          },
+          "end_user_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The gateway's ID for the end user."
+          },
+          "end_user": {
+            "type": "string",
+            "description": "The app's ID for the end user, as it sends it."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app's reason; null for a revocation through the deprecated `PUT \u2026 {\"revoked\": true}`."
+          },
+          "revoked_at": {
             "type": "string",
             "format": "date-time"
           }

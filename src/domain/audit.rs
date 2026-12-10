@@ -12,8 +12,8 @@ use std::{fmt, str::FromStr};
 use super::{
     admin::AdminRole,
     identity::{
-        ApiKeyId, ApiKeyScope, MembershipRole, OrganizationId, ServiceAccountId, TeamId,
-        UserAccountId,
+        ApiKeyId, ApiKeyIdempotency, ApiKeyScope, MembershipRole, OrganizationId, ServiceAccountId,
+        TeamId, UserAccountId,
     },
     inference::CorrelationId,
 };
@@ -388,6 +388,10 @@ pub struct AuditSnapshot {
     pub expires_at: Option<DateTime<Utc>>,
     pub public_prefix: Option<PublicKeyPrefix>,
     pub version: Option<u64>,
+    /// An API key's `idempotency` setting (D-048). Written only when set, so
+    /// every other snapshot keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<ApiKeyIdempotency>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

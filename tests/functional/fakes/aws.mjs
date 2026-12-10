@@ -106,13 +106,32 @@ function eventFrame(eventType, payload) {
   return Buffer.concat([message, messageCrc]);
 }
 
-/** ConverseStream: the same answer as converse, a word per delta. */
+/**
+ * ConverseStream: the same answer as converse, a word per delta. A request
+ * that offers tools and has no tool result yet is answered with a call to
+ * the first tool, its input in fragments; once a result comes back, the
+ * answer repeats it (specs/openai-sdk.spec.ts).
+ */
 function converseStream(response, model, body) {
   const request = JSON.parse(body);
-  const prompt = request.messages?.at(-1)?.content?.map(block => block.text ?? '').join('') ?? '';
-  const words = `fake ${model} heard: ${prompt}`.split(/(?<= )/);
+  const last = request.messages?.at(-1)?.content ?? [];
+  const result = last.find(block => block.toolResult)?.toolResult;
+  const tool = request.toolConfig?.tools?.[0]?.toolSpec?.name;
+  const prompt = result
+    ? `tool result ${result.content?.map(block => block.text ?? JSON.stringify(block.json)).join('')}`
+    : last.map(block => block.text ?? '').join('');
   response.writeHead(200, { 'content-type': 'application/vnd.amazon.eventstream', 'x-amzn-requestid': `fake-${requests.length}` });
   response.write(eventFrame('messageStart', { role: 'assistant' }));
+  if (tool && !result) {
+    response.write(eventFrame('contentBlockStart', { contentBlockIndex: 0, start: { toolUse: { toolUseId: 'tooluse_fake1', name: tool } } }));
+    for (const input of ['{"city":', '"Paris"}']) {
+      response.write(eventFrame('contentBlockDelta', { contentBlockIndex: 0, delta: { toolUse: { input } } }));
+    }
+    response.write(eventFrame('contentBlockStop', { contentBlockIndex: 0 }));
+    response.write(eventFrame('messageStop', { stopReason: 'tool_use' }));
+    return response.end(eventFrame('metadata', { usage: { inputTokens: 12, outputTokens: 7, totalTokens: 19 }, metrics: { latencyMs: 1 } }));
+  }
+  const words = `fake ${model} heard: ${prompt}`.split(/(?<= )/);
   for (const text of words) {
     response.write(eventFrame('contentBlockDelta', { contentBlockIndex: 0, delta: { text } }));
   }

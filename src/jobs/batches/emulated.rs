@@ -246,6 +246,8 @@ impl BatchRunner {
                 let usage = response.usage().map(|u| u.usage());
                 let body = serde_json::to_value(ChatBodyResponse {
                     id,
+                    object: "chat.completion",
+                    created: chrono::Utc::now().timestamp(),
                     model: alias.to_owned(),
                     choices: response.choices().iter().map(choice_response).collect(),
                     usage: response.usage().map(|u| usage_response(u.usage())),

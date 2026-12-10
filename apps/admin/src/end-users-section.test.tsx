@@ -29,6 +29,7 @@ const user = (id: string, plan: string | null): EndUser => ({
   allowance_minor: 5 * DOLLAR, allowance_spent_minor: 2 * DOLLAR, allowance_reserved_minor: 0,
   allowance_remaining_minor: 3 * DOLLAR, credit_balance_minor: 0, spent_minor: 2 * DOLLAR + DOLLAR / 4, spent_currency: 'USD', version: 0,
   created_at: '2026-11-02T00:00:00Z', updated_at: '2026-11-02T00:00:00Z',
+  revoked_at: null, revoked_reason: null,
 });
 
 describe('end users of a service account', () => {
@@ -75,6 +76,15 @@ describe('end users of a service account', () => {
         const added = { ...user(decodeURIComponent(userPath[1]), JSON.parse(String(init!.body)).plan), version: 1 };
         users.push(added);
         return json(added, 201, { etag: '"v1"' });
+      }
+      const revokePath = path.match(/\/end-users\/([^/]+)\/revocation$/);
+      if (revokePath && method === 'POST') {
+        const id = decodeURIComponent(revokePath[1]);
+        const reason = JSON.parse(String(init!.body)).reason;
+        users = users.map(item => (item.id === id
+          ? { ...item, revoked_at: '2026-11-20T00:00:00Z', revoked_reason: reason, version: item.version + 1 }
+          : item));
+        return json(users.find(item => item.id === id), 201, { etag: '"v1"' });
       }
       const grantPath = path.match(/\/end-users\/([^/]+)\/credit-grants$/);
       if (grantPath && method === 'POST') {
@@ -232,6 +242,32 @@ describe('end users of a service account', () => {
     const plansTable = container.querySelector('[aria-label="End-user plans"]')!;
     expect(plansTable.textContent).toContain('$2.50 every 30 days');
     expect(plansTable.textContent).toContain('60 requests/min, 100,000 tokens/min, 4 in flight');
+  });
+
+  it('revokes a user with a reason after a warning, and marks them revoked', async () => {
+    settings = { service_account_id: SA, requirement: 'optional', currency: 'USD', default_plan: 'free', version: 1, created_at: 'x', updated_at: 'x' };
+    users = [user('user/42', null), user('other', null)];
+    await render();
+    const revokeButtons = () => Array.from(document.querySelectorAll('button')).filter(node => node.textContent === 'Revoke');
+    expect(revokeButtons()).toHaveLength(2);
+    await act(async () => { revokeButtons()[0].click(); });
+    expect(document.body.textContent).toContain('This cannot be undone.');
+    // A reason is required.
+    const submit = () => revokeButtons()[revokeButtons().length - 1];
+    expect(submit().disabled).toBe(true);
+    setInput('end-user-revoke-reason', 'account_deleted');
+    expect(submit().disabled).toBe(false);
+    await act(async () => { submit().click(); });
+    await settle();
+    const [post] = writes('POST');
+    expect(post[0]).toContain('/end-users/user%2F42/revocation');
+    expect(JSON.parse(String(post[1].body))).toEqual({ reason: 'account_deleted' });
+    const usersTable = container.querySelector('[aria-label="End users"]')!;
+    const rows = Array.from(usersTable.querySelectorAll('.data-row')).filter(row => row.textContent?.includes('user/42'));
+    expect(rows[0].textContent).toContain('Revoked');
+    // A revoked user can no longer be revoked or moved to another plan.
+    expect(revokeButtons()).toHaveLength(1);
+    expect(rows[0].textContent).not.toContain('Change plan');
   });
 
   it('sends a plain plan as monthly with no limits', async () => {

@@ -2344,6 +2344,7 @@ mod tests {
             api_key_id: None,
             scopes: vec![ApiKeyScope::Inference],
             end_user: None,
+            idempotency: Default::default(),
         };
         let accounting_store = AccountingStore::new(pool.clone());
         let now = chrono::Utc::now();

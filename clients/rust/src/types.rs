@@ -477,7 +477,7 @@ pub struct ChatRequest {
     /// 0 to 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    /// 1 to 4096.
+    /// 1 to 1048576.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Functions the model may call. A model alias that cannot take tools

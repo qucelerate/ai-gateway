@@ -2,7 +2,9 @@
   "name": "gateway-functional-tests",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.22.2" },
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "scripts": {
     "test": "playwright test --project stack",
     "typecheck": "tsc --noEmit"
@@ -11,6 +13,7 @@
     "@playwright/test": "1.64.0",
     "@types/node": "^22.0.0",
     "@types/pg": "8.23.1",
+    "openai": "6.49.0",
     "pg": "8.23.1",
     "typescript": "7.0.2"
   }

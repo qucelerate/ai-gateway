@@ -21,8 +21,10 @@ const IDENTITY_FOUNDATION_RELATIONS: &[&str] = &[
 pub(crate) const RENUMBERED_MIGRATIONS: &[(i64, i64)] = &[(23, 26), (24, 27)];
 /// Session advisory lock serializing whole migration runs. sqlx takes its own
 /// lock only inside `Migrator::run`, after the baseline and repair steps here
-/// have already touched `_sqlx_migrations`.
-const MIGRATION_LOCK_KEY: i64 = 0x6761_7465_7761_7900; // "gateway\0"
+/// have already touched `_sqlx_migrations`. Public for tests that change a
+/// table's triggers while other tests run migrations: the run's grants
+/// update the same catalog rows (`tuple concurrently updated` otherwise).
+pub const MIGRATION_LOCK_KEY: i64 = 0x6761_7465_7761_7900; // "gateway\0"
 /// How often a process waiting for another's migration run tries the lock.
 const MIGRATION_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// A migration on a busy table sets a short `lock_timeout` (0150 to 0156),
@@ -72,6 +74,10 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
 /// Functions that take locks on its behalf: rate-limit admission locks the
 /// organization and its policies, which needs the right to update them.
 pub(crate) const DATA_PLANE_FUNCTIONS: &[&str] = &[
+    // Internal forward-only inspection/fencing. Enrollment and table writes
+    // remain owner-only; these functions never assert historical nonadmission.
+    "inspect_native_admission(UUID, UUID, TEXT)",
+    "close_future_native_admission(UUID, UUID, TEXT)",
     "lock_end_user_admission_setting(UUID)",
     "end_user_admission_version(UUID, UUID)",
     "lock_rate_limit_policies(UUID, UUID, UUID)",
@@ -87,6 +93,8 @@ pub(crate) const DATA_PLANE_FUNCTIONS: &[&str] = &[
     "lock_rate_limit_counters(UUID, UUID, UUID, UUID)",
     "use_rate_limit_lease(UUID, INTEGER, UUID, UUID, UUID, UUID)",
     "lock_rate_limit_tokens_covered(UUID, UUID, UUID, UUID)",
+    // A response-cache write's locks, in the admin writers' order (0184).
+    "lock_semantic_cache_write(UUID)",
 ];
 /// What it writes (and reads): accounting, traces, what its traffic shows
 /// about model availability, the outbox, and its own instance row.

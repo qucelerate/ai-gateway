@@ -17,6 +17,58 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.13] - 2026-12-10
+
+### Added
+
+- OpenAI-format streaming: `stream: true` on
+  `/api/inference/v1/chat/completions` streams OpenAI's
+  `chat.completion.chunk` events, with tool call fragments, the model's
+  `reasoning_content` where an OpenAI-compatible server streams it, a usage
+  chunk on `stream_options.include_usage`, and `data: [DONE]`, over the same
+  accounting, limits, traces and failover as the native stream (D-049).
+- The chat request takes `max_completion_tokens` in place of `max_tokens`,
+  and `stream_options`; the non-streamed answer carries `object` and
+  `created`.
+- A new quickstart, "OpenAI SDK and coding agents", with an opencode
+  provider and plugin, and a section on turning tools on for self-hosted and
+  other OpenAI-compatible models.
+- API keys that generate a missing `Idempotency-Key` (`idempotency:
+  generated`), so OpenAI SDKs and the coding agents built on them work
+  without sending the header. Existing keys keep requiring it (D-048).
+- `POST …/end-users/{end_user}/revocation` revokes an app's end user for
+  good with the app's reason, sends the `end_user.revoked` webhook event and
+  ends the user's response-cache entries in the same commit. A trigger keeps
+  a revocation and its reason from ever changing. The console's End users
+  table gains a *Revoke* action and a *Revoked* marker; `gwctl end-users
+  revoke` and the `revoke_end_user` MCP tool do the same (D-046).
+- An alias with no batch route of its own batches on its chat or embeddings
+  route's deployments that have a batch capability and a batch price.
+- A metrics reference page in the documentation: every Prometheus metric,
+  its labels, and alerts worth starting from.
+
+### Changed
+
+- `max_tokens` may be up to 1,048,576 (it was 4,096). It stays a ceiling,
+  lowered to the deployment's output limit and to what the budget covers.
+- A request body that cannot be read names the field in the problem's
+  `detail` (an unknown `top_k`, say) instead of only "request body
+  invalid".
+- `tools_unsupported` for a model whose deployments are not set to take
+  tools says where an administrator turns Tool calling on.
+- The deprecated `PUT …/end-users/{end_user}` with `revoked: true` revokes
+  as the new endpoint does; prefer the `POST`.
+
+### Security
+
+- rustls 0.23.46 -> 0.23.48. Its *ring* provider is now deprecated for
+  lacking post-quantum key exchange; the gateway keeps *ring* for now.
+
+### Internal
+
+- Database foundation for forward-only native admission closure
+  (migrations 0186-0188): no scope is enrolled and no endpoint is added.
+
 ## [2026.12.12] - 2026-12-09
 
 ### Added

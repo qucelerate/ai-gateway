@@ -703,6 +703,7 @@ async fn admin_key_create_uses_pregenerated_id_and_version_one() {
             service_account.id,
             &[ApiKeyScope::Inference],
             None,
+            gateway::ApiKeyIdempotency::Required,
             None,
             key_id,
         )

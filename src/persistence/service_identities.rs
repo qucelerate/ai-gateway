@@ -17,7 +17,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::domain::identity::{
-    ApiKeyId, ApiKeyScope, CreatedApiKey, OrganizationId, ServiceAccountId, TeamId, UserAccountId,
+    ApiKeyId, ApiKeyIdempotency, ApiKeyScope, CreatedApiKey, OrganizationId, ServiceAccountId,
+    TeamId, UserAccountId,
 };
 use crate::domain::keys::KeyError;
 use crate::persistence::{IdentityError, IdentityStore};
@@ -104,7 +105,8 @@ impl ServiceAccountRecord {
 }
 
 /// Public, secret-free API-key projection. Only the prefix, scopes, expiry,
-/// lifecycle state, last-used time, and version are exposed; never the digest.
+/// idempotency setting, lifecycle state, last-used time, and version are
+/// exposed; never the digest.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ApiKeyRecord {
     pub id: ApiKeyId,
@@ -120,6 +122,8 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub version: u64,
+    /// Whether the key generates a missing `Idempotency-Key` (D-048).
+    pub idempotency: ApiKeyIdempotency,
 }
 
 impl ApiKeyRecord {
@@ -459,7 +463,7 @@ impl ServiceIdentityStore {
         let rows = sqlx::query_as::<_, ApiKeyViewRow>(
             "SELECT k.id, k.organization_id, k.service_account_id, k.successor_of,
                     k.public_prefix, k.scopes, k.status, k.expires_at, k.revoked_at,
-                    k.disabled_at, k.last_used_at, k.created_at, v.version
+                    k.disabled_at, k.last_used_at, k.created_at, v.version, k.idempotency
              FROM gateway.api_key k
              JOIN gateway.admin_resource_version v
                ON v.organization_id = k.organization_id
@@ -502,7 +506,7 @@ impl ServiceIdentityStore {
         let row = sqlx::query_as::<_, ApiKeyViewRow>(
             "SELECT k.id, k.organization_id, k.service_account_id, k.successor_of,
                     k.public_prefix, k.scopes, k.status, k.expires_at, k.revoked_at,
-                    k.disabled_at, k.last_used_at, k.created_at, v.version
+                    k.disabled_at, k.last_used_at, k.created_at, v.version, k.idempotency
              FROM gateway.api_key k
              JOIN gateway.admin_resource_version v
                ON v.organization_id = k.organization_id
@@ -554,6 +558,7 @@ impl ServiceIdentityStore {
         service_account_id: ServiceAccountId,
         scopes: &[ApiKeyScope],
         expires_at: Option<DateTime<Utc>>,
+        idempotency: ApiKeyIdempotency,
         predecessor_id: Option<ApiKeyId>,
         key_id: ApiKeyId,
     ) -> Result<CreatedApiKey, ServiceIdentityStoreError> {
@@ -565,6 +570,7 @@ impl ServiceIdentityStore {
                 service_account_id,
                 scopes,
                 expires_at,
+                idempotency,
                 predecessor_id,
                 key_id,
             )
@@ -640,6 +646,7 @@ struct ApiKeyViewRow {
     last_used_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     version: i64,
+    idempotency: String,
 }
 
 impl From<ApiKeyViewRow> for ApiKeyRecord {
@@ -662,6 +669,7 @@ impl From<ApiKeyViewRow> for ApiKeyRecord {
             last_used_at: row.last_used_at,
             created_at: row.created_at,
             version: row.version as u64,
+            idempotency: row.idempotency.parse().unwrap_or_default(),
         }
     }
 }

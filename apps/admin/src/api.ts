@@ -1133,6 +1133,10 @@ export type EndUser = {
   version: number;
   created_at: string;
   updated_at: string;
+  /** When the app revoked the user (D-046), for good; null while active. */
+  revoked_at: string | null;
+  /** The app's reason; null while active or for a revocation made by `PUT`. */
+  revoked_reason: string | null;
 };
 export type CreditGrant = {
   id: string;
@@ -1220,7 +1224,7 @@ export type UsageExport = UsageExportInput & {
 
 // Webhooks (openapi/admin-webhooks-v1.json). Signing secrets are returned
 // only by create and rotate, once; never listed.
-export const webhookEventTypes = ['inference.finalized', 'reconciliation.opened', 'reconciliation.updated', 'reconciliation.resolved', 'usage_export.failing', 'notification.created'] as const;
+export const webhookEventTypes = ['inference.finalized', 'reconciliation.opened', 'reconciliation.updated', 'reconciliation.resolved', 'usage_export.failing', 'notification.created', 'end_user.revoked'] as const;
 export type WebhookEventType = (typeof webhookEventTypes)[number];
 export type WebhookEndpoint = {
   id: string;
@@ -2560,6 +2564,12 @@ export const api = {
       body: JSON.stringify({ plan }),
       idempotencyKey,
       ifMatch: '*',
+    }),
+  /** Revokes the user for good (D-046): 201 now, 200 when already revoked; both return the user. */
+  revokeEndUser: (organizationId: string, serviceAccountId: string, endUser: string, reason: string) =>
+    adminRequest<EndUser>(`${endUserBase(organizationId, serviceAccountId)}/end-users/${encodeURIComponent(endUser)}/revocation`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
     }),
   listCreditGrants: async (organizationId: string, serviceAccountId: string, endUser: string) =>
     (await adminRequest<{ data: CreditGrant[] }>(`${endUserBase(organizationId, serviceAccountId)}/end-users/${encodeURIComponent(endUser)}/credit-grants`)).data.data,

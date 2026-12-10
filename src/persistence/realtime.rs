@@ -142,6 +142,10 @@ impl RealtimeSecretStore {
                     .filter_map(|value| value.parse().ok())
                     .collect(),
                 end_user: row.end_user,
+                // A realtime session keys its own reservations and never
+                // reads an `Idempotency-Key`, so the minting key's setting
+                // (D-048) has nothing to apply to.
+                idempotency: Default::default(),
             },
             alias: row.alias,
         }))

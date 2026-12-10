@@ -420,7 +420,7 @@ pub async fn create_batch(
         },
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };

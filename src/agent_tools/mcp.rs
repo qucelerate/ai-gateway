@@ -340,6 +340,11 @@ const TOOLS: &[Tool] = &[
                 Kind::String,
                 "RFC 3339 time; never expires when absent.",
             ),
+            optional(
+                "idempotency",
+                Kind::String,
+                "required (default) or generated: generated makes a missing Idempotency-Key, so OpenAI SDKs work unchanged but each retry is a new, charged request. Fixed for the key's life; rotation copies it.",
+            ),
         ],
     },
     Tool {
@@ -488,6 +493,24 @@ const TOOLS: &[Tool] = &[
             ),
             required("end_user", Kind::String, "The app's ID for the user."),
             required("plan", Kind::String, "Plan name, or default."),
+        ],
+    },
+    Tool {
+        name: "revoke_end_user",
+        description: "Revokes an end user for good: from now on every request naming them is refused with 403 end_user_revoked, and their cached answers end. Never undone. Their plan, spend, credits and records are kept, and reversals of their grants still work. An ID never seen is created revoked; revoking again returns the user unchanged.",
+        words: &["end-users", "revoke", "{service_account_id}", "{end_user}"],
+        params: &[
+            required(
+                "service_account_id",
+                Kind::String,
+                "The app's service account.",
+            ),
+            required("end_user", Kind::String, "The app's ID for the user."),
+            required(
+                "reason",
+                Kind::String,
+                "The app's reason, 1 to 255 characters (for example account_deleted).",
+            ),
         ],
     },
     Tool {
@@ -1518,6 +1541,12 @@ mod tests {
             json!(["Inference", "CatalogRead"])
         );
         assert_eq!(call.organization.as_deref(), Some("o"));
+        let call = planned(
+            "create_api_key",
+            json!({ "service_account_id": "sa", "scopes": ["inference"], "idempotency": "generated" }),
+        )
+        .unwrap();
+        assert_eq!(call.body.unwrap()["idempotency"], "generated");
 
         let call = planned(
             "set_connection",

@@ -554,6 +554,7 @@ mod validating_stream_tests {
             choice_index,
             content_delta: Some("content".to_owned()),
             refusal_delta: None,
+            reasoning_delta: None,
             annotations: Vec::new(),
         })
     }

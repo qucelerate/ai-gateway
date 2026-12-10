@@ -109,6 +109,9 @@ pub struct ApiKeyMetadata {
     pub revoked_at: Option<DateTime<Utc>>,
     pub disabled_at: Option<DateTime<Utc>>,
     pub status: String,
+    /// Whether the key generates a missing `Idempotency-Key` (D-048).
+    #[serde(default)]
+    pub idempotency: ApiKeyIdempotency,
 }
 
 /// Serialized in PascalCase (`CatalogRead`); requests may also spell a scope
@@ -156,6 +159,45 @@ impl FromStr for ApiKeyScope {
     }
 }
 
+/// What an inference request authenticated by the key does without an
+/// `Idempotency-Key` (D-048). `Required` refuses it with 400
+/// `idempotency_key_required`; `Generated` serves it under a key of its own,
+/// `auto-<uuid>`, so each such request (and each SDK retry of it) is a new
+/// request. A key the client sends is honored either way. Set when a key is
+/// created, copied on rotation, never changed in place.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyIdempotency {
+    #[default]
+    Required,
+    Generated,
+}
+
+impl ApiKeyIdempotency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Generated => "generated",
+        }
+    }
+
+    pub fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
+impl FromStr for ApiKeyIdempotency {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "required" => Ok(Self::Required),
+            "generated" => Ok(Self::Generated),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct CreatedApiKey {
     pub id: ApiKeyId,
@@ -166,6 +208,7 @@ pub struct CreatedApiKey {
     pub bearer: String,
     pub scopes: Vec<ApiKeyScope>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub idempotency: ApiKeyIdempotency,
 }
 
 impl std::fmt::Debug for CreatedApiKey {
@@ -179,6 +222,7 @@ impl std::fmt::Debug for CreatedApiKey {
             .field("bearer", &"REDACTED")
             .field("scopes", &self.scopes)
             .field("expires_at", &self.expires_at)
+            .field("idempotency", &self.idempotency)
             .finish()
     }
 }
@@ -198,6 +242,10 @@ pub struct VerifiedIdentity {
     /// `Gateway-End-User` header or the body's `user`; set by the transport
     /// after the key is verified.
     pub end_user: Option<String>,
+    /// Whether an inference request without an `Idempotency-Key` gets one
+    /// generated (D-048): the presented key's setting, `Required` for every
+    /// identity built without a key.
+    pub idempotency: ApiKeyIdempotency,
 }
 
 #[cfg(test)]
@@ -232,6 +280,27 @@ mod tests {
     }
 
     #[test]
+    fn idempotency_defaults_to_required_and_reads_lowercase() {
+        assert_eq!(ApiKeyIdempotency::default(), ApiKeyIdempotency::Required);
+        assert_eq!(
+            serde_json::to_string(&ApiKeyIdempotency::Generated).unwrap(),
+            r#""generated""#
+        );
+        assert_eq!(
+            serde_json::from_str::<ApiKeyIdempotency>(r#""required""#).unwrap(),
+            ApiKeyIdempotency::Required
+        );
+        assert!(serde_json::from_str::<ApiKeyIdempotency>(r#""Generated""#).is_err());
+        assert_eq!(
+            "generated".parse::<ApiKeyIdempotency>(),
+            Ok(ApiKeyIdempotency::Generated)
+        );
+        assert!("auto".parse::<ApiKeyIdempotency>().is_err());
+        assert_eq!(ApiKeyIdempotency::Generated.as_str(), "generated");
+        assert!(ApiKeyIdempotency::Required.is_required());
+    }
+
+    #[test]
     fn created_key_debug_redacts_bearer() {
         let key = CreatedApiKey {
             id: ApiKeyId::new(),
@@ -241,6 +310,7 @@ mod tests {
             bearer: "gw_plaintext-bearer".to_owned(),
             scopes: vec![ApiKeyScope::Inference],
             expires_at: None,
+            idempotency: ApiKeyIdempotency::Required,
         };
         let rendered = format!("{key:?}");
         assert!(!rendered.contains("gw_plaintext-bearer"));

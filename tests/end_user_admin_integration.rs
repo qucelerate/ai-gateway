@@ -1138,6 +1138,7 @@ async fn revocation_is_irreversible_versioned_and_preserves_credit_records() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Without `revoked: true`, a write to a revoked user is refused.
     let (status, later, _) = h
         .send(
             Method::PUT,
@@ -1147,7 +1148,9 @@ async fn revocation_is_irreversible_versioned_and_preserves_credit_records() {
             Some(&json!({"plan":"pro","revoked":false})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(status, StatusCode::CONFLICT, "{later}");
+    assert_eq!(later["code"], "end_user_revoked");
+    let (_, later, _) = h.get(&path, &owner).await;
     assert_eq!(later["revoked_at"], revoked["revoked_at"]);
     assert_eq!(later["credit_balance_minor"], 60);
     let reversal = format!(
@@ -1201,7 +1204,9 @@ async fn unseen_revoked_user_is_a_scoped_tombstone_before_registration() {
             Some(&json!({"plan":null})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CONFLICT, "{actual}");
+    assert_eq!(actual["code"], "end_user_revoked");
+    let (_, actual, _) = h.get(&path, &owner).await;
     assert_eq!(actual["revoked_at"], revoked["revoked_at"]);
     let other = h.app(org, owner_id).await;
     let (status, active, _) = h
@@ -1215,4 +1220,619 @@ async fn unseen_revoked_user_is_a_scoped_tombstone_before_registration() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(active["revoked_at"], Value::Null);
+}
+
+/// A live response-cache entry in `partition`, written as the cache writes
+/// one (its content is opaque bytes here).
+async fn cache_entry(
+    pool: &PgPool,
+    org: OrganizationId,
+    account: ServiceAccountId,
+    partition: &str,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO gateway.semantic_cache_entry
+             (id, organization_id, alias, release_id, partition, exact_key, prefix_key,
+              sealed_content, key_id, sealed_key, content_bytes, service_account_id,
+              source_request_id, expires_at)
+         VALUES ($1, $2, 'chat', $3, $4, $5, $5, '\\x01', 'k', '\\x02', 1, $6, $3,
+                 CURRENT_TIMESTAMP + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(org.0)
+    .bind(Uuid::new_v4())
+    .bind(partition)
+    .bind(vec![7_u8; 32])
+    .bind(account.0)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Whether the entry is live; and its deletion reason and whether its
+/// content is gone.
+async fn cache_state(pool: &PgPool, id: Uuid) -> (Option<String>, bool) {
+    sqlx::query_as(
+        "SELECT deleted_reason, sealed_content IS NULL AND sealed_key IS NULL
+         FROM gateway.semantic_cache_entry WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn revoked_events(pool: &PgPool, org: OrganizationId) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM gateway.outbox_event
+         WHERE organization_id = $1 AND event_type = 'end_user.revoked'
+         ORDER BY sequence",
+    )
+    .bind(org.0)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn revocation_endpoint_is_final_idempotent_and_ends_the_users_cache() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revocation-post").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    for (path, key, body) in [
+        (
+            "/end-user-settings",
+            "post-settings",
+            json!({"currency":"USD"}),
+        ),
+        (
+            "/end-user-plans/pro",
+            "post-plan-pro",
+            json!({"allowance_minor":1000}),
+        ),
+        (
+            "/end-user-plans/max",
+            "post-plan-max",
+            json!({"allowance_minor":5000}),
+        ),
+        ("/end-users/alice", "post-alice", json!({"plan":"pro"})),
+        ("/end-users/bob", "post-bob", json!({"plan":"pro"})),
+    ] {
+        let (status, body, _) = h
+            .send(
+                Method::PUT,
+                &uri(org, app, path),
+                Some(&owner),
+                &write(key),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {body}");
+    }
+    let (status, grant, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/alice/credit-grants"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reference":"post-order-1","amount_minor":60})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let alice_partition = gateway::domain::semantic_cache::end_user_partition(app, "alice");
+    let alice_entry = cache_entry(&h.pool, org, app, &alice_partition).await;
+    let bob_entry = cache_entry(
+        &h.pool,
+        org,
+        app,
+        &gateway::domain::semantic_cache::end_user_partition(app, "bob"),
+    )
+    .await;
+    let shared_entry = cache_entry(&h.pool, org, app, &format!("sa:{}", app.0)).await;
+
+    // Revoked now: 201, plan, grants and balance kept.
+    let revocation = uri(org, app, "/end-users/alice/revocation");
+    let (status, revoked, headers) = h
+        .send(
+            Method::POST,
+            &revocation,
+            Some(&owner),
+            &[],
+            Some(&json!({"reason":"account_deleted"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{revoked}");
+    assert!(revoked["revoked_at"].is_string());
+    assert_eq!(revoked["revoked_reason"], "account_deleted");
+    assert_eq!(revoked["plan"], "pro");
+    assert_eq!(revoked["credit_balance_minor"], 60);
+    assert!(headers.contains_key("etag"));
+    let (by, reason): (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT revoked_by, revoked_reason FROM gateway.end_user
+         WHERE service_account_id = $1 AND external_id = 'alice'",
+    )
+    .bind(app.0)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(by, Some(owner_id.0));
+    assert_eq!(reason.as_deref(), Some("account_deleted"));
+
+    // Only alice's own entries end, cleared, in that commit.
+    assert_eq!(
+        cache_state(&h.pool, alice_entry).await,
+        (Some("end_user_revoked".to_owned()), true)
+    );
+    assert_eq!(cache_state(&h.pool, bob_entry).await, (None, false));
+    assert_eq!(cache_state(&h.pool, shared_entry).await, (None, false));
+
+    // Repeats are 200 with the record as it stands and the first reason:
+    // the derived key with another reason, an explicit key, a bad reason.
+    for (headers, body) in [
+        (vec![], json!({"reason":"banned"})),
+        (vec![], json!({"reason":"account_deleted"})),
+        (
+            vec![("idempotency-key", "post-explicit")],
+            json!({"reason":"other"}),
+        ),
+        (vec![], json!({"reason":""})),
+        (vec![], json!({"reason":"x".repeat(300)})),
+    ] {
+        let (status, again, _) = h
+            .send(
+                Method::POST,
+                &revocation,
+                Some(&owner),
+                &headers,
+                Some(&body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}: {again}");
+        assert_eq!(again["revoked_at"], revoked["revoked_at"]);
+        assert_eq!(again["revoked_reason"], "account_deleted");
+        assert_eq!(again["version"], revoked["version"]);
+    }
+
+    // The event went out once, carrying the IDs, reason and time.
+    let events = revoked_events(&h.pool, org).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["service_account_id"], json!(app.0));
+    assert_eq!(events[0]["end_user"], "alice");
+    assert!(events[0]["end_user_id"].is_string());
+    assert_eq!(events[0]["reason"], "account_deleted");
+    assert_eq!(
+        events[0]["revoked_at"]
+            .as_str()
+            .map(|at| at.parse::<chrono::DateTime<chrono::Utc>>().unwrap()),
+        revoked["revoked_at"]
+            .as_str()
+            .map(|at| at.parse::<chrono::DateTime<chrono::Utc>>().unwrap()),
+    );
+    assert_eq!(
+        audit_actions(&h.pool, org)
+            .await
+            .iter()
+            .filter(|action| *action == "end_user.revoke")
+            .count(),
+        1
+    );
+
+    // New grants and plan changes are refused; the grant already made is
+    // still returned, the deprecated revoking PUT with the plan as it is is
+    // a no-op, and reversals still work.
+    let (status, refused, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/alice/credit-grants"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reference":"post-order-2","amount_minor":10})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "end_user_revoked");
+    let (status, same, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/alice/credit-grants"),
+            Some(&owner),
+            &[("idempotency-key", "post-order-1-again")],
+            Some(&json!({"reference":"post-order-1","amount_minor":60})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["id"], grant["id"]);
+    let alice = uri(org, app, "/end-users/alice");
+    for (key, body) in [
+        ("post-alice-max", json!({"plan":"max"})),
+        ("post-alice-default", json!({"plan":null})),
+        ("post-alice-unknown", json!({"plan":"nope"})),
+        (
+            "post-alice-max-revoked",
+            json!({"plan":"max","revoked":true}),
+        ),
+        (
+            "post-alice-null-revoked",
+            json!({"plan":null,"revoked":true}),
+        ),
+    ] {
+        let (status, refused, _) = h
+            .send(Method::PUT, &alice, Some(&owner), &write(key), Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}: {refused}");
+        assert_eq!(refused["code"], "end_user_revoked");
+    }
+    for (key, body) in [
+        (
+            "post-alice-same-revoked",
+            json!({"plan":"pro","revoked":true}),
+        ),
+        ("post-alice-kept-revoked", json!({"revoked":true})),
+    ] {
+        let (status, same, _) = h
+            .send(Method::PUT, &alice, Some(&owner), &write(key), Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}: {same}");
+        assert_eq!(same["revoked_at"], revoked["revoked_at"]);
+        assert_eq!(same["plan"], "pro");
+    }
+    let (status, reversed, _) = h
+        .send(
+            Method::POST,
+            &uri(
+                org,
+                app,
+                &format!(
+                    "/end-users/alice/credit-grants/{}/reversals",
+                    grant["id"].as_str().unwrap()
+                ),
+            ),
+            Some(&owner),
+            &[],
+            Some(&json!({"reference":"post-refund","amount_minor":25,"reason":"refund"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{reversed}");
+    let (_, alice_now, _) = h.get(&alice, &owner).await;
+    assert_eq!(alice_now["credit_balance_minor"], 35);
+    assert_eq!(alice_now["revoked_reason"], "account_deleted");
+    assert_eq!(revoked_events(&h.pool, org).await.len(), 1);
+
+    // The trigger keeps the revocation, whoever writes the row.
+    for statement in [
+        "UPDATE gateway.end_user SET revoked_at = NULL WHERE service_account_id = $1 AND external_id = 'alice'",
+        "UPDATE gateway.end_user SET revoked_at = revoked_at + interval '1 second' WHERE service_account_id = $1 AND external_id = 'alice'",
+        "UPDATE gateway.end_user SET revoked_reason = 'changed' WHERE service_account_id = $1 AND external_id = 'alice'",
+        "UPDATE gateway.end_user SET revoked_by = NULL WHERE service_account_id = $1 AND external_id = 'alice'",
+    ] {
+        let error = sqlx::query(statement)
+            .bind(app.0)
+            .execute(&h.pool)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("end_user_revoked"),
+            "{statement}: {error}"
+        );
+    }
+    // A reason or actor never goes on a user who is not revoked.
+    assert!(
+        sqlx::query(
+            "UPDATE gateway.end_user SET revoked_reason = 'x'
+             WHERE service_account_id = $1 AND external_id = 'bob'",
+        )
+        .bind(app.0)
+        .execute(&h.pool)
+        .await
+        .is_err()
+    );
+
+    // An ID never seen is created revoked, with 201.
+    let (status, ghost, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/never%20seen/revocation"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reason":"banned"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{ghost}");
+    assert_eq!(ghost["id"], "never seen");
+    assert_eq!(ghost["plan"], Value::Null);
+    assert_eq!(ghost["revoked_reason"], "banned");
+    let (status, listed, _) = h.get(&uri(org, app, "/end-users"), &owner).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked_ids: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|user| user["revoked_at"].is_string())
+        .map(|user| user["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(revoked_ids, ["alice", "never seen"]);
+    assert_eq!(revoked_events(&h.pool, org).await.len(), 2);
+
+    // A bad reason for a user not revoked is refused, and changes nothing.
+    let (status, bad, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/bob/revocation"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reason":"  "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    assert_eq!(bad["code"], "invalid_end_user_revocation");
+
+    // `end_user_write` is needed: a reader may not revoke.
+    let reader_id = h.user(org, None, "auditor").await;
+    let reader = h.session(reader_id).await;
+    let (status, _, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/bob/revocation"),
+            Some(&reader),
+            &[],
+            Some(&json!({"reason":"nope"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, bob, _) = h.get(&uri(org, app, "/end-users/bob"), &owner).await;
+    assert_eq!(bob["revoked_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn deprecated_put_revocation_keeps_the_plan_when_it_is_left_out() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revocation-put").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    for (path, key, body) in [
+        (
+            "/end-user-settings",
+            "put-settings",
+            json!({"currency":"USD","default_plan":null}),
+        ),
+        (
+            "/end-user-plans/pro",
+            "put-plan-pro",
+            json!({"allowance_minor":1000}),
+        ),
+        ("/end-users/dave", "put-dave", json!({"plan":"pro"})),
+    ] {
+        let (status, body, _) = h
+            .send(
+                Method::PUT,
+                &uri(org, app, path),
+                Some(&owner),
+                &write(key),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{path}: {body}");
+    }
+    let dave_entry = cache_entry(
+        &h.pool,
+        org,
+        app,
+        &gateway::domain::semantic_cache::end_user_partition(app, "dave"),
+    )
+    .await;
+    let dave = uri(org, app, "/end-users/dave");
+    let (status, revoked, _) = h
+        .send(
+            Method::PUT,
+            &dave,
+            Some(&owner),
+            &write("put-dave-revoke"),
+            Some(&json!({"revoked":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["plan"], "pro");
+    assert_eq!(revoked["effective_plan"], "pro");
+    assert!(revoked["revoked_at"].is_string());
+    assert_eq!(revoked["revoked_reason"], Value::Null);
+    // It revokes as the POST does: cache, event, audit.
+    assert_eq!(
+        cache_state(&h.pool, dave_entry).await,
+        (Some("end_user_revoked".to_owned()), true)
+    );
+    let events = revoked_events(&h.pool, org).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], Value::Null);
+    assert!(
+        audit_actions(&h.pool, org)
+            .await
+            .contains(&"end_user.revoke".to_owned())
+    );
+    // A retry with the same key replays; the POST then answers 200.
+    let (status, replay, _) = h
+        .send(
+            Method::PUT,
+            &dave,
+            Some(&owner),
+            &write("put-dave-revoke"),
+            Some(&json!({"revoked":true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["revoked_at"], revoked["revoked_at"]);
+    // `plan: null` would clear the plan where leaving it out keeps it: with
+    // the same key that is a different request, not a replay.
+    let (status, conflict, _) = h
+        .send(
+            Method::PUT,
+            &dave,
+            Some(&owner),
+            &write("put-dave-revoke"),
+            Some(&json!({"revoked":true,"plan":null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_conflict");
+    let (status, posted, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/dave/revocation"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reason":"account_deleted"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["revoked_reason"], Value::Null);
+    assert_eq!(revoked_events(&h.pool, org).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_cache_write_waits_behind_an_admin_write_without_deadlocking() {
+    use gateway::persistence::semantic_cache::{NewEntry, SemanticCacheStore};
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revocation-lock-order").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let app = h.app(org, owner_id).await;
+    sqlx::query(
+        "INSERT INTO gateway.organization_cache_policy (organization_id, id, enabled, aliases)
+         VALUES ($1, $2, true, '[{\"alias\":\"chat\"}]')",
+    )
+    .bind(org.0)
+    .bind(Uuid::new_v4())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // An admin write (a revocation, a cache-policy change) locks the
+    // organization row first, and the cache-write lock exclusively after.
+    let mut admin = h.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM gateway.organization WHERE id = $1 FOR UPDATE")
+        .bind(org.0)
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    // A cache write starts meanwhile, and must wait without holding the
+    // cache-write lock.
+    let store = SemanticCacheStore::new(h.pool.clone());
+    let entry = NewEntry {
+        id: Uuid::new_v4(),
+        organization_id: org,
+        alias: "chat".into(),
+        release_id: Uuid::new_v4(),
+        partition: gateway::domain::semantic_cache::end_user_partition(app, "gina"),
+        exact_key: [3; 32],
+        prefix_key: [4; 32],
+        embedding: None,
+        sealed_content: vec![1],
+        key_id: "k".into(),
+        sealed_key: vec![2],
+        content_bytes: 1,
+        service_account_id: Some(app.0),
+        end_user: Some("gina".to_owned()),
+        source_request_id: Uuid::new_v4(),
+        ttl_seconds: 60,
+    };
+    let writer = tokio::spawn(async move { store.insert(&entry).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !writer.is_finished(),
+        "the write waits behind the admin write"
+    );
+    // Before 0184 the writer held the lock shared here, waiting on the
+    // organization row, and PostgreSQL aborted one of the two.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('semantic_cache:' || $1::text, 0))")
+        .bind(org.0)
+        .execute(&mut *admin)
+        .await
+        .expect("the admin write takes the cache-write lock");
+    admin.commit().await.unwrap();
+    assert!(
+        writer.await.unwrap().unwrap(),
+        "the write goes through after it"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_write_for_a_revoked_end_user_is_skipped() {
+    use gateway::persistence::semantic_cache::{NewEntry, SemanticCacheStore};
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let h = Harness::new(&database_url).await;
+    let org = h.org("revocation-cache").await;
+    let owner_id = h.user(org, None, "organization_owner").await;
+    let owner = h.session(owner_id).await;
+    let app = h.app(org, owner_id).await;
+    sqlx::query(
+        "INSERT INTO gateway.organization_cache_policy (organization_id, id, enabled, aliases)
+         VALUES ($1, $2, true, '[{\"alias\":\"chat\"}]')",
+    )
+    .bind(org.0)
+    .bind(Uuid::new_v4())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (status, body, _) = h
+        .send(
+            Method::POST,
+            &uri(org, app, "/end-users/erin/revocation"),
+            Some(&owner),
+            &[],
+            Some(&json!({"reason":"account_deleted"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let store = SemanticCacheStore::new(h.pool.clone());
+    let entry = |end_user: &str| NewEntry {
+        id: Uuid::new_v4(),
+        organization_id: org,
+        alias: "chat".into(),
+        release_id: Uuid::new_v4(),
+        partition: gateway::domain::semantic_cache::end_user_partition(app, end_user),
+        exact_key: [1; 32],
+        prefix_key: [2; 32],
+        embedding: None,
+        sealed_content: vec![1],
+        key_id: "k".into(),
+        sealed_key: vec![2],
+        content_bytes: 1,
+        service_account_id: Some(app.0),
+        end_user: Some(end_user.to_owned()),
+        source_request_id: Uuid::new_v4(),
+        ttl_seconds: 60,
+    };
+    // An answer finished after the revocation is not kept; another user's is.
+    assert!(!store.insert(&entry("erin")).await.unwrap());
+    assert!(store.insert(&entry("frank")).await.unwrap());
+    let erin: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.semantic_cache_entry WHERE organization_id = $1 AND partition = $2",
+    )
+    .bind(org.0)
+    .bind(gateway::domain::semantic_cache::end_user_partition(app, "erin"))
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(erin, 0);
 }

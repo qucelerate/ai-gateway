@@ -1062,6 +1062,7 @@ mod tests {
             api_key_id: None,
             scopes: vec![],
             end_user: None,
+            idempotency: Default::default(),
         };
         assert_eq!(
             QuotaScope::from_identity(&i).unwrap().service_account_id,

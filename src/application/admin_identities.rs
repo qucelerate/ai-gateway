@@ -808,6 +808,7 @@ impl ServiceIdentityService {
                         service_account_id,
                         &request.scopes,
                         request.expires_at,
+                        request.idempotency,
                         None,
                         key_id,
                     )
@@ -826,6 +827,7 @@ impl ServiceIdentityService {
                             expires_at: created.expires_at,
                             public_prefix: Some(prefix),
                             version: Some(next.get()),
+                            idempotency: Some(created.idempotency),
                             ..Default::default()
                         }),
                         Some(IdempotencyResultMetadata {
@@ -848,6 +850,7 @@ impl ServiceIdentityService {
                     revoked_at: None,
                     disabled_at: None,
                     status: "active".into(),
+                    idempotency: created.idempotency,
                 };
                 Ok(ApiKeyOperationResponse::created(metadata, created.bearer))
             }
@@ -855,9 +858,9 @@ impl ServiceIdentityService {
     }
 
     /// Non-revoking rotation: a successor key is created for the same service
-    /// account with the predecessor's scopes/expiry, and the predecessor is
-    /// left active. Revocation remains an explicit, separate operation so an
-    /// in-flight consumer is never interrupted.
+    /// account with the predecessor's scopes/expiry/idempotency setting, and
+    /// the predecessor is left active. Revocation remains an explicit,
+    /// separate operation so an in-flight consumer is never interrupted.
     pub async fn rotate_api_key(
         &self,
         actor: UserAccountId,
@@ -946,6 +949,9 @@ impl ServiceIdentityService {
                         service_account_id,
                         &predecessor.scopes,
                         predecessor.expires_at,
+                        // A successor serves the same clients, so it keeps
+                        // the predecessor's setting (D-048).
+                        predecessor.idempotency,
                         Some(key_id),
                         successor_id,
                     )
@@ -964,6 +970,7 @@ impl ServiceIdentityService {
                             expires_at: created.expires_at,
                             public_prefix: Some(prefix),
                             version: Some(next.get()),
+                            idempotency: Some(created.idempotency),
                             ..Default::default()
                         }),
                         Some(IdempotencyResultMetadata {
@@ -986,6 +993,7 @@ impl ServiceIdentityService {
                     revoked_at: None,
                     disabled_at: None,
                     status: "active".into(),
+                    idempotency: created.idempotency,
                 };
                 Ok(ApiKeyOperationResponse::created(metadata, created.bearer))
             }
@@ -1169,6 +1177,7 @@ impl ServiceIdentityService {
             revoked_at: record.revoked_at,
             disabled_at: record.disabled_at,
             status: record.status,
+            idempotency: record.idempotency,
         })
     }
 
@@ -1519,6 +1528,39 @@ mod tests {
         assert!(
             serde_json::from_str::<ApiKeyMutationRequest>(
                 r#"{"scopes":["Inference"],"secret":"leak"}"#
+            )
+            .is_err()
+        );
+    }
+
+    /// The admin idempotency fingerprint covers the serialized request: a
+    /// request without `idempotency` (or with the default) must serialize
+    /// exactly as it did before the field existed, so earlier replays keep
+    /// their digests; `generated` must change it.
+    #[test]
+    fn key_mutation_fingerprint_names_idempotency_only_when_generated() {
+        use crate::domain::identity::ApiKeyIdempotency;
+        let legacy = serde_json::json!({ "scopes": ["Inference"], "expires_at": null });
+        let parsed: ApiKeyMutationRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.idempotency, ApiKeyIdempotency::Required);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+        let explicit: ApiKeyMutationRequest = serde_json::from_str(
+            r#"{"scopes":["Inference"],"expires_at":null,"idempotency":"required"}"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&explicit).unwrap(), legacy);
+        let generated: ApiKeyMutationRequest = serde_json::from_str(
+            r#"{"scopes":["Inference"],"expires_at":null,"idempotency":"generated"}"#,
+        )
+        .unwrap();
+        assert_eq!(generated.idempotency, ApiKeyIdempotency::Generated);
+        assert_eq!(
+            serde_json::to_value(&generated).unwrap()["idempotency"],
+            "generated"
+        );
+        assert!(
+            serde_json::from_str::<ApiKeyMutationRequest>(
+                r#"{"scopes":["Inference"],"idempotency":"auto"}"#
             )
             .is_err()
         );

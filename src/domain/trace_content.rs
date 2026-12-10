@@ -1043,6 +1043,7 @@ mod tests {
                 choice_index: 0,
                 content_delta: Some("hello".into()),
                 refusal_delta: None,
+                reasoning_delta: None,
                 annotations: Vec::new(),
             }),
             ChatStreamEvent::ToolCallDelta(ToolCallDelta {
@@ -1056,6 +1057,7 @@ mod tests {
                 choice_index: 0,
                 content_delta: Some(" world".into()),
                 refusal_delta: None,
+                reasoning_delta: None,
                 annotations: Vec::new(),
             }),
             ChatStreamEvent::ChoiceFinished(

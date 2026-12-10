@@ -74,6 +74,8 @@ pub enum DeletedReason {
     Invalidated,
     MarkedWrong,
     Policy,
+    /// The end user the entry was scoped to was revoked (D-046).
+    EndUserRevoked,
 }
 
 impl DeletedReason {
@@ -83,6 +85,7 @@ impl DeletedReason {
             Self::Invalidated => "invalidated",
             Self::MarkedWrong => "marked_wrong",
             Self::Policy => "policy",
+            Self::EndUserRevoked => "end_user_revoked",
         }
     }
 }
@@ -103,6 +106,9 @@ pub struct NewEntry {
     pub sealed_key: Vec<u8>,
     pub content_bytes: usize,
     pub service_account_id: Option<Uuid>,
+    /// The app's ID for the end user an end-user-scoped entry is for; `None`
+    /// for an entry shared more widely.
+    pub end_user: Option<String>,
     pub source_request_id: Uuid,
     pub ttl_seconds: u32,
 }
@@ -300,6 +306,37 @@ impl SemanticCacheStore {
         Ok(result.rows_affected())
     }
 
+    /// Ends the live entries of one end user's partition (D-046), clearing
+    /// their answers, in the transaction that revokes the user. Holds the
+    /// write lock exclusively, as [`Self::invalidate`] does: a write in
+    /// flight commits first and is ended here, and a later one sees the
+    /// revocation and skips (see [`Self::insert`]). Returns how many ended.
+    pub async fn end_partition(
+        conn: &mut PgConnection,
+        organization_id: OrganizationId,
+        partition: &str,
+        actor: Option<UserAccountId>,
+    ) -> Result<u64, sqlx::Error> {
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT pg_advisory_xact_lock({WRITE_LOCK})"
+        )))
+        .bind(organization_id.0)
+        .execute(&mut *conn)
+        .await?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE gateway.semantic_cache_entry
+             SET deleted_at = CURRENT_TIMESTAMP, deleted_reason = $3, deleted_by = $4, {CLEAR}
+             WHERE organization_id = $1 AND partition = $2 AND deleted_at IS NULL"
+        )))
+        .bind(organization_id.0)
+        .bind(partition)
+        .bind(DeletedReason::EndUserRevoked.as_str())
+        .bind(actor.map(|actor| actor.0))
+        .execute(&mut *conn)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Marks one entry wrong. `None` when the organization has no such
     /// entry; `Some(false)` when it had already ended.
     pub async fn mark_wrong(
@@ -416,19 +453,29 @@ impl SemanticCacheStore {
     /// exclusively to end entries) either waits for this write and then ends
     /// it, or commits first and this write sees it: no entry outlives the
     /// change that ended its alias. An advisory lock, not `FOR SHARE`,
-    /// because the data plane role may not lock the policy row.
+    /// because the data plane role may not lock the policy row. The
+    /// organization row's key-share lock, which the insert needs for its
+    /// foreign key, is taken before it, as the exclusive holders take theirs,
+    /// so the two never wait on each other.
+    ///
+    /// An end-user-scoped entry is not written once its end user is revoked
+    /// (D-046): a request admitted before the revocation can finish after it,
+    /// and its answer must not be kept. The revocation takes the same lock
+    /// exclusively, so it either waits for this write and ends the entry, or
+    /// commits first and this statement sees `revoked_at`.
     pub async fn insert(&self, entry: &NewEntry) -> Result<bool, sqlx::Error> {
         let (embedding_alias, embedding) = match &entry.embedding {
             Some((alias, vector)) => (Some(alias.as_str()), Some(vector.as_slice())),
             None => (None, None),
         };
         let mut transaction = self.pool.begin().await?;
-        sqlx::query(AssertSqlSafe(format!(
-            "SELECT pg_advisory_xact_lock_shared({WRITE_LOCK})"
-        )))
-        .bind(entry.organization_id.0)
-        .execute(&mut *transaction)
-        .await?;
+        // The organization row first, then the write lock shared: the order
+        // of the admin writes that end entries, which lock the row before
+        // taking the write lock exclusively (0184).
+        sqlx::query("SELECT gateway.lock_semantic_cache_write($1)")
+            .bind(entry.organization_id.0)
+            .execute(&mut *transaction)
+            .await?;
         let inserted = sqlx::query(
             "INSERT INTO gateway.semantic_cache_entry
                  (id, organization_id, alias, release_id, partition, exact_key, prefix_key,
@@ -439,7 +486,11 @@ impl SemanticCacheStore {
              WHERE EXISTS (
                  SELECT 1 FROM gateway.organization_cache_policy p
                  WHERE p.organization_id = $2 AND p.enabled
-                   AND p.aliases @> jsonb_build_array(jsonb_build_object('alias', $3::text)))",
+                   AND p.aliases @> jsonb_build_array(jsonb_build_object('alias', $3::text)))
+               AND ($17::text IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM gateway.end_user u
+                 WHERE u.service_account_id = $14 AND u.external_id = $17
+                   AND u.revoked_at IS NOT NULL))",
         )
         .bind(entry.id)
         .bind(entry.organization_id.0)
@@ -457,6 +508,7 @@ impl SemanticCacheStore {
         .bind(entry.service_account_id)
         .bind(entry.source_request_id)
         .bind(f64::from(entry.ttl_seconds))
+        .bind(entry.end_user.as_deref())
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;

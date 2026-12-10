@@ -2298,6 +2298,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
                 api_key_id: None,
                 scopes: vec![ApiKeyScope::Mcp],
                 end_user: None,
+                idempotency: Default::default(),
             },
             unsent,
             "alpha",
@@ -2353,6 +2354,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         api_key_id: None,
         scopes: vec![ApiKeyScope::Mcp],
         end_user: None,
+        idempotency: Default::default(),
     };
     let price = gateway::domain::mcp_policy::CallPrice {
         currency: "USD".into(),
@@ -2400,6 +2402,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         api_key_id: None,
         scopes: vec![ApiKeyScope::Mcp],
         end_user: Some("eu-user".into()),
+        idempotency: Default::default(),
     };
     let unpriced = gateway::domain::mcp_policy::CallPrice {
         currency: gateway::domain::mcp_policy::UNPRICED_CURRENCY.into(),

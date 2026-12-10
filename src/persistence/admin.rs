@@ -1763,7 +1763,10 @@ fn permission_can_create(
             matches!(permission, AdminPermission::BudgetWrite) && operation == "end_user_plan.set"
         }
         AuditTargetResource::EndUser => {
-            matches!(permission, AdminPermission::EndUserWrite) && operation == "end_user.set"
+            // A revocation (D-046) may name a user never seen, or one only
+            // requests have seen, and creates their version as a set does.
+            matches!(permission, AdminPermission::EndUserWrite)
+                && matches!(operation, "end_user.set" | "end_user.revoke")
         }
         AuditTargetResource::EndUserCreditGrant => {
             matches!(permission, AdminPermission::EndUserWrite)

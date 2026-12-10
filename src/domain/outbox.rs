@@ -2,9 +2,11 @@
 //!
 //! Every event is a fixed-shape record, built from identifiers, amounts and
 //! closed vocabularies. None can carry inference content or provider
-//! credentials. Only `notification.created` carries text: the gateway's own
-//! notification text, which names the resources it is about (a team, a
-//! service account, a webhook host) as members see it in the console. Consumers receive
+//! credentials. Only `notification.created` and `end_user.revoked` carry
+//! text: the gateway's own notification text, which names the resources it
+//! is about (a team, a service account, a webhook host) as members see it in
+//! the console; and the app's own ID for a revoked end user and the reason
+//! the app gave. Consumers receive
 //! each event at least once and deduplicate by event id.
 
 use chrono::{DateTime, Utc};
@@ -29,6 +31,8 @@ pub enum OutboxEventType {
     UsageExportFailing,
     #[serde(rename = "notification.created")]
     NotificationCreated,
+    #[serde(rename = "end_user.revoked")]
+    EndUserRevoked,
 }
 
 impl OutboxEventType {
@@ -40,6 +44,7 @@ impl OutboxEventType {
             Self::ReconciliationResolved => "reconciliation.resolved",
             Self::UsageExportFailing => "usage_export.failing",
             Self::NotificationCreated => "notification.created",
+            Self::EndUserRevoked => "end_user.revoked",
         }
     }
 
@@ -51,6 +56,7 @@ impl OutboxEventType {
             "reconciliation.resolved" => Some(Self::ReconciliationResolved),
             "usage_export.failing" => Some(Self::UsageExportFailing),
             "notification.created" => Some(Self::NotificationCreated),
+            "end_user.revoked" => Some(Self::EndUserRevoked),
             _ => None,
         }
     }
@@ -66,6 +72,7 @@ pub enum OutboxPayload {
     ReconciliationResolved(ReconciliationResolved),
     UsageExportFailing(UsageExportFailing),
     NotificationCreated(NotificationCreated),
+    EndUserRevoked(EndUserRevoked),
 }
 
 impl OutboxPayload {
@@ -77,6 +84,7 @@ impl OutboxPayload {
             Self::ReconciliationResolved(_) => OutboxEventType::ReconciliationResolved,
             Self::UsageExportFailing(_) => OutboxEventType::UsageExportFailing,
             Self::NotificationCreated(_) => OutboxEventType::NotificationCreated,
+            Self::EndUserRevoked(_) => OutboxEventType::EndUserRevoked,
         }
     }
 
@@ -103,6 +111,9 @@ impl OutboxPayload {
             }
             OutboxEventType::NotificationCreated => {
                 Self::NotificationCreated(serde_json::from_value(payload)?)
+            }
+            OutboxEventType::EndUserRevoked => {
+                Self::EndUserRevoked(serde_json::from_value(payload)?)
             }
         })
     }
@@ -162,4 +173,20 @@ pub struct ReconciliationResolved {
     pub resolved_amount_minor: Option<i64>,
     pub resolved_by: Option<UserAccountId>,
     pub resolved_at: DateTime<Utc>,
+}
+
+/// An app's end user was revoked (D-046): from this commit no new request
+/// naming them is admitted. Sent once, by the request that revoked them.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndUserRevoked {
+    pub service_account_id: ServiceAccountId,
+    /// The gateway's ID for the end user.
+    pub end_user_id: Uuid,
+    /// The app's ID for the end user, as it sends it.
+    pub end_user: String,
+    /// The app's reason; `null` for a revocation through the deprecated
+    /// `PUT … {"revoked": true}`.
+    pub reason: Option<String>,
+    pub revoked_at: DateTime<Utc>,
 }

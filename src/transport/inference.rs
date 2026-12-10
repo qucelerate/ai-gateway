@@ -23,7 +23,7 @@ use crate::{
     AppState,
     application::inference::{AccountedEventStream, CacheStatus, InferenceFacadeError},
     domain::{
-        identity::{ApiKeyScope, VerifiedIdentity},
+        identity::{ApiKeyIdempotency, ApiKeyScope, VerifiedIdentity},
         inference::{ChatRequest, ChatStreamEvent, CorrelationId, EmbeddingRequest, ProviderError},
         rate_limit::RateLimitKind,
     },
@@ -125,7 +125,53 @@ mod tests {
             .unwrap()
         };
         let chat_request = crate::domain::public_request::chat_request;
-        assert!(chat_request(body("chat-default", r#","max_tokens":4097"#)).is_err());
+        assert!(chat_request(body("chat-default", r#","max_tokens":1048577"#)).is_err());
+        assert!(chat_request(body("chat-default", r#","max_tokens":0"#)).is_err());
+        // Coding agents ask for far more than 4096; the deployment's own
+        // limit and the budget lower it (D-049).
+        assert_eq!(
+            chat_request(body("chat-default", r#","max_tokens":32000"#))
+                .unwrap()
+                .1
+                .max_tokens,
+            Some(32000)
+        );
+        // OpenAI's newer name is read as max_tokens; both is refused.
+        assert_eq!(
+            chat_request(body("chat-default", r#","max_completion_tokens":32000"#))
+                .unwrap()
+                .1
+                .max_tokens,
+            Some(32000)
+        );
+        assert_eq!(
+            chat_request(body(
+                "chat-default",
+                r#","max_tokens":10,"max_completion_tokens":10"#
+            ))
+            .map(|_| ()),
+            Err(RequestBoundError::MaxTokensInvalid)
+        );
+        // What OpenAI clients send with a stream is read, not refused.
+        let streamed = body(
+            "chat-default",
+            r#","stream":true,"stream_options":{"include_usage":true}"#,
+        );
+        assert_eq!(streamed.stream, Some(true));
+        assert_eq!(
+            streamed
+                .stream_options
+                .as_ref()
+                .and_then(|o| o.include_usage),
+            Some(true)
+        );
+        assert!(chat_request(streamed).is_ok());
+        assert!(
+            serde_json::from_str::<ChatBody>(
+                r#"{"model":"m","messages":[],"stream_options":{"unknown":1}}"#
+            )
+            .is_err()
+        );
         assert_eq!(
             chat_request(body("catalog-alias", "")).unwrap().0,
             "catalog-alias"
@@ -143,6 +189,55 @@ mod tests {
                 crate::application::inference::PublicOperation::Embeddings,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unreadable_body_names_the_field() {
+        let detail = body_error_detail(
+            "Failed to deserialize the JSON body into the target type: top_p: unknown field `top_p`, expected one of `model`, `messages` at line 1 column 52",
+        );
+        assert_eq!(
+            detail,
+            "request body invalid: top_p: unknown field `top_p`, expected one of `model`, `messages`"
+        );
+        let long = body_error_detail(&"x".repeat(1000));
+        assert!(long.chars().count() < 340);
+        assert!(long.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_body_answers_with_the_field_in_detail() {
+        use axum::{Router, routing::post};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        async fn handler(
+            body: Result<JsonExtractor<ChatBody>, axum::extract::rejection::JsonRejection>,
+        ) -> Response {
+            match body {
+                Ok(_) => StatusCode::OK.into_response(),
+                Err(rejection) => body_rejection(rejection, CHAT_PATH, "id"),
+            }
+        }
+        let app = Router::new().route("/", post(handler));
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0.9}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "request_body_unprocessable");
+        assert!(
+            body["detail"].as_str().unwrap().contains("`top_p`"),
+            "{body}"
         );
     }
 
@@ -759,7 +854,7 @@ struct ProblemBody {
     code: &'static str,
     title: &'static str,
     status: u16,
-    detail: &'static str,
+    detail: std::borrow::Cow<'static, str>,
     instance: String,
     request_id: String,
 }
@@ -1132,6 +1227,18 @@ pub(crate) fn problem_with_detail(
     path: &str,
     id: &str,
 ) -> Response {
+    problem_with_owned_detail(status, problem, detail.into(), path, id)
+}
+
+/// [`problem_with_detail`], with a detail made for the request (the field
+/// a body could not be read at).
+pub(crate) fn problem_with_owned_detail(
+    status: StatusCode,
+    problem: ProblemCode,
+    detail: std::borrow::Cow<'static, str>,
+    path: &str,
+    id: &str,
+) -> Response {
     let code = problem.code();
     let body = ProblemBody {
         kind: format!("https://gateway.invalid/problems/{code}"),
@@ -1351,7 +1458,39 @@ pub(crate) fn body_rejection(
         StatusCode::UNPROCESSABLE_ENTITY => ProblemCode::RequestBodyUnprocessable,
         _ => ProblemCode::InvalidRequestBody,
     };
-    problem(status, code, path, id)
+    match rejection {
+        axum::extract::rejection::JsonRejection::JsonDataError(error) => problem_with_owned_detail(
+            status,
+            code,
+            body_error_detail(&error.body_text()).into(),
+            path,
+            id,
+        ),
+        _ => problem(status, code, path, id),
+    }
+}
+
+/// The most of a body's deserialization error a problem's detail repeats.
+const MAX_BODY_ERROR_DETAIL_CHARS: usize = 300;
+
+/// What a JSON body that parsed but did not fit the request says, naming
+/// the field (`messages[0]: unknown field \`name\` …`), so a client learns
+/// which field it sent that the gateway cannot take (D-049). The error
+/// names fields and types; it may quote a value the caller sent, so it is
+/// bounded, and only the caller sees it.
+pub(crate) fn body_error_detail(text: &str) -> String {
+    let text = text
+        .strip_prefix("Failed to deserialize the JSON body into the target type: ")
+        .unwrap_or(text);
+    let text = text.split(" at line ").next().unwrap_or(text);
+    let mut detail = String::from("request body invalid: ");
+    if text.chars().count() > MAX_BODY_ERROR_DETAIL_CHARS {
+        detail.extend(text.chars().take(MAX_BODY_ERROR_DETAIL_CHARS));
+        detail.push('…');
+    } else {
+        detail.push_str(text);
+    }
+    detail
 }
 fn provider_problem(error: &ProviderError, path: &str, id: &str) -> Response {
     let (status, code) = match error.category() {
@@ -1645,11 +1784,39 @@ mod admission_constraint_tests {
         );
     }
 }
-pub(crate) fn idempotency(headers: &HeaderMap, id: &str, path: &str) -> Result<String, Response> {
-    let Some(value) = headers
-        .get(IDEMPOTENCY_HEADER)
-        .and_then(|value| value.to_str().ok())
-    else {
+/// The request's idempotency key: the `Idempotency-Key` header, or, when it
+/// is missing and `identity`'s key generates one (D-048), `auto-<uuid v4>`,
+/// so the request (and any retry of it) is served as a new request.
+pub(crate) fn idempotency(
+    headers: &HeaderMap,
+    identity: &VerifiedIdentity,
+    id: &str,
+    path: &str,
+) -> Result<String, Response> {
+    idempotency_key(headers, identity.idempotency, id, path)
+}
+
+/// [`idempotency`] for a key's `setting`. A key the client sends is always
+/// validated and honored: an empty or over-255-byte one is refused, never
+/// replaced.
+pub(crate) fn idempotency_key(
+    headers: &HeaderMap,
+    setting: ApiKeyIdempotency,
+    id: &str,
+    path: &str,
+) -> Result<String, Response> {
+    let Some(value) = headers.get(IDEMPOTENCY_HEADER) else {
+        return match setting {
+            ApiKeyIdempotency::Generated => Ok(format!("auto-{}", Uuid::new_v4())),
+            ApiKeyIdempotency::Required => Err(problem(
+                StatusCode::BAD_REQUEST,
+                ProblemCode::IdempotencyKeyRequired,
+                path,
+                id,
+            )),
+        };
+    };
+    let Ok(value) = value.to_str() else {
         return Err(problem(
             StatusCode::BAD_REQUEST,
             ProblemCode::IdempotencyKeyRequired,
@@ -1667,6 +1834,100 @@ pub(crate) fn idempotency(headers: &HeaderMap, id: &str, path: &str) -> Result<S
     }
     Ok(value.to_owned())
 }
+
+#[cfg(test)]
+mod idempotency_tests {
+    use super::*;
+    use crate::domain::identity::{OrganizationId, ServiceAccountId};
+    use http_body_util::BodyExt;
+
+    fn identity(setting: ApiKeyIdempotency) -> VerifiedIdentity {
+        VerifiedIdentity {
+            admission_constraints: None,
+            organization_id: OrganizationId::new(),
+            service_account_id: ServiceAccountId::new(),
+            team_id: None,
+            api_key_id: None,
+            scopes: vec![ApiKeyScope::Inference],
+            end_user: None,
+            idempotency: setting,
+        }
+    }
+
+    /// The status and problem code of a refusal.
+    async fn refusal(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn with_key(value: HeaderValue) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(IDEMPOTENCY_HEADER, value);
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_required_key_still_refuses_a_missing_header() {
+        let refused = idempotency(
+            &HeaderMap::new(),
+            &identity(ApiKeyIdempotency::Required),
+            "r",
+            CHAT_PATH,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal(refused).await,
+            (StatusCode::BAD_REQUEST, "idempotency_key_required".into())
+        );
+        // A header that is not visible ASCII reads as missing, as before.
+        let unreadable = with_key(HeaderValue::from_bytes(b"caf\xe9").unwrap());
+        let refused =
+            idempotency_key(&unreadable, ApiKeyIdempotency::Required, "r", CHAT_PATH).unwrap_err();
+        assert_eq!(
+            refusal(refused).await,
+            (StatusCode::BAD_REQUEST, "idempotency_key_required".into())
+        );
+    }
+
+    #[test]
+    fn a_generating_key_makes_a_fresh_auto_key_when_none_is_sent() {
+        let identity = identity(ApiKeyIdempotency::Generated);
+        let first = idempotency(&HeaderMap::new(), &identity, "r", CHAT_PATH).unwrap();
+        let second = idempotency(&HeaderMap::new(), &identity, "r", CHAT_PATH).unwrap();
+        assert_ne!(first, second);
+        let uuid = first.strip_prefix("auto-").expect("an auto- key");
+        assert_eq!(Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_sent_key_is_honored_and_validated_whatever_the_setting() {
+        for setting in [ApiKeyIdempotency::Required, ApiKeyIdempotency::Generated] {
+            let sent = with_key(HeaderValue::from_static("client-key-1"));
+            assert_eq!(
+                idempotency_key(&sent, setting, "r", CHAT_PATH).unwrap(),
+                "client-key-1"
+            );
+            let longest = with_key(HeaderValue::from_str(&"k".repeat(255)).unwrap());
+            assert_eq!(
+                idempotency_key(&longest, setting, "r", CHAT_PATH)
+                    .unwrap()
+                    .len(),
+                255
+            );
+            for invalid in [" ".to_owned(), "k".repeat(256)] {
+                let headers = with_key(HeaderValue::from_str(&invalid).unwrap());
+                let refused = idempotency_key(&headers, setting, "r", CHAT_PATH).unwrap_err();
+                assert_eq!(
+                    refusal(refused).await,
+                    (StatusCode::BAD_REQUEST, "idempotency_key_invalid".into())
+                );
+            }
+        }
+    }
+}
+
 impl From<RequestBoundError> for ProblemCode {
     fn from(error: RequestBoundError) -> Self {
         match error {
@@ -2063,7 +2324,7 @@ pub async fn chat(
         Ok(identity) => identity,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2078,10 +2339,45 @@ pub async fn chat(
         },
         Err(response) => return response,
     };
+    // `stream: true` answers in OpenAI's streaming format (D-049).
+    let openai_stream = body.stream.unwrap_or(false).then(|| {
+        body.stream_options
+            .as_ref()
+            .and_then(|options| options.include_usage)
+            .unwrap_or(false)
+    });
     let (alias, request) = match chat_request(body, path, &id) {
         Ok(value) => value,
         Err(response) => return response,
     };
+    if let Some(include_usage) = openai_stream {
+        let (stream, cache) = match state
+            .inference()
+            .chat_stream_cached(
+                &identity,
+                &alias,
+                request,
+                &key,
+                correlation(&id),
+                cache_allowed(&headers),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return accounting_error(error, path, &id),
+        };
+        let mut chunks = super::openai_stream::OpenAiChunks::new(&id, alias, include_usage);
+        let stream = CountedStream::new(stream)
+            .map(move |event| Ok::<Bytes, Infallible>(Bytes::from(chunks.event(event))));
+        let mut response = event_stream_response(Body::from_stream(stream), &id);
+        set_cache_header(&mut response, &cache);
+        // The stream counts its own outcome when it ends (CountedStream);
+        // naming the operation keeps the HTTP tracker from counting a chat.
+        response
+            .extensions_mut()
+            .insert(crate::metrics::InferenceOperation("chat_stream"));
+        return response;
+    }
     match state
         .inference()
         .chat_cached(
@@ -2097,6 +2393,8 @@ pub async fn chat(
         Ok((response, cache)) => {
             let payload = ChatBodyResponse {
                 id: id.clone(),
+                object: "chat.completion",
+                created: chrono::Utc::now().timestamp(),
                 model: alias,
                 choices: response.choices().iter().map(choice_response).collect(),
                 usage: response.usage().map(|value| usage_response(value.usage())),
@@ -2128,7 +2426,7 @@ pub async fn embeddings(
         Ok(identity) => identity,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2185,7 +2483,7 @@ pub async fn image_generations(
         Ok(identity) => identity,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2372,7 +2670,7 @@ pub async fn transcriptions(
         Ok(identity) => identity,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2461,7 +2759,7 @@ pub async fn speech(
         Ok(identity) => identity,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2544,7 +2842,7 @@ pub async fn chat_stream(
             &id,
         );
     }
-    let key = match idempotency(&headers, &id, path) {
+    let key = match idempotency(&headers, &identity, &id, path) {
         Ok(key) => key,
         Err(response) => return response,
     };
@@ -2600,6 +2898,21 @@ pub async fn chat_stream(
         .headers_mut()
         .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&id).unwrap());
     set_cache_header(&mut response, &cache);
+    response
+}
+
+/// A `text/event-stream` response, not stored by caches, with the request id.
+fn event_stream_response(body: Body, id: &str) -> Response {
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
+    if let Ok(value) = HeaderValue::from_str(id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
     response
 }
 
@@ -2712,6 +3025,11 @@ fn sse_event_with(
     cache: Option<&crate::domain::semantic_cache::CacheHitView>,
 ) -> String {
     let (name, mut data): (&str, Value) = match event {
+        // Reasoning goes only to the OpenAI-format stream (D-049); the
+        // native stream is unchanged.
+        Ok(ChatStreamEvent::ChoiceDelta(value)) if value.is_reasoning_only() => {
+            return String::new();
+        }
         Ok(ChatStreamEvent::ResponseStarted(_value)) => {
             ("response.started", json!({"model": public_model}))
         }

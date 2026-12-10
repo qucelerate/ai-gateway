@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[path = "support/forward_native_db.rs"]
+mod forward_native_db;
+
 const PEPPER: &str = "routing-test-pepper-0000000000000000";
 
 fn database_urls() -> Option<(String, String)> {
@@ -249,7 +252,25 @@ async fn attempts(pool: &PgPool, org: OrganizationId) -> Vec<Attempt> {
 
 #[tokio::test]
 async fn a_refused_request_fails_over_within_its_reservation() {
-    let Some((app_url, data_plane_url)) = database_urls() else {
+    refused_request_fails_over(false).await;
+}
+
+#[tokio::test]
+async fn forward_native_failover_retains_sql_derived_original_namespace() {
+    refused_request_fails_over(true).await;
+}
+
+async fn refused_request_fails_over(enrolled: bool) {
+    // Enrollment is permanent: the enrolled variant runs on the disposable
+    // database rather than consuming the shared one's scope slots.
+    let urls = if enrolled {
+        forward_native_db::forward_native_database()
+            .await
+            .map(|database| (database.app_url, database.data_plane_url))
+    } else {
+        database_urls()
+    };
+    let Some((app_url, data_plane_url)) = urls else {
         return;
     };
     let pool = PgPoolOptions::new()
@@ -259,6 +280,10 @@ async fn a_refused_request_fails_over_within_its_reservation() {
         .unwrap();
     gateway::persistence::migrations::run(&pool).await.unwrap();
     let (org, bearer) = seed(&pool).await;
+    if enrolled {
+        sqlx::query("SELECT gateway.enroll_forward_native_scope(organization_id,id) FROM gateway.service_account WHERE organization_id=$1")
+            .bind(org.0).execute(&pool).await.unwrap();
+    }
 
     let provider_base = serve(Router::new().route("/v1/chat/completions", post(provider))).await;
     let vars = [
@@ -589,6 +614,19 @@ async fn a_refused_request_fails_over_within_its_reservation() {
     );
     let rows = attempts(&pool, org).await;
     assert_eq!(rows.len(), 6, "{rows:?}");
+    if enrolled {
+        let roots: Vec<(Uuid,Uuid,String,Option<Uuid>)> = sqlx::query_as("SELECT id,native_root_reservation_id,native_root_idempotency_key,failover_of FROM gateway.accounting_reservation WHERE organization_id=$1 ORDER BY created_at")
+            .bind(org.0).fetch_all(&pool).await.unwrap();
+        assert_eq!(roots.len(), 6);
+        for row in &roots {
+            if let Some(parent_id) = row.3 {
+                let parent = roots.iter().find(|p| p.0 == parent_id).unwrap();
+                assert_eq!((row.1, &row.2), (parent.1, &parent.2));
+            } else {
+                assert_eq!(row.0, row.1);
+            }
+        }
+    }
     assert_eq!(
         (
             rows[5].deployment.as_str(),

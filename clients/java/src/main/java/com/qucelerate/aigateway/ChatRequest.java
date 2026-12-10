@@ -6,7 +6,7 @@ import java.util.Objects;
 
 /**
  * The body of a chat call. {@code temperature} (0 to 2) and {@code maxTokens}
- * (1 to 4096) are optional; leave them {@code null} to use the model's default.
+ * (1 to 1048576) are optional; leave them {@code null} to use the model's default.
  * {@code tools} are functions the model may call: a model alias that cannot
  * take tools refuses them ({@code tools_unsupported}), never drops them.
  * {@code parallelToolCalls} {@code false} asks for at most one call per response.

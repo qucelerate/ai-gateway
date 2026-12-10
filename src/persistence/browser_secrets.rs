@@ -142,6 +142,11 @@ impl BrowserSecretStore {
                     })
                     .collect(),
                 end_user: row.end_user,
+                // Not inherited from the minting key (D-048): a browser
+                // client secret authenticates only the Gemini-shaped API and
+                // Live, which make their own key for a request without one
+                // (`gemini-<uuid>`) and never consult this setting.
+                idempotency: Default::default(),
             },
             alias: row.alias,
             origin: row.origin,

@@ -77,7 +77,7 @@ An app that serves its own users can name the user with the `Gateway-End-User` h
 
 ## Idempotency
 
-Every inference request carries an `Idempotency-Key`. The gateway records it with the reservation, unique per service account, together with a fingerprint of the request:
+Every inference request carries an `Idempotency-Key`. Without one, a key created with `idempotency: required` (the default) is refused with `400 idempotency_key_required`; a key created with `idempotency: generated` (D-048), meant for clients such as the OpenAI SDKs that never send the header, gets one made for it (`auto-<uuid>`), so each such request, and each SDK retry of it, is a new request. A key the client sends is always honored. The setting is chosen when a key is created and copied when it is rotated. The gateway records the key with the reservation, unique per service account, together with a fingerprint of the request:
 
 - The same key with a different request is refused with `409 idempotency_conflict`.
 - The same key while the first attempt is still running is refused with `409 idempotency_in_progress`.
@@ -153,7 +153,7 @@ See [streaming](../quickstarts/streaming.md) for the event format.
 
 ## After the request
 
-The outbox holds fixed-shape events built from identifiers, amounts and closed vocabularies, never content or credentials. The worker claims them transactionally and delivers each at least once; consumers deduplicate by event id. Events include `inference.finalized`, the `reconciliation.*` events, `usage_export.failing` and `notification.created`.
+The outbox holds fixed-shape events built from identifiers, amounts and closed vocabularies, never content or credentials. The worker claims them transactionally and delivers each at least once; consumers deduplicate by event id. Events include `inference.finalized`, the `reconciliation.*` events, `usage_export.failing`, `notification.created` and `end_user.revoked`.
 
 A reservation that is never settled, because its process died, expires. The worker's accounting recovery then releases it if it was never sent, or marks it `unknown` with a reconciliation item if the provider may have done the work. See [accounting](accounting.md#expiry-and-recovery).
 

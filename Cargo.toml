@@ -1,6 +1,6 @@
 [package]
 name = "gateway"
-version = "2026.12.12"
+version = "2026.12.13"
 edition = "2024"
 # 1.94: sqlx 0.9's minimum (it also covers ctutils 0.4.4+, which needs
 # 1.87). The release image builds with a newer toolchain.

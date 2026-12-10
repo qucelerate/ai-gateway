@@ -86,6 +86,14 @@ Not every deployment can take tools. Each chat deployment in the catalog says wh
 
 A model name whose deployments span providers with different tool call ids (Google's Gemini models beside another provider's) also refuses requests with tools, with `tools_unsupported`: a call one of them made cannot be sent back to the other. For tool calling, a model name's deployments must share a provider family.
 
+### Tools on self-hosted and other OpenAI-compatible models
+
+The gateway turns tools on by itself only for Claude, on Anthropic's API and on Bedrock. Every other deployment, including a self-hosted server (llama.cpp, vLLM, Ollama) connected as an OpenAI-compatible provider, starts without them, because no provider's model listing says which models can call tools. Until an administrator turns them on, a request with tools is refused with `tools_unsupported`, and its `detail` says where to do that.
+
+An administrator turns them on in the admin console, under **Providers & catalog**: choose **Edit** on the deployment and check **Tool calling**. Do this for every deployment the model name routes to. The admin catalog API sets the same thing as `tools` on the deployment's chat capability. Either way the change is published as a new catalog release, which can be rolled back. **Tool calling** is also offered when a provider's models are first added.
+
+Turn it on only when the server can call tools. llama.cpp, for example, needs `--jinja` and a chat template that supports tools. To check a server, send it a streamed request with one tool and see that it answers with `tool_calls` and `finish_reason: "tool_calls"`.
+
 Tool definitions are input: they count toward the request's input limit and the provider bills them as input tokens.
 
 The admin console's **Playground** has a *Tools* section: define tools, see the calls a reply makes, enter their results to continue, and copy the same conversation as code.

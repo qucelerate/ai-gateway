@@ -2355,6 +2355,7 @@ where
                             choice_index: 0,
                             content_delta: Some(text),
                             refusal_delta: None,
+                            reasoning_delta: None,
                             annotations: vec![],
                         }));
                     }

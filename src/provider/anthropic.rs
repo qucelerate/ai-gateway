@@ -1263,7 +1263,7 @@ where
                         "content_block_delta" => {
                             if !message_started || !content_open || value.get("delta").and_then(|delta| delta.get("type")).and_then(Value::as_str) != Some("text_delta") { Err(protocol_error()) } else {
                                 let text = value.get("delta").and_then(|delta| delta.get("text")).and_then(Value::as_str).ok_or_else(protocol_error)?;
-                                Ok(Some(ChatStreamEvent::ChoiceDelta(StreamChoiceDelta { choice_index: 0, content_delta: Some(text.to_owned()), refusal_delta: None, annotations: vec![] })))
+                                Ok(Some(ChatStreamEvent::ChoiceDelta(StreamChoiceDelta { choice_index: 0, content_delta: Some(text.to_owned()), refusal_delta: None, reasoning_delta: None, annotations: vec![] })))
                             }
                         }
                         "content_block_stop" => {

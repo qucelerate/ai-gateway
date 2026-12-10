@@ -17,6 +17,7 @@ import { useMutationState } from './mutation-state';
 import { emptyView, writeView } from './table-view';
 import {
   AppLink,
+  Badge,
   Button,
   ConfirmDialog,
   DataCell,
@@ -479,6 +480,8 @@ function UsersTable({
   const [adding, setAdding] = useState(false);
   const [newId, setNewId] = useState('');
   const [newPlan, setNewPlan] = useState(DEFAULT);
+  const [revoking, setRevoking] = useState<EndUser | null>(null);
+  const [revokeReason, setRevokeReason] = useState('');
 
   const add = async () => {
     const ok = await mutation.submit(async () => {
@@ -498,6 +501,16 @@ function UsersTable({
     });
     if (!ok) return;
     setAssigning(null);
+    onChanged();
+  };
+  const revoke = async () => {
+    if (!revoking) return;
+    const ok = await mutation.submit(async () => {
+      const { data, meta } = await api.revokeEndUser(organizationId, accountId, revoking.id, revokeReason.trim());
+      return { data, requestId: meta.requestId };
+    });
+    if (!ok) return;
+    setRevoking(null);
     onChanged();
   };
   const money = (amount: number, user: EndUser) => (user.currency ? formatMoney(amount, user.currency) : '—');
@@ -533,7 +546,20 @@ function UsersTable({
           <TableBody>
             {users.items.map(user => (
               <TableRow key={user.id} className="data-row">
-                <DataCell>{user.id}</DataCell>
+                <DataCell>
+                  {user.id}
+                  {user.revoked_at && (
+                    <>
+                      {' '}
+                      <Badge
+                        status="revoked"
+                        title={`Revoked ${formatDate(user.revoked_at)}${user.revoked_reason ? `: ${user.revoked_reason}` : ''}`}
+                      >
+                        Revoked
+                      </Badge>
+                    </>
+                  )}
+                </DataCell>
                 <DataCell>
                   {user.effective_plan ?? <span className="meta">none: refused</span>}
                   {user.plan === null && user.effective_plan && <span className="meta"> (default)</span>}
@@ -550,11 +576,14 @@ function UsersTable({
                     : user.spent_currency ? formatMoney(user.spent_minor, user.spent_currency) : '—'}
                 </DataCell>
                 <DataCell label="Actions" className="row-actions">
-                  {settings && (
+                  {settings && !user.revoked_at && (
                     <Button variant="ghost" onClick={() => { setPlan(user.plan ?? DEFAULT); setAssigning(user); }}>Change plan</Button>
                   )}
                   {settings && <Button variant="ghost" onClick={() => setCredits(user)}>Credits</Button>}
                   <AppLink to={endUserTraces(accountId, user.id)} label={`Traces of ${user.id}`}>Traces</AppLink>
+                  {!user.revoked_at && (
+                    <Button variant="ghost" onClick={() => { setRevokeReason(''); setRevoking(user); }}>Revoke</Button>
+                  )}
                 </DataCell>
               </TableRow>
             ))}
@@ -608,6 +637,27 @@ function UsersTable({
           <div className="dialog-actions">
             <Button variant="ghost" type="button" onClick={() => setAssigning(null)} disabled={mutation.submitting}>Cancel</Button>
             <Button type="submit" loading={mutation.submitting}>Save</Button>
+          </div>
+        </form>
+      </Dialog>
+      <Dialog open={revoking !== null} onClose={() => { if (!mutation.submitting) setRevoking(null); }} title={`Revoke ${revoking?.id ?? ''}`}>
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            void revoke();
+          }}
+        >
+          <p>
+            Every new request naming this user is refused from now on, even with allowance or credits left. This cannot be undone.
+            Their plan, spend, credits, usage and traces are kept, and reversals of their grants still work.
+          </p>
+          <FormField label="Reason" htmlFor="end-user-revoke-reason" hint="The app's reason, for example account_deleted. Sent in the end_user.revoked webhook.">
+            <TextInput id="end-user-revoke-reason" value={revokeReason} maxLength={255} onChange={event => setRevokeReason(event.target.value)} required />
+          </FormField>
+          <InlineError problem={mutation.problem} />
+          <div className="dialog-actions">
+            <Button variant="ghost" type="button" onClick={() => setRevoking(null)} disabled={mutation.submitting}>Cancel</Button>
+            <Button type="submit" variant="danger" loading={mutation.submitting} disabled={revokeReason.trim() === ''}>Revoke</Button>
           </div>
         </form>
       </Dialog>

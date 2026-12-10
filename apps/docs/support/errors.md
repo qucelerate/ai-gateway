@@ -204,8 +204,8 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | HTTP status | 400 |
 | Code | `idempotency_key_required` |
 | Meaning | Idempotency-Key header missing. |
-| Likely causes | The `Idempotency-Key` header is missing. Every inference POST needs one. |
-| What to do | Send a fresh, unique `Idempotency-Key` (a UUID) with every new request; reuse it only to retry that same request. |
+| Likely causes | The `Idempotency-Key` header is missing, and the API key requires one (`idempotency: required`, the default). OpenAI SDKs never send it. |
+| What to do | Send a fresh, unique `Idempotency-Key` (a UUID) with every new request; reuse it only to retry that same request. For a client that cannot send one, create a key with `idempotency: generated`. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -743,9 +743,9 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | --- | --- |
 | HTTP status | 422 |
 | Code | `max_tokens_invalid` |
-| Meaning | max_tokens is outside 1 to 4096 or above the model's limit. |
-| Likely causes | `max_tokens` is below 1, above 4096, or above the model's output limit. |
-| What to do | Send a smaller `max_tokens`, or leave it out to use the route's default. |
+| Meaning | max_tokens (or max_completion_tokens) is outside 1 to 1048576, or the request sent both. |
+| Likely causes | `max_tokens` is below 1 or above 1,048,576, or `max_tokens` and `max_completion_tokens` were both sent. A value above the model's output limit is not refused: the gateway lowers it to the deployment's limit and to what the budget can cover. |
+| What to do | Send one of the two fields, in range, or leave both out to use the route's default. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -841,7 +841,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Code | `tools_unsupported` |
 | Meaning | The request defines tools or carries tool calls or results, and the model alias's route does not take tools, or its provider cannot honour a tool option the request sets; the detail says which. |
 | Likely causes | The alias's route does not take tools, or its provider cannot honour a tool option the request sets. |
-| What to do | Use an alias whose model supports tools, or drop the unsupported option. |
+| What to do | Use an alias whose model supports tools, or drop the unsupported option. Where the model can call tools but its deployments are not set to (self-hosted and other OpenAI-compatible deployments start without it), an administrator turns on Tool calling on each deployment in Providers & catalog, or through the admin catalog API. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
@@ -1015,7 +1015,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 
 ## Admin API
 
-Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 179 codes.
+Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 180 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -1094,6 +1094,7 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | 409 | [`currency_locked`](#currency_locked) | no |
 | 409 | [`domain_claimed`](#domain_claimed) | no |
 | 409 | [`domain_exists`](#domain_exists) | no |
+| 409 | [`end_user_revoked`](#admin-end_user_revoked) | no |
 | 409 | [`end_user_settings_missing`](#end_user_settings_missing) | no |
 | 409 | [`idempotency_conflict`](#admin-idempotency_conflict) | no |
 | 409 | [`idempotency_in_progress`](#admin-idempotency_in_progress) | yes |
@@ -2022,6 +2023,17 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | Meaning | The organization lists this domain already. |
 | Likely causes | Adding a domain twice. |
 | What to do | Nothing to do. |
+| Retryable | No: change the request, credential or configuration first. |
+
+### end_user_revoked {#admin-end_user_revoked}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 409 |
+| Code | `end_user_revoked` |
+| Meaning | The end user is revoked; their plan cannot change and they cannot be granted credits. |
+| Likely causes | A plan change or a credit grant for an end user the app revoked (D-046). Revocation is permanent. |
+| What to do | Do not retry. Reversals of earlier grants still work, and the user's records stay readable. A repeated revocation returns 200 with the user. |
 | Retryable | No: change the request, credential or configuration first. |
 
 ### end_user_settings_missing {#end_user_settings_missing}

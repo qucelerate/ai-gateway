@@ -250,7 +250,31 @@ fn hex(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn native_http_admission_is_exact_durable_and_default_off() {
-    let Some((app_url, data_url)) = database_urls() else {
+    native_http_admission(false).await;
+}
+
+#[tokio::test]
+async fn forward_native_v2_http_admission_retains_acceptance_and_refuses_closed_key() {
+    native_http_admission(true).await;
+}
+
+#[path = "support/forward_native_db.rs"]
+mod forward_native_db;
+
+static NATIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn native_http_admission(enrolled: bool) {
+    let _guard = NATIVE_TEST_LOCK.lock().await;
+    // Enrollment is permanent: the enrolled variant runs on the disposable
+    // database rather than consuming the shared one's scope slots.
+    let urls = if enrolled {
+        forward_native_db::forward_native_database()
+            .await
+            .map(|database| (database.app_url, database.data_plane_url))
+    } else {
+        database_urls()
+    };
+    let Some((app_url, data_url)) = urls else {
         return;
     };
     let pool = PgPoolOptions::new()
@@ -301,6 +325,14 @@ async fn native_http_admission_is_exact_durable_and_default_off() {
     .fetch_one(&pool)
     .await
     .unwrap();
+    if enrolled {
+        sqlx::query("SELECT gateway.enroll_forward_native_scope($1,$2)")
+            .bind(org.0)
+            .bind(service)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let plan = Uuid::new_v4();
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO gateway.end_user_setting (id,organization_id,service_account_id,requirement,currency,admission_constraints_required) VALUES ($1,$2,$3,'required','USD',true)").bind(Uuid::new_v4()).bind(org.0).bind(service).execute(&pool).await.unwrap();
@@ -352,6 +384,26 @@ async fn native_http_admission_is_exact_durable_and_default_off() {
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 503);
+    }
+    if enrolled {
+        let closed = BoundRequest::new(org.0, service, key);
+        let observation: Value =
+            sqlx::query_scalar("SELECT gateway.close_future_native_admission($1,$2,$3)")
+                .bind(org.0)
+                .bind(service)
+                .bind(&closed.input.original_idempotency_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(observation["state"], "FUTURE_CLOSED_LOCAL");
+        let response = closed.send(&client, &base, &bearer).send().await.unwrap();
+        assert_ne!(response.status().as_u16(), 200);
+        let _ = response.text().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(generations.load(Ordering::SeqCst), 0);
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key=$2")
+            .bind(org.0).bind(&closed.input.original_idempotency_key).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
     }
     let signed = BoundRequest::new(org.0, service, key);
     let response = signed
@@ -447,6 +499,19 @@ async fn native_http_admission_is_exact_durable_and_default_off() {
         (1, "chat.stream", "gateway-native-test", key)
     );
     assert_eq!(hex(&body), signed.input.body_sha256);
+    if enrolled {
+        let observation: Value =
+            sqlx::query_scalar("SELECT gateway.close_future_native_admission($1,$2,$3)")
+                .bind(org.0)
+                .bind(service)
+                .bind(&signed.input.original_idempotency_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(observation["state"], "RETAINED_NATIVE_V1_ACCEPTANCE");
+        assert_eq!(observation["past_acceptance"], "UNKNOWN");
+        assert_eq!(observation["proof_eligible"], false);
+    }
     assert_eq!(
         frame,
         encode_native_binding_frame(&signed.input).unwrap().sha256()
@@ -540,10 +605,24 @@ async fn native_http_admission_is_exact_durable_and_default_off() {
     // All-or-none metadata is a database invariant, independent of the handler.
     let partial=sqlx::query("INSERT INTO gateway.end_user_admission_receipt (organization_id,service_account_id,idempotency_key,reservation_id,end_user_id,request_fingerprint,expected_version,deadline_ms,native_binding_version) VALUES ($1,$2,$3,$4,$5,$6,1,1900000000000,1)")
         .bind(org.0).bind(service).bind(Uuid::new_v4().to_string()).bind(Uuid::new_v4()).bind(user).bind(vec![0u8;32]).execute(&pool).await.unwrap_err();
-    assert_eq!(
-        partial.as_database_error().unwrap().code().as_deref(),
-        Some("23514")
-    );
+    let partial_error = partial.as_database_error().unwrap();
+    if enrolled {
+        // The scoped guard rejects the invented root before table CHECKs.
+        assert_eq!(partial_error.code().as_deref(), Some("P0001"));
+        assert_eq!(partial_error.message(), "native_receipt_root_unknown");
+        // With a genuine live root the guard admits the row, so the table's
+        // all-or-none CHECK is still what refuses the partial metadata.
+        let (genuine_root,):(Uuid,)=sqlx::query_as("SELECT reservation_id FROM gateway.end_user_admission_receipt WHERE organization_id=$1 AND idempotency_key=$2")
+            .bind(org.0).bind(&signed.input.original_idempotency_key).fetch_one(&pool).await.unwrap();
+        let partial=sqlx::query("INSERT INTO gateway.end_user_admission_receipt (organization_id,service_account_id,idempotency_key,reservation_id,end_user_id,request_fingerprint,expected_version,deadline_ms,native_binding_version) VALUES ($1,$2,$3,$4,$5,$6,1,1900000000000,1)")
+            .bind(org.0).bind(service).bind(&signed.input.original_idempotency_key).bind(genuine_root).bind(user).bind(vec![0u8;32]).execute(&pool).await.unwrap_err();
+        assert_eq!(
+            partial.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    } else {
+        assert_eq!(partial_error.code().as_deref(), Some("23514"));
+    }
 
     // Fail after receipt insertion so reservation, holds, native evidence and
     // private capacity-counter increments must roll back together.

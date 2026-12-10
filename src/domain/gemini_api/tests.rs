@@ -370,6 +370,7 @@ fn a_stream_sends_text_then_whole_calls_then_usage() {
             choice_index: 0,
             content_delta: Some(text.to_owned()),
             refusal_delta: None,
+            reasoning_delta: None,
             annotations: Vec::new(),
         })
     };

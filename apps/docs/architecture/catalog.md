@@ -79,6 +79,8 @@ An alias routes one operation to between one and 8 deployments. Each has a `weig
 
 Streaming has no route of its own: a streamed request takes the alias's `chat` route.
 
+A batch line takes the alias's `chat_batch` or `embeddings_batch` route. An alias without one batches on the deployments of its `chat` or `embeddings` route that have a capability and a price for the batch operation, with the same weights and priorities; declaring a batch route replaces that default. An alias none of whose deployments has a batch capability and price, or whose batch prices are in more than one currency, has no batch route, and its lines run emulated at the on-demand price where the organization allows it.
+
 ## Releases and activation
 
 Every change to the catalog, whether made in the console, through the admin API, by automatic offers or price adoption, or with the operator CLI, is a new release. Nothing is edited in place: a release, once stored, never changes, and its digest is the SHA-256 of its manifest. Applying a manifest whose digest matches a stored release reuses that release.

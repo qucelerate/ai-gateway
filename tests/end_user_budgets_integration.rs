@@ -21,10 +21,25 @@ use gateway::{
     persistence::end_users::EndUserStore,
     provider::{ChatEventStream, InferenceProviderAdapter},
 };
-use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
+use sqlx::{Acquire, AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[path = "support/forward_native_db.rs"]
+mod forward_native_db;
+
 static DATABASE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// A receipt key generated once per test run, so no key literal sits in the
+/// test source.
+fn test_receipt_key() -> [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        key
+    })
+}
 
 fn database_guard() -> MutexGuard<'static, ()> {
     DATABASE_LOCK
@@ -115,6 +130,19 @@ struct App {
     identity: VerifiedIdentity,
     organization: Uuid,
     service_account: Uuid,
+    /// `gateway_data_plane` on the disposable database, for forward-native
+    /// tests only (see [`forward_app`]).
+    data_plane: Option<PgPool>,
+}
+
+impl App {
+    /// The real least-privilege writer, rather than `SET ROLE`: the test
+    /// role is not a member of `gateway_data_plane` in CI.
+    fn writer(&self) -> &PgPool {
+        self.data_plane
+            .as_ref()
+            .expect("forward-native tests use forward_app")
+    }
 }
 
 async fn constrained_user(app: &App, name: &str) -> (Uuid, VerifiedIdentity) {
@@ -146,6 +174,735 @@ async fn bound_chat(
         )
         .await
         .map(|_| ())
+}
+
+async fn enroll_forward_scope(app: &App) {
+    sqlx::query("SELECT gateway.enroll_forward_native_scope($1,$2)")
+        .bind(app.organization)
+        .bind(app.service_account)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+}
+
+async fn use_restricted_forward_writer(app: &mut App) {
+    let writer = app.writer().clone();
+    let current: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&writer)
+        .await
+        .unwrap();
+    assert_eq!(current, "gateway_data_plane");
+    let policy = AccountingPolicy::new(
+        1024,
+        std::num::NonZeroU32::new(4).unwrap(),
+        StdDuration::from_secs(60),
+        PriceSnapshot::new(1, 1, 0).unwrap(),
+        Currency::new("CRD").unwrap(),
+        test_receipt_key(),
+    )
+    .unwrap()
+    .with_chat_input_count_mode(gateway::domain::catalog::ChatInputCountMode::ProviderApiExact);
+    app.service = AccountingService::new(
+        AccountingStore::new(writer),
+        std::sync::Arc::new(TwoTokenProvider {
+            calls: app.generations.clone(),
+        }),
+        policy,
+    );
+}
+
+async fn forward_observation(app: &App, key: &str, close: bool) -> serde_json::Value {
+    let mut tx = app.writer().begin().await.unwrap();
+    let statement = if close {
+        "SELECT gateway.close_future_native_admission($1,$2,$3)"
+    } else {
+        "SELECT gateway.inspect_native_admission($1,$2,$3)"
+    };
+    let value = sqlx::query_scalar(statement)
+        .bind(app.organization)
+        .bind(app.service_account)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    value
+}
+
+fn expect_native_sql(error: sqlx::Error, message: &str) {
+    let database = error
+        .as_database_error()
+        .expect("expected database rejection");
+    assert_eq!(database.code().as_deref(), Some("P0001"));
+    assert_eq!(database.message(), message);
+}
+
+async fn clone_forward_reservation(
+    app: &App,
+    template: Uuid,
+    id: Uuid,
+    key: &str,
+    parent: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = app.writer().begin().await?;
+    sqlx::query("INSERT INTO gateway.accounting_reservation SELECT (jsonb_populate_record(NULL::gateway.accounting_reservation,to_jsonb(r)||jsonb_build_object('id',$2::uuid,'idempotency_key',$3::text,'failover_of',$4::uuid,'attempt',CASE WHEN $4::uuid IS NULL THEN 1 ELSE 2 END,'trace_id',$2::uuid))).* FROM gateway.accounting_reservation r WHERE r.id=$1")
+        .bind(template).bind(id).bind(key).bind(parent).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+#[tokio::test]
+async fn forward_native_unclassified_and_purged_roots_cannot_be_adopted() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "ancestry-owner").await;
+    bound_chat(&app, &identity, "historical").await.unwrap();
+    let historical:Uuid=sqlx::query_scalar("SELECT id FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key='historical'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    enroll_forward_scope(&app).await;
+    expect_native_sql(
+        clone_forward_reservation(
+            &app,
+            historical,
+            Uuid::new_v4(),
+            "unclassified-child",
+            Some(historical),
+        )
+        .await
+        .unwrap_err(),
+        "native_parent_unknown",
+    );
+    let root = Uuid::new_v4();
+    clone_forward_reservation(&app, historical, root, "new-root", None)
+        .await
+        .unwrap();
+    let child = Uuid::new_v4();
+    clone_forward_reservation(&app, root, child, "new-child", Some(root))
+        .await
+        .unwrap();
+    // This synthetic accounting row has no usage/allocation children. Its
+    // deletion models retention without disabling any integrity trigger.
+    sqlx::query("DELETE FROM gateway.accounting_reservation WHERE id=$1")
+        .bind(root)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    expect_native_sql(
+        clone_forward_reservation(&app, child, Uuid::new_v4(), "grandchild", Some(child))
+            .await
+            .unwrap_err(),
+        "native_root_unknown",
+    );
+    // The retained child still names the purged root's original namespace, so
+    // no replacement root may claim it: neither the deleted id nor a new one.
+    for id in [root, Uuid::new_v4()] {
+        expect_native_sql(
+            clone_forward_reservation(&app, child, id, "new-root", None)
+                .await
+                .unwrap_err(),
+            "native_root_namespace_retained",
+        );
+    }
+    // Reusing only the deleted id under another key creates an unrelated root
+    // that cannot adopt the retained child.
+    clone_forward_reservation(&app, child, root, "reused-id-root", None)
+        .await
+        .unwrap();
+    expect_native_sql(
+        clone_forward_reservation(&app, child, Uuid::new_v4(), "grandchild", Some(child))
+            .await
+            .unwrap_err(),
+        "native_root_unknown",
+    );
+    let retained:(Uuid,String)=sqlx::query_as("SELECT native_root_reservation_id,native_root_idempotency_key FROM gateway.accounting_reservation WHERE id=$1")
+        .bind(child).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(retained, (root, "new-root".into()));
+    assert_eq!(
+        forward_observation(&app, "new-root", true).await["state"],
+        "CURRENT_ACCOUNTING"
+    );
+}
+
+#[tokio::test]
+async fn forward_native_continuation_attempt_keys_cannot_cross_a_closure() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "attempt-owner").await;
+    bound_chat(&app, &identity, "attempt-template")
+        .await
+        .unwrap();
+    let template:Uuid=sqlx::query_scalar("SELECT id FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key='attempt-template'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    enroll_forward_scope(&app).await;
+    let root = Uuid::new_v4();
+    clone_forward_reservation(&app, template, root, "attempt-root", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        forward_observation(&app, "attempt-closed", true).await["state"],
+        "FUTURE_CLOSED_LOCAL"
+    );
+    expect_native_sql(
+        clone_forward_reservation(&app, root, Uuid::new_v4(), "attempt-closed", Some(root))
+            .await
+            .unwrap_err(),
+        "native_future_closed",
+    );
+    assert_eq!(
+        forward_observation(&app, "attempt-closed", false).await["state"],
+        "FUTURE_CLOSED_LOCAL"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key='attempt-closed'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(rows, 0);
+    // An open attempt key is admitted, and is then current accounting that a
+    // later closure must not overwrite.
+    clone_forward_reservation(&app, root, Uuid::new_v4(), "attempt-open", Some(root))
+        .await
+        .unwrap();
+    assert_eq!(
+        forward_observation(&app, "attempt-open", true).await["state"],
+        "CURRENT_ACCOUNTING"
+    );
+    let closed: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway.native_admission_closure WHERE organization_id=$1 AND idempotency_key='attempt-open'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(closed, 0);
+}
+
+#[tokio::test]
+async fn forward_native_copy_and_atomic_multirow_cannot_cross_a_closure() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    forward_observation(&app, "copy-closed", true).await;
+    for table in ["accounting_reservation", "end_user_admission_receipt"] {
+        let mut tx = app.writer().begin().await.unwrap();
+        let mut copy=tx.as_mut().copy_in_raw(&format!("COPY gateway.{table}(organization_id,service_account_id,idempotency_key) FROM STDIN")).await.unwrap();
+        copy.send(
+            format!(
+                "{}\t{}\tcopy-closed\n",
+                app.organization, app.service_account
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        expect_native_sql(copy.finish().await.unwrap_err(), "native_future_closed");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = app.pool.begin().await.unwrap();
+    // Closure direct INSERT is intentionally owner-only, yet reciprocal SQL
+    // guards still make multirow insertion atomic for an administrative writer.
+    expect_native_sql(sqlx::query("INSERT INTO gateway.native_admission_closure(organization_id,service_account_id,idempotency_key) VALUES($1,$2,'not-inserted'),($1,$2,'copy-closed')")
+        .bind(app.organization).bind(app.service_account).execute(&mut *tx).await.unwrap_err(),"native_future_closed");
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        forward_observation(&app, "not-inserted", false).await["state"],
+        "UNKNOWN"
+    );
+}
+
+#[tokio::test]
+async fn forward_native_fresh_spi_rejects_closure_invisible_to_outer_insert_snapshot() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    let barrier = Uuid::new_v4().as_u128() as i64;
+    let function = format!("owned_native_pause_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE FUNCTION gateway.{function}(b bigint) RETURNS uuid LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM pg_advisory_xact_lock(b); RETURN gen_random_uuid(); END $$")))
+        .execute(&app.pool).await.unwrap();
+    let mut blocker = app.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(barrier)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut writer = app.writer().acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    let org = app.organization;
+    let sa = app.service_account;
+    let statement = format!(
+        "INSERT INTO gateway.accounting_reservation(id,organization_id,service_account_id,idempotency_key) VALUES(gateway.{function}($1),$2,$3,'old-outer-snapshot')"
+    );
+    let task = tokio::spawn(async move {
+        sqlx::query(AssertSqlSafe(statement))
+            .bind(barrier)
+            .bind(org)
+            .bind(sa)
+            .execute(&mut *writer)
+            .await
+    });
+    let mut waiting = false;
+    for _ in 0..100 {
+        // Only the writer's own role may read its session's wait event.
+        waiting=sqlx::query_scalar("SELECT coalesce(wait_event_type='Lock' AND wait_event='advisory',false) FROM pg_stat_activity WHERE pid=$1")
+            .bind(pid).fetch_one(app.writer()).await.unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    assert!(waiting, "outer INSERT did not reach owned pause barrier");
+    assert_eq!(
+        forward_observation(&app, "old-outer-snapshot", true).await["state"],
+        "FUTURE_CLOSED_LOCAL"
+    );
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(barrier)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    expect_native_sql(
+        tokio::time::timeout(StdDuration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err(),
+        "native_future_closed",
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP FUNCTION gateway.{function}(bigint)"
+    )))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn forward_native_scope_capacity_is_explicit_and_transactional() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    let mut tx = app.pool.begin().await.unwrap();
+    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway.native_admission_scope")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for _ in existing..64 {
+        sqlx::query("SELECT gateway.enroll_forward_native_scope($1,$2)")
+            .bind(app.organization)
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    expect_native_sql(
+        sqlx::query("SELECT gateway.enroll_forward_native_scope($1,$2)")
+            .bind(app.organization)
+            .bind(Uuid::new_v4())
+            .execute(&mut *tx)
+            .await
+            .unwrap_err(),
+        "native_scope_capacity",
+    );
+    tx.rollback().await.unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway.native_admission_scope")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(existing, after);
+}
+
+#[tokio::test]
+async fn forward_native_full_ledger_refuses_new_closures_and_preserves_acceptance() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "capacity-owner").await;
+    enroll_forward_scope(&app).await;
+    bound_chat(&app, &identity, "accepted-before-cap")
+        .await
+        .unwrap();
+    let trigger: String = sqlx::query_scalar(
+        "SELECT 'a00_native_scope_' || md5($1::uuid::text || ':' || $2::uuid::text)",
+    )
+    .bind(app.organization)
+    .bind(app.service_account)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    for global in [false, true] {
+        let mut tx = app.pool.begin().await.unwrap();
+        // Owner-only disposable fixture models a restored full ledger. Restore
+        // the exact scope guard before testing; roll back every synthetic row.
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE gateway.native_admission_closure DISABLE TRIGGER {trigger}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        if global {
+            sqlx::query("INSERT INTO gateway.native_admission_closure(organization_id,service_account_id,idempotency_key) SELECT gen_random_uuid(),$1,'global-' || n FROM generate_series(1,100000) n")
+                .bind(app.service_account).execute(&mut *tx).await.unwrap();
+        } else {
+            sqlx::query("INSERT INTO gateway.native_admission_closure(organization_id,service_account_id,idempotency_key) SELECT $1,$2,'org-' || n FROM generate_series(1,10000) n")
+                .bind(app.organization).bind(app.service_account).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER TABLE gateway.native_admission_closure ENABLE TRIGGER {trigger}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let accepted: serde_json::Value = sqlx::query_scalar(
+            "SELECT gateway.close_future_native_admission($1,$2,'accepted-before-cap')",
+        )
+        .bind(app.organization)
+        .bind(app.service_account)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(accepted["state"], "NAMESPACE_ACCEPTANCE");
+        expect_native_sql(
+            sqlx::query("SELECT gateway.close_future_native_admission($1,$2,'new-at-cap')")
+                .bind(app.organization)
+                .bind(app.service_account)
+                .execute(&mut *tx)
+                .await
+                .unwrap_err(),
+            "native_closure_capacity",
+        );
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = app.pool.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE gateway.native_admission_closure DISABLE TRIGGER {trigger}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO gateway.native_admission_closure(organization_id,service_account_id,idempotency_key) VALUES($1,$2,'accepted-before-cap')")
+        .bind(app.organization).bind(app.service_account).execute(&mut *tx).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE gateway.native_admission_closure ENABLE TRIGGER {trigger}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let conflict: serde_json::Value = sqlx::query_scalar(
+        "SELECT gateway.close_future_native_admission($1,$2,'accepted-before-cap')",
+    )
+    .bind(app.organization)
+    .bind(app.service_account)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(conflict["state"], "INTEGRITY_CONFLICT");
+    assert_eq!(conflict["proof_eligible"], false);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn forward_native_old_snapshot_prepared_writer_observes_new_catalog_guard() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let sa = Uuid::new_v4();
+        let mut connection = app.writer().acquire().await.unwrap();
+        let statement = format!(
+            "INSERT INTO gateway.accounting_reservation(id,organization_id,service_account_id,idempotency_key) VALUES('{}','{}','{}','old-isolation')",
+            Uuid::new_v4(),
+            app.organization,
+            sa
+        );
+        let prepared = format!("owned_native_plan_{}", Uuid::new_v4().simple());
+        sqlx::query(AssertSqlSafe(format!("PREPARE {prepared} AS {statement}")))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        // PREPARE's own transaction has completed, releasing its write-relation
+        // lock before enrollment; the prepared plan remains in this session.
+        let mut tx = connection.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "SET TRANSACTION ISOLATION LEVEL {isolation}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("SELECT count(*) FROM gateway.accounting_reservation")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // This old snapshot predates enrollment; the catalog-installed guard
+        // still runs before constraints/accounting BEFORE triggers.
+        sqlx::query("SELECT gateway.enroll_forward_native_scope($1,$2)")
+            .bind(app.organization)
+            .bind(sa)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let error = sqlx::query(AssertSqlSafe(format!("EXECUTE {prepared}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        let db = error.as_database_error().unwrap();
+        assert_eq!(db.code().as_deref(), Some("0A000"));
+        assert_eq!(db.message(), "native_read_committed_required");
+        tx.rollback().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!("DEALLOCATE {prepared}")))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forward_native_late_writer_refuses_original_key_contention() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    let mut holder = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("{}:{}:busy", app.organization, app.service_account))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut writer = app.writer().begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='500ms'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let error=sqlx::query("INSERT INTO gateway.accounting_reservation(id,organization_id,service_account_id,idempotency_key) VALUES($1,$2,$3,'busy')")
+        .bind(Uuid::new_v4()).bind(app.organization).bind(app.service_account).execute(&mut *writer).await.unwrap_err();
+    let db = error.as_database_error().unwrap();
+    assert_eq!(db.code().as_deref(), Some("55P03"));
+    assert_eq!(db.message(), "native_namespace_busy");
+    assert!(start.elapsed() < StdDuration::from_millis(400));
+    writer.rollback().await.unwrap();
+    holder.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn forward_native_multikey_transactions_refuse_capacity_and_key_lock_cycles() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    let mut first = app.writer().begin().await.unwrap();
+    sqlx::query("SELECT gateway.close_future_native_admission($1,$2,'multi-a')")
+        .bind(app.organization)
+        .bind(app.service_account)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    for (statement, message) in [
+        (
+            "SELECT gateway.close_future_native_admission($1,$2,'multi-b')",
+            "native_closure_capacity_busy",
+        ),
+        (
+            "SELECT gateway.inspect_native_admission($1,$2,'multi-a')",
+            "native_namespace_busy",
+        ),
+    ] {
+        let mut second = app.writer().begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout='500ms'")
+            .execute(&mut *second)
+            .await
+            .unwrap();
+        let error = sqlx::query(statement)
+            .bind(app.organization)
+            .bind(app.service_account)
+            .execute(&mut *second)
+            .await
+            .unwrap_err();
+        let db = error.as_database_error().unwrap();
+        assert_eq!(db.code().as_deref(), Some("55P03"));
+        assert_eq!(db.message(), message);
+        second.rollback().await.unwrap();
+    }
+    // After the competing transaction rolls back, the first can safely close
+    // the second key without waiting on an inverted namespace/capacity pair.
+    let observation: serde_json::Value =
+        sqlx::query_scalar("SELECT gateway.close_future_native_admission($1,$2,'multi-b')")
+            .bind(app.organization)
+            .bind(app.service_account)
+            .fetch_one(&mut *first)
+            .await
+            .unwrap();
+    assert_eq!(observation["state"], "FUTURE_CLOSED_LOCAL");
+    first.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn forward_native_fence_blocks_real_reserve_and_retains_truthful_unknown_history() {
+    let _guard = database_guard();
+    let Some(mut app) = forward_app(1000).await else {
+        return;
+    };
+    let (_, identity) = constrained_user(&app, "forward-owner").await;
+    enroll_forward_scope(&app).await;
+    use_restricted_forward_writer(&mut app).await;
+    let closed = forward_observation(&app, "closed", true).await;
+    assert_eq!(
+        closed,
+        serde_json::json!({"state":"FUTURE_CLOSED_LOCAL","past_acceptance":"UNKNOWN","proof_eligible":false})
+    );
+    assert_eq!(forward_observation(&app, "closed", true).await, closed);
+    match bound_chat(&app, &identity, "closed").await.unwrap_err() {
+        AccountingServiceError::Store(AccountingStoreError::Database(error)) => {
+            expect_native_sql(error, "native_future_closed")
+        }
+        other => panic!("unexpected closed admission rejection: {other:?}"),
+    }
+    assert_eq!(app.generations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let refused_count:i64=sqlx::query_scalar("SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key='closed'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(refused_count, 0);
+    bound_chat(&app, &identity, "accepted").await.unwrap();
+    // Real reserve, claim, settlement and receipt insertion all ran; root
+    // metadata survives their UPDATEs without granting lineage mutation.
+    let root: (Uuid,Uuid,String,String) = sqlx::query_as("SELECT id,native_root_reservation_id,native_root_idempotency_key,state FROM gateway.accounting_reservation WHERE organization_id=$1 AND idempotency_key='accepted'")
+        .bind(app.organization).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(root.0, root.1);
+    assert_eq!(root.2, "accepted");
+    assert_eq!(root.3, "settled");
+    let observed = forward_observation(&app, "accepted", true).await;
+    assert_eq!(observed["state"], "NAMESPACE_ACCEPTANCE");
+    assert_eq!(observed["proof_eligible"], false);
+    assert!(sqlx::query("UPDATE gateway.accounting_reservation SET native_root_idempotency_key='invented' WHERE id=$1")
+        .bind(root.0).execute(&app.pool).await.is_err());
+    assert!(
+        sqlx::query(
+            "UPDATE gateway.accounting_reservation SET service_account_id=NULL WHERE id=$1"
+        )
+        .bind(root.0)
+        .execute(&app.pool)
+        .await
+        .is_err()
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.native_admission_closure WHERE organization_id=$1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn forward_native_catalog_damage_and_non_read_committed_are_unavailable() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    let trigger: String = sqlx::query_scalar(
+        "SELECT 'a00_native_scope_' || md5($1::uuid::text || ':' || $2::uuid::text)",
+    )
+    .bind(app.organization)
+    .bind(app.service_account)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut tx = app.pool.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "SET TRANSACTION ISOLATION LEVEL {isolation}"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let error = sqlx::query("SELECT gateway.close_future_native_admission($1,$2,'isolation')")
+            .bind(app.organization)
+            .bind(app.service_account)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("0A000")
+        );
+        tx.rollback().await.unwrap();
+    }
+    // Each corruption is rolled back, preserving other tests' catalog.
+    for change in [
+        format!("ALTER TABLE gateway.accounting_reservation DISABLE TRIGGER {trigger}"),
+        format!("DROP TRIGGER {trigger} ON gateway.end_user_admission_receipt"),
+        format!(
+            "ALTER TRIGGER {trigger} ON gateway.native_admission_closure RENAME TO z99_misordered_scope"
+        ),
+        format!("DROP TRIGGER {trigger} ON gateway.accounting_reservation; CREATE TRIGGER {trigger} BEFORE INSERT OR UPDATE ON gateway.accounting_reservation FOR EACH ROW EXECUTE FUNCTION gateway.guard_native_admission_scope('{}','{}','2')",app.organization,app.service_account),
+        "CREATE TRIGGER a000_unexpected_before_guard BEFORE INSERT ON gateway.accounting_reservation FOR EACH ROW EXECUTE FUNCTION gateway.retain_end_user_admission_receipt()".to_owned(),
+        "CREATE OR REPLACE FUNCTION gateway.guard_native_admission_scope() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$ BEGIN RETURN NEW; END $$".to_owned(),
+    ] {
+        let mut tx = app.pool.begin().await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(change)).execute(&mut *tx).await.unwrap();
+        let valid: bool =
+            sqlx::query_scalar("SELECT gateway.native_admission_catalog_valid($1,$2)")
+                .bind(app.organization)
+                .bind(app.service_account)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(!valid);
+        expect_native_sql(
+            sqlx::query("SELECT gateway.close_future_native_admission($1,$2,'damage')")
+                .bind(app.organization)
+                .bind(app.service_account)
+                .execute(&mut *tx)
+                .await
+                .unwrap_err(),
+            "native_catalog_unavailable",
+        );
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forward_native_runtime_cannot_enroll_mutate_evidence_or_own_catalog() {
+    let _guard = database_guard();
+    let Some(app) = forward_app(1000).await else {
+        return;
+    };
+    enroll_forward_scope(&app).await;
+    forward_observation(&app, "retained", true).await;
+    let privileges:(bool,bool,bool,bool)=sqlx::query_as("SELECT has_schema_privilege('gateway_data_plane','gateway','CREATE'),has_function_privilege('gateway_data_plane','gateway.enroll_forward_native_scope(uuid,uuid)','EXECUTE'),has_table_privilege('gateway_data_plane','gateway.native_admission_scope','INSERT'),has_table_privilege('gateway_data_plane','gateway.native_admission_closure','INSERT')")
+        .fetch_one(&app.pool).await.unwrap();
+    assert_eq!(privileges, (false, false, false, false));
+    let owned:i64=sqlx::query_scalar("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='gateway' AND c.relowner='gateway_data_plane'::regrole")
+        .fetch_one(&app.pool).await.unwrap();
+    assert_eq!(owned, 0);
+    let owned_functions:i64=sqlx::query_scalar("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='gateway' AND p.proowner='gateway_data_plane'::regrole")
+        .fetch_one(&app.pool).await.unwrap();
+    assert_eq!(owned_functions, 0);
+    for statement in [
+        "UPDATE gateway.native_admission_closure SET closed_at=clock_timestamp()",
+        "DELETE FROM gateway.native_admission_closure",
+        "TRUNCATE gateway.native_admission_closure",
+        "TRUNCATE gateway.native_admission_scope",
+        "ALTER TABLE gateway.accounting_reservation DISABLE TRIGGER ALL",
+    ] {
+        let mut tx = app.writer().begin().await.unwrap();
+        assert!(sqlx::query(statement).execute(&mut *tx).await.is_err());
+        tx.rollback().await.unwrap();
+    }
+    for statement in [
+        "DELETE FROM gateway.native_admission_closure",
+        "TRUNCATE gateway.native_admission_closure",
+        "TRUNCATE gateway.native_admission_scope",
+    ] {
+        assert!(sqlx::query(statement).execute(&app.pool).await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -999,7 +1756,33 @@ impl App {
 }
 
 async fn app(budget: i64) -> Option<App> {
-    let pool = pool().await?;
+    Some(app_on(pool().await?, None, budget).await)
+}
+
+/// An app on the disposable forward-native database, with the real
+/// data-plane writer. Scope enrollment is permanent, so these tests never
+/// enroll into the shared test database.
+async fn forward_app(budget: i64) -> Option<App> {
+    let database = forward_native_db::forward_native_database().await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&database.app_url)
+        .await
+        .unwrap();
+    let writer = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&database.data_plane_url)
+        .await
+        .unwrap();
+    let current: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&writer)
+        .await
+        .unwrap();
+    assert_eq!(current, "gateway_data_plane");
+    Some(app_on(pool, Some(writer), budget).await)
+}
+
+async fn app_on(pool: PgPool, data_plane: Option<PgPool>, budget: i64) -> App {
     let identities = IdentityStore::new(
         pool.clone(),
         ApiKeyPepper::from_bytes(b"end-user-test-pepper").unwrap(),
@@ -1054,12 +1837,12 @@ async fn app(budget: i64) -> Option<App> {
         StdDuration::from_secs(60),
         PriceSnapshot::new(1, 1, 0).unwrap(),
         Currency::new("CRD").unwrap(),
-        [7; 32],
+        test_receipt_key(),
     )
     .unwrap()
     .with_chat_input_count_mode(gateway::domain::catalog::ChatInputCountMode::ProviderApiExact);
     let generations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    Some(App {
+    App {
         pool,
         generations: generations.clone(),
         service: AccountingService::new(
@@ -1075,10 +1858,12 @@ async fn app(budget: i64) -> Option<App> {
             api_key_id: Some(key.id),
             scopes: vec![],
             end_user: None,
+            idempotency: Default::default(),
         },
         organization: org.id.0,
         service_account: account.id.0,
-    })
+        data_plane,
+    }
 }
 
 fn context() -> InferenceContext {
@@ -1385,7 +2170,7 @@ async fn revoked_users_cannot_spend_retained_credits_even_without_budget_setting
         StdDuration::from_secs(60),
         PriceSnapshot::new(0, 0, 0).unwrap(),
         Currency::new("CRD").unwrap(),
-        [7; 32],
+        test_receipt_key(),
     )
     .unwrap()
     .with_chat_input_count_mode(gateway::domain::catalog::ChatInputCountMode::ProviderApiExact);
@@ -1422,4 +2207,85 @@ async fn revoked_users_cannot_spend_retained_credits_even_without_budget_setting
     ));
     assert_eq!(app.credit(grant).await, (2, 0));
     assert_eq!(app.service_account_consumed().await, 2);
+}
+
+/// Revoke through the admin lane's store write (D-046), as the owner.
+async fn revoke(app: &App, external_id: &str, reason: &str) {
+    let actor: Uuid = sqlx::query_scalar(
+        "SELECT user_id FROM gateway.organization_membership WHERE organization_id = $1 LIMIT 1",
+    )
+    .bind(app.organization)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let mut tx = app.pool.begin().await.unwrap();
+    EndUserStore::revoke(
+        &mut tx,
+        app.organization,
+        app.service_account,
+        external_id,
+        reason,
+        actor,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_revocation_refuses_admission_and_keeps_balances() {
+    let _guard = database_guard();
+    let Some(app) = app(1_000).await else {
+        return;
+    };
+    app.settings("optional").await;
+    let plan = app.plan("revocable", 100).await;
+    let user = app.user("revoked-by-post", Some(plan)).await;
+    let grant = app.grant(user, 50, None).await;
+    app.chat(Some("revoked-by-post")).await.unwrap();
+    let allowance = app.allowance(user).await;
+    let credit = app.credit(grant).await;
+    let consumed = app.service_account_consumed().await;
+    let reservations = |external_id: &'static str| {
+        let pool = app.pool.clone();
+        let account = app.service_account;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM gateway.accounting_reservation r
+                 JOIN gateway.end_user u ON u.id = r.end_user_id
+                 WHERE u.service_account_id = $1 AND u.external_id = $2",
+            )
+            .bind(account)
+            .bind(external_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let before = reservations("revoked-by-post").await;
+    revoke(&app, "revoked-by-post", "account_deleted").await;
+    // Refused before anything is reserved; spend and balances unchanged.
+    assert!(matches!(
+        app.chat(Some("revoked-by-post")).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+    assert_eq!(reservations("revoked-by-post").await, before);
+    assert_eq!(app.allowance(user).await, allowance);
+    assert_eq!(app.credit(grant).await, credit);
+    assert_eq!(app.service_account_consumed().await, consumed);
+    // An ID revoked before it ever made a request is refused on its first.
+    revoke(&app, "revoked-before-first-use", "banned").await;
+    assert!(matches!(
+        app.chat(Some("revoked-before-first-use")).await,
+        Err(AccountingServiceError::Store(
+            AccountingStoreError::EndUserRevoked
+        ))
+    ));
+    assert_eq!(reservations("revoked-before-first-use").await, 0);
+    // Another user of the app is still served.
+    app.user("still-active", Some(plan)).await;
+    app.chat(Some("still-active")).await.unwrap();
 }

@@ -824,6 +824,31 @@ async fn scrape() -> Response {
 mod tests {
     use super::*;
 
+    /// The public metrics reference and the operator guide list every
+    /// family, so a new metric cannot ship undocumented. The operator guide
+    /// is read at run time, not embedded: it is private (`docs/` is not
+    /// exported), so the public repository checks the reference alone.
+    #[test]
+    fn every_family_is_documented() {
+        let mut pages = vec![(
+            "apps/docs/operations/metrics.md",
+            include_str!("../apps/docs/operations/metrics.md").to_owned(),
+        )];
+        let guide = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/operations.md");
+        if let Ok(text) = std::fs::read_to_string(guide) {
+            pages.push(("docs/operations.md", text));
+        }
+        for (path, text) in pages {
+            for family in FAMILIES.iter() {
+                assert!(
+                    text.contains(&format!("`{}`", family.name)),
+                    "{} is not documented in {path}",
+                    family.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn renders_counters_gauges_and_histograms() {
         let registry = Registry::new();

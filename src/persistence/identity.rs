@@ -7,9 +7,9 @@ use uuid::Uuid;
 use crate::domain::{
     auth::{HumanPrincipal, OidcProfile, ProfilePhoto},
     identity::{
-        ApiKeyId, ApiKeyMetadata, ApiKeyScope, CreatedApiKey, MembershipRole, Organization,
-        OrganizationId, ServiceAccount, ServiceAccountId, Team, TeamId, UserAccount, UserAccountId,
-        VerifiedIdentity,
+        ApiKeyId, ApiKeyIdempotency, ApiKeyMetadata, ApiKeyScope, CreatedApiKey, MembershipRole,
+        Organization, OrganizationId, ServiceAccount, ServiceAccountId, Team, TeamId, UserAccount,
+        UserAccountId, VerifiedIdentity,
     },
     keys::{self, ApiKeyPepper, KeyError},
 };
@@ -231,25 +231,26 @@ impl IdentityStore {
         expires_at: Option<DateTime<Utc>>,
         actor_user_id: UserAccountId,
     ) -> Result<CreatedApiKey, IdentityError> {
-        self.create_api_key_with_predecessor(
+        self.create_api_key_with_idempotency(
             requester_organization_id,
             service_account_id,
             scopes,
             expires_at,
             actor_user_id,
-            None,
+            ApiKeyIdempotency::Required,
         )
         .await
     }
 
-    async fn create_api_key_with_predecessor(
+    /// [`Self::create_api_key`] with the key's `idempotency` setting (D-048).
+    pub async fn create_api_key_with_idempotency(
         &self,
         requester_organization_id: OrganizationId,
         service_account_id: ServiceAccountId,
         scopes: &[ApiKeyScope],
         expires_at: Option<DateTime<Utc>>,
         actor_user_id: UserAccountId,
-        predecessor_id: Option<ApiKeyId>,
+        idempotency: ApiKeyIdempotency,
     ) -> Result<CreatedApiKey, IdentityError> {
         keys::validate_scopes(scopes)?;
         if expires_at.is_some_and(|value| value <= Utc::now()) {
@@ -264,7 +265,8 @@ impl IdentityStore {
                 service_account_id,
                 scopes,
                 expires_at,
-                predecessor_id,
+                idempotency,
+                None,
                 key_id,
             )
             .await?;
@@ -297,7 +299,8 @@ impl IdentityStore {
         let mut transaction = self.pool.begin().await?;
         let predecessor = sqlx::query_as::<_, ApiKeyMetadataRow>(
             "SELECT id, organization_id, service_account_id, successor_of,
-                    public_prefix, scopes, expires_at, revoked_at, disabled_at, status
+                    public_prefix, scopes, expires_at, revoked_at, disabled_at, status,
+                    idempotency
              FROM gateway.api_key
              WHERE organization_id = $1 AND id = $2
              FOR UPDATE",
@@ -319,6 +322,9 @@ impl IdentityStore {
                 predecessor.service_account_id.into(),
                 &scopes,
                 predecessor.expires_at,
+                // A successor serves the same clients, so it keeps the
+                // predecessor's setting (D-048).
+                predecessor.idempotency.parse().unwrap_or_default(),
                 Some(predecessor_id),
                 ApiKeyId::new(),
             )
@@ -354,6 +360,7 @@ impl IdentityStore {
         service_account_id: ServiceAccountId,
         scopes: &[ApiKeyScope],
         expires_at: Option<DateTime<Utc>>,
+        idempotency: ApiKeyIdempotency,
         predecessor_id: Option<ApiKeyId>,
         key_id: ApiKeyId,
     ) -> Result<CreatedApiKey, IdentityError> {
@@ -378,11 +385,11 @@ impl IdentityStore {
         let row = sqlx::query_as::<_, CreatedApiKeyRow>(
             "INSERT INTO gateway.api_key
                  (id, organization_id, service_account_id, successor_of,
-                  public_prefix, digest, scopes, expires_at)
-             SELECT $1, organization_id, id, $3, $4, $5, $6, $7
+                  public_prefix, digest, scopes, expires_at, idempotency)
+             SELECT $1, organization_id, id, $3, $4, $5, $6, $7, $9
              FROM gateway.service_account
              WHERE organization_id = $2 AND id = $8
-             RETURNING id, organization_id, service_account_id, scopes, expires_at",
+             RETURNING id, organization_id, service_account_id, scopes, expires_at, idempotency",
         )
         .bind(key_id.0)
         .bind(organization_id.0)
@@ -392,6 +399,7 @@ impl IdentityStore {
         .bind(&scope_values)
         .bind(expires_at)
         .bind(service_account_id.0)
+        .bind(idempotency.as_str())
         .fetch_one(&mut **transaction)
         .await?;
         sqlx::query(
@@ -415,6 +423,7 @@ impl IdentityStore {
                 .filter_map(|value| value.parse().ok())
                 .collect(),
             expires_at: row.expires_at,
+            idempotency: row.idempotency.parse().unwrap_or_default(),
         })
     }
 
@@ -424,7 +433,7 @@ impl IdentityStore {
         key_id: ApiKeyId,
     ) -> Result<Option<ApiKeyMetadata>, IdentityError> {
         let row = sqlx::query_as::<_, ApiKeyMetadataRow>(
-            "SELECT id, organization_id, service_account_id, successor_of, public_prefix, scopes, expires_at, revoked_at, disabled_at, status FROM gateway.api_key WHERE organization_id = $1 AND id = $2",
+            "SELECT id, organization_id, service_account_id, successor_of, public_prefix, scopes, expires_at, revoked_at, disabled_at, status, idempotency FROM gateway.api_key WHERE organization_id = $1 AND id = $2",
         )
         .bind(requester_organization_id.0)
         .bind(key_id.0)
@@ -523,7 +532,7 @@ impl IdentityStore {
             return Ok(None);
         };
         let Some(row) = sqlx::query_as::<_, VerificationRow>(
-            "SELECT k.id, k.organization_id, k.service_account_id, k.digest, k.scopes, k.expires_at, k.revoked_at, k.disabled_at, k.status, sa.team_id, sa.enabled AS service_account_enabled, COALESCE(u.enabled, false) AND COALESCE(om.enabled, false) AS owner_enabled FROM gateway.api_key k JOIN gateway.service_account sa ON sa.organization_id = k.organization_id AND sa.id = k.service_account_id JOIN gateway.user_account u ON u.id = sa.owner_user_id JOIN gateway.organization_membership om ON om.organization_id = sa.organization_id AND om.user_id = sa.owner_user_id JOIN gateway.organization o ON o.id = k.organization_id AND o.suspended_at IS NULL WHERE k.public_prefix = $1",
+            "SELECT k.id, k.organization_id, k.service_account_id, k.digest, k.scopes, k.idempotency, k.expires_at, k.revoked_at, k.disabled_at, k.status, sa.team_id, sa.enabled AS service_account_enabled, COALESCE(u.enabled, false) AND COALESCE(om.enabled, false) AS owner_enabled FROM gateway.api_key k JOIN gateway.service_account sa ON sa.organization_id = k.organization_id AND sa.id = k.service_account_id JOIN gateway.user_account u ON u.id = sa.owner_user_id JOIN gateway.organization_membership om ON om.organization_id = sa.organization_id AND om.user_id = sa.owner_user_id JOIN gateway.organization o ON o.id = k.organization_id AND o.suspended_at IS NULL WHERE k.public_prefix = $1",
         )
         .bind(prefix)
         .fetch_optional(&self.pool)
@@ -567,6 +576,7 @@ impl IdentityStore {
                 .filter_map(|value| value.parse().ok())
                 .collect(),
             end_user: None,
+            idempotency: row.idempotency.parse().unwrap_or_default(),
         }))
     }
 
@@ -844,6 +854,7 @@ struct CreatedApiKeyRow {
     service_account_id: Uuid,
     scopes: Vec<String>,
     expires_at: Option<DateTime<Utc>>,
+    idempotency: String,
 }
 #[derive(FromRow)]
 struct ApiKeyMetadataRow {
@@ -857,6 +868,7 @@ struct ApiKeyMetadataRow {
     revoked_at: Option<DateTime<Utc>>,
     disabled_at: Option<DateTime<Utc>>,
     status: String,
+    idempotency: String,
 }
 impl From<ApiKeyMetadataRow> for ApiKeyMetadata {
     fn from(value: ApiKeyMetadataRow) -> Self {
@@ -875,6 +887,7 @@ impl From<ApiKeyMetadataRow> for ApiKeyMetadata {
             revoked_at: value.revoked_at,
             disabled_at: value.disabled_at,
             status: value.status,
+            idempotency: value.idempotency.parse().unwrap_or_default(),
         }
     }
 }
@@ -885,6 +898,7 @@ struct VerificationRow {
     service_account_id: Uuid,
     digest: Vec<u8>,
     scopes: Vec<String>,
+    idempotency: String,
     expires_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
     disabled_at: Option<DateTime<Utc>>,

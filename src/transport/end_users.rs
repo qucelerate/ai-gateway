@@ -1,12 +1,13 @@
 // HTTP transport for an app's end users (D-028), under
 // `/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}`:
 // end-user settings, plans, end users, and their credit grants and
-// reversals. The contract is `openapi/admin-end-users-v1.json`.
+// reversals, and their revocation (D-046). The contract is
+// `openapi/admin-end-users-v1.json`.
 //
 // Every route requires a session or an agent token and responds with
 // `Cache-Control: no-store`. PUT and DELETE require `Idempotency-Key` and
-// `If-Match`; the two POSTs take an optional `Idempotency-Key`, derived from
-// the body's reference when absent.
+// `If-Match`; the POSTs take an optional `Idempotency-Key`, derived from the
+// body's reference (the end user, for a revocation) when absent.
 
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ use crate::{
         admin_identities::MutationOutcome,
         end_users::{
             EndUserAdminError, EndUserAdminService, EndUserWrite, ROUTE_END_USER, ROUTE_END_USERS,
-            ROUTE_GRANTS, ROUTE_PLAN, ROUTE_PLANS, ROUTE_REVERSALS, ROUTE_SETTINGS, Subject,
-            WriteContext,
+            ROUTE_GRANTS, ROUTE_PLAN, ROUTE_PLANS, ROUTE_REVERSALS, ROUTE_REVOCATION,
+            ROUTE_SETTINGS, Subject, WriteContext,
         },
     },
     domain::{
@@ -34,6 +35,7 @@ use crate::{
         auth::AuthCrypto,
         end_user::{
             CreditGrantInput, CreditReversalInput, EndUserInput, EndUserSettingsInput, PlanInput,
+            RevocationInput,
         },
         identity::{OrganizationId, ServiceAccountId, UserAccountId},
         pagination::{PageRequest, PaginationError, SignedCursorCodec},
@@ -72,6 +74,7 @@ pub fn router(
         .route(ROUTE_END_USER, get(get_end_user).put(put_end_user))
         .route(ROUTE_GRANTS, get(list_grants).post(create_grant))
         .route(ROUTE_REVERSALS, post(create_reversal))
+        .route(ROUTE_REVOCATION, post(revoke_end_user))
         .with_state(EndUserState {
             auth,
             crypto,
@@ -457,6 +460,36 @@ async fn create_reversal(
     )
 }
 
+async fn revoke_end_user(
+    State(state): State<EndUserState>,
+    headers: HeaderMap,
+    Path((organization_id, account, end_user)): NamedPath,
+    body: Result<Json<RevocationInput>, JsonRejection>,
+) -> Response {
+    let (id, _) = request_context(&headers);
+    let path = ROUTE_REVOCATION;
+    let subject = match subject(&state, &headers, organization_id, account, path, &id).await {
+        Ok(subject) => subject,
+        Err(response) => return response,
+    };
+    let context = match ledger_write(&headers, path, &id) {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let Json(input) = match body {
+        Ok(body) => body,
+        Err(rejection) => return body_rejection(rejection, path, &id),
+    };
+    written(
+        state
+            .service
+            .revoke(subject, &end_user, input, context)
+            .await,
+        path,
+        &id,
+    )
+}
+
 async fn human_actor(
     state: &EndUserState,
     headers: &HeaderMap,
@@ -551,6 +584,10 @@ fn end_user_problem(error: EndUserAdminError, path: &str, id: &str) -> Response 
         EndUserAdminError::ReversalReferenceConflict => conflict(
             "reversal_reference_conflict",
             "a different reversal of this grant already has this reference",
+        ),
+        EndUserAdminError::Revoked => conflict(
+            "end_user_revoked",
+            "the end user is revoked; their plan cannot change and they cannot be granted credits",
         ),
         EndUserAdminError::Store(_) | EndUserAdminError::Admin(_) => {
             tracing::warn!(error = ?error, "end-user lane failure");

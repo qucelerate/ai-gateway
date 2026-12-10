@@ -155,6 +155,7 @@ impl InferenceProviderAdapter for FakeAdapter {
                 choice_index: 1,
                 content_delta: Some("one".into()),
                 refusal_delta: None,
+                reasoning_delta: None,
                 annotations: vec![],
             })),
             Ok(ChatStreamEvent::ToolCallDelta(ToolCallDelta {
@@ -365,6 +366,7 @@ async fn stream_error_and_abrupt_eof_are_not_synthesized() {
         choice_index: 0,
         content_delta: Some("forbidden".into()),
         refusal_delta: None,
+        reasoning_delta: None,
         annotations: vec![],
     })));
     assert_eq!(
@@ -457,6 +459,7 @@ fn public_stream_validator_rejects_provider_lifecycle_and_usage_violations() {
             choice_index: 0,
             content_delta: Some("late".into()),
             refusal_delta: None,
+            reasoning_delta: None,
             annotations: vec![],
         }))
     };

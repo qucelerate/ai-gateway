@@ -7,6 +7,8 @@
 // budgets. Writes run through the admin mutation coordinator, so each is
 // idempotent, versioned and audited in the same transaction as the change.
 // A grant is also idempotent by its reference, whichever token sends it.
+// Revoking an end user (D-046) is final and idempotent by the user: a repeat
+// is answered with the user as they are, never an error.
 
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -20,7 +22,8 @@ use crate::domain::{
     end_user::{
         self, CreditGrantInput, CreditGrantView, CreditReversalInput, CreditReversalView,
         EndUserInput, EndUserInputError, EndUserSettingsInput, EndUserSettingsView, EndUserView,
-        PlanInput, PlanPeriod, PlanSpec, PlanView, parse_end_user_id, valid_plan_name,
+        PlanInput, PlanPeriod, PlanSpec, PlanView, RevocationInput, parse_end_user_id,
+        valid_plan_name,
     },
     identity::{OrganizationId, ServiceAccountId, UserAccountId},
     pagination::{CursorClaims, Page, PageRequest, PaginationError, SignedCursorCodec},
@@ -48,6 +51,7 @@ pub const ROUTE_END_USER: &str =
     "/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}/end-users/{end_user}";
 pub const ROUTE_GRANTS: &str = "/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}/end-users/{end_user}/credit-grants";
 pub const ROUTE_REVERSALS: &str = "/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}/end-users/{end_user}/credit-grants/{grant_id}/reversals";
+pub const ROUTE_REVOCATION: &str = "/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}/end-users/{end_user}/revocation";
 
 const COLLECTION: &str = "end_users";
 const ORDER_ID: &str = "external_id";
@@ -68,6 +72,8 @@ pub enum EndUserAdminError {
     PlanInUse,
     CreditReferenceConflict,
     ReversalReferenceConflict,
+    /// The end user is revoked: no new grant or plan change (D-046).
+    Revoked,
     Store(String),
     Admin(AdminStoreError),
 }
@@ -95,6 +101,7 @@ impl From<EndUserWriteError> for EndUserAdminError {
             EndUserWriteError::PlanInUse => Self::PlanInUse,
             EndUserWriteError::CreditReferenceConflict => Self::CreditReferenceConflict,
             EndUserWriteError::ReversalReferenceConflict => Self::ReversalReferenceConflict,
+            EndUserWriteError::Revoked => Self::Revoked,
             EndUserWriteError::Store(error) => Self::from(error),
         }
     }
@@ -492,8 +499,17 @@ impl EndUserAdminService {
     ) -> Result<MutationOutcome<EndUserWrite<EndUserView>>, EndUserAdminError> {
         let external_id = end_user_path_id(external_id)?;
         let target_id = end_user::end_user_id(subject.service_account_id.0, &external_id);
-        // Preserve historical idempotency digests when revocation is omitted.
-        let mut body = serde_json::json!({ "end_user": external_id, "plan": input.plan });
+        // The recorded body is what it always was, so a retry from before
+        // `revoked` (or before `plan` could be left out) replays: `plan` left
+        // out is recorded as `null`, where the two mean the same (clear the
+        // plan), and `revoked` only when true. A revoking request is the
+        // exception: there a left-out `plan` keeps the plan and `null` clears
+        // it, so the recorded body leaves `plan` out too, and a retry that
+        // swaps one for the other is an idempotency conflict, not a replay.
+        let mut body = serde_json::json!({ "end_user": external_id });
+        if !(input.revoked && input.plan.is_none()) {
+            body["plan"] = serde_json::json!(input.plan.clone().flatten());
+        }
         if input.revoked {
             body["revoked"] = serde_json::Value::Bool(true);
         }
@@ -505,7 +521,13 @@ impl EndUserAdminService {
                 route: ROUTE_END_USER,
                 method: "PUT",
                 operation: "end_user.set",
-                action: "end_user.set",
+                // The deprecated revocation through `PUT` is audited as the
+                // `POST` is: it only ever revokes a user not yet revoked.
+                action: if input.revoked {
+                    "end_user.revoke"
+                } else {
+                    "end_user.set"
+                },
                 target: AuditTargetResource::EndUser,
                 target_id,
             },
@@ -520,12 +542,133 @@ impl EndUserAdminService {
             subject.organization_id.0,
             subject.service_account_id.0,
             &external_id,
-            input.plan.as_deref(),
+            input.plan_change(),
             input.revoked,
+            subject.actor.0,
             chrono::Utc::now(),
         )
         .await?;
+        // A retried revoking `PUT` on a revoked user changes nothing: read
+        // the user again outside the mutation, whose version bump rolls
+        // back with it.
+        if let Written::Existing(_) = written {
+            drop(mutation);
+            return self
+                .already_revoked(subject, &external_id)
+                .await?
+                .ok_or(EndUserAdminError::NotFound);
+        }
         finish(mutation, target_id, written).await
+    }
+
+    /// Revoke an end user for good (D-046): 201 when revoked now (created
+    /// revoked if never seen), and otherwise, whatever the reason or the
+    /// `Idempotency-Key` (which defaults to one derived from the user), 200
+    /// with the user as they are now.
+    pub async fn revoke(
+        &self,
+        subject: Subject,
+        external_id: &str,
+        input: RevocationInput,
+        context: WriteContext,
+    ) -> Result<MutationOutcome<EndUserWrite<EndUserView>>, EndUserAdminError> {
+        let external_id = end_user_path_id(external_id)?;
+        let input = match input.validate() {
+            Ok(input) => input,
+            // Whatever reason was sent, a user already revoked is answered.
+            Err(error) => {
+                return match self.already_revoked(subject, &external_id).await? {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(invalid("invalid_end_user_revocation")(error)),
+                };
+            }
+        };
+        let target_id = end_user::end_user_id(subject.service_account_id.0, &external_id);
+        let context = WriteContext {
+            idempotency_key: Some(match context.idempotency_key {
+                Some(key) => key,
+                None => derived(&format!("end-user-revocation:{target_id}"))?,
+            }),
+            ..context
+        };
+        let request = self.request(
+            subject,
+            &context,
+            Mutation {
+                permission: AdminPermission::EndUserWrite,
+                route: ROUTE_REVOCATION,
+                method: "POST",
+                operation: "end_user.revoke",
+                action: "end_user.revoke",
+                target: AuditTargetResource::EndUser,
+                target_id,
+            },
+            serde_json::json!({ "end_user": external_id, "reason": input.reason }),
+        )?;
+        let begun = self.begin_or_replay::<EndUserView>(request).await;
+        let mut mutation = match begun {
+            Ok(Begun::New(mutation)) => mutation,
+            // A replay, or the key's first use with another reason: the
+            // user was revoked then, so answer with them as they are now.
+            Ok(Begun::Replay(_)) | Err(EndUserAdminError::IdempotencyConflict) => {
+                return match self.already_revoked(subject, &external_id).await? {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(EndUserAdminError::IdempotencyConflict),
+                };
+            }
+            Err(error) => return Err(error),
+        };
+        let written = EndUserStore::revoke(
+            mutation.transaction(),
+            subject.organization_id.0,
+            subject.service_account_id.0,
+            &external_id,
+            &input.reason,
+            subject.actor.0,
+            chrono::Utc::now(),
+        )
+        .await?;
+        // Already revoked: nothing is recorded, and the user is read again
+        // outside the mutation, whose version bump rolls back with it.
+        if let Written::Existing(_) = written {
+            drop(mutation);
+            return self
+                .already_revoked(subject, &external_id)
+                .await?
+                .ok_or(EndUserAdminError::NotFound);
+        }
+        // Revoked now is 201, whether or not the user was new.
+        let mut outcome = finish(mutation, target_id, written).await?;
+        outcome.item.created = true;
+        Ok(outcome)
+    }
+
+    /// The end user as they are, as a repeated revocation answers it, when
+    /// they are revoked; after `end_user_write` is checked.
+    async fn already_revoked(
+        &self,
+        subject: Subject,
+        external_id: &str,
+    ) -> Result<Option<MutationOutcome<EndUserWrite<EndUserView>>>, EndUserAdminError> {
+        self.authorize(subject, AdminPermission::EndUserWrite)
+            .await?;
+        let mut conn = self.store.connection().await?;
+        let view = EndUserStore::revoked(
+            &mut conn,
+            subject.organization_id.0,
+            subject.service_account_id.0,
+            external_id,
+            chrono::Utc::now(),
+        )
+        .await?;
+        Ok(view.map(|item| MutationOutcome {
+            item: EndUserWrite {
+                version: Some(item.version),
+                item,
+                created: false,
+            },
+            replayed: true,
+        }))
     }
 
     pub async fn grant(
@@ -881,6 +1024,7 @@ mod tests {
             ROUTE_END_USER,
             ROUTE_GRANTS,
             ROUTE_REVERSALS,
+            ROUTE_REVOCATION,
         ];
         routes.sort_unstable();
         assert_eq!(documented, routes);

@@ -14,7 +14,7 @@ export const MODEL = 'anthropic.claude-3-5-haiku-20241022-v1:0';
 export const ALIAS = 'haiku';
 
 /** Provisions `owner`'s organization on `page` (signed in) and returns the API key secret. */
-export async function provisionAwsTenant(page: Page, owner: Owner, accountName = 'functional-client'): Promise<string> {
+export async function provisionAwsTenant(page: Page, owner: Owner, accountName = 'functional-client', options: { tools?: boolean } = {}): Promise<string> {
   await test.step('show the instructions for the account', async () => {
     // The old address: newer images redirect it to Connections.
     await page.goto('/admin/providers/connect');
@@ -43,6 +43,11 @@ export async function provisionAwsTenant(page: Page, owner: Owner, accountName =
     await setChecked(add.getByRole('checkbox', { name: MODEL, exact: true }), true);
     const model = add.getByRole('group', { name: MODEL });
     await model.getByLabel('Alias').fill(ALIAS);
+    // Tool calling, as an administrator turns it on for a model that calls
+    // tools (specs/openai-sdk.spec.ts).
+    if (options.tools !== undefined) {
+      await setChecked(model.getByRole('checkbox', { name: /^Tool calling/ }), options.tools);
+    }
     await model.getByLabel(/^Input/).fill('0.80');
     await model.getByLabel(/^Output/).fill('4.00');
     await add.getByRole('button', { name: `Add bedrock-${ACCOUNT} and activate` }).click();

@@ -32,13 +32,13 @@ use crate::{
             self, Invalid, StreamTranslator, batch_embed_body, chat_body, embed_body,
             embed_response, generate_response, google_error,
         },
-        identity::{ApiKeyScope, VerifiedIdentity},
+        identity::{ApiKeyIdempotency, ApiKeyScope, VerifiedIdentity},
     },
     metrics::InferenceOperation,
     transport::browser::Credential,
     transport::inference::{
         CountedStream, IDEMPOTENCY_HEADER, ProblemCode, REQUEST_ID_HEADER, accounting_error,
-        chat_request, correlation, embedding_request, end_user, idempotency, problem,
+        chat_request, correlation, embedding_request, end_user, idempotency_key, problem,
         provider_event_code, request_id,
     },
 };
@@ -319,7 +319,9 @@ async fn serve(
         Ok(credential) => credential,
         Err(response) => return response,
     };
-    let key = match idempotency(&headers, id, PROBLEM_PATH) {
+    // `shared_headers` always set a key, so a key's own setting (D-048) never
+    // applies here.
+    let key = match idempotency_key(&headers, ApiKeyIdempotency::Required, id, PROBLEM_PATH) {
         Ok(key) => key,
         Err(response) => return response,
     };

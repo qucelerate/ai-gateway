@@ -227,7 +227,8 @@ fn manifest() -> CatalogManifest {
         "prices": [price("chat", 4, 12), price("chat_batch", 2, 6)],
         "routes": [
             {"alias": "fast", "operation": "chat", "deployment": "chat-a"},
-            {"alias": "fast", "operation": "chat_batch", "deployment": "chat-a"}
+            {"alias": "fast", "operation": "chat_batch", "deployment": "chat-a"},
+            {"alias": "single", "operation": "chat", "deployment": "chat-a"}
         ]
     }))
     .unwrap()
@@ -363,17 +364,19 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     let http = reqwest::Client::new();
 
     // A three-line batch; the provider refuses the middle line. The last
-    // asks for more output than the route's 64 tokens.
-    let line = |id: &str, text: &str, max_tokens: u32| {
+    // asks for more output than the route's 64 tokens. The first names an
+    // alias with no batch route, which batches on its chat route's
+    // deployment, in the same job.
+    let line = |id: &str, model: &str, text: &str, max_tokens: u32| {
         json!({"custom_id": id, "method": "POST", "url": "/v1/chat/completions",
-               "body": {"model": "fast", "messages": [{"role": "user", "content": text}],
+               "body": {"model": model, "messages": [{"role": "user", "content": text}],
                         "max_tokens": max_tokens}})
         .to_string()
     };
     let jsonl = [
-        line("a", "hello", 10),
-        line("b", "fail", 10),
-        line("c", "hello", 4096),
+        line("a", "single", "hello", 10),
+        line("b", "fast", "fail", 10),
+        line("c", "fast", "hello", 4096),
     ]
     .join("\n");
     let form = format!(
@@ -520,7 +523,7 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     assert_eq!(output.len(), 2);
     assert_eq!(output[0]["custom_id"], "a");
     assert_eq!(output[0]["response"]["status_code"], 200);
-    assert_eq!(output[0]["response"]["body"]["model"], "fast");
+    assert_eq!(output[0]["response"]["body"]["model"], "single");
     assert_eq!(output[0]["response"]["body"]["usage"]["input_tokens"], 5);
     let errors = read(format!(
         "{api}/api/inference/v1/files/{}/content",
@@ -624,7 +627,7 @@ async fn a_batch_runs_once_settles_every_line_once_and_survives_a_crash() {
     let submit = |key: &'static str| {
         let (http, api, bearer) = (http.clone(), api.clone(), bearer.clone());
         async move {
-            let jsonl = line("a", "hello", 10);
+            let jsonl = line("a", "fast", "hello", 10);
             let form = format!(
                 "--b\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
                  --b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\n\r\n\

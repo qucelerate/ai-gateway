@@ -66,3 +66,15 @@ An ended entry keeps its row, with when and why it ended, so usage and traces th
 ## Storage
 
 Each entry's answer is sealed with AES-256-GCM under a key of its own, and that key is sealed by the gateway's credential keyring, as [trace content](data-and-retention.md) is. Keys are HMACs, so the store holds no request text; a semantic entry also holds its last user message's embedding. The console and admin API list entries with their alias, scope, size, hits and expiry, never their content; the request that produced an answer is found in *Traces* by its request ID.
+
+## Metrics
+
+With metrics turned on (`GATEWAY_METRICS_ADDR`), each process counts its lookups and writes for cached aliases; aliases without the cache record nothing.
+
+| Metric | Labels |
+| --- | --- |
+| `gateway_cache_lookups_total` | `result`: `exact` or `semantic` (a hit), `miss`, or `error` (the cache could not be read, so the request went to the provider) |
+| `gateway_cache_lookup_duration_seconds` | `kind`: `exact`, or `semantic` (including the embedding call) |
+| `gateway_cache_writes_total` | `outcome`: `stored`, `skipped` (not kept: unfinished, too large, or the cache was turned off), `dropped` (too many writes in flight) or `failed` |
+
+Like every gateway metric, they carry no organization, alias or end user. Per-organization and per-alias hits are in the console's *Caching* page and in usage. See [Metrics](/operations/metrics.md) for the hit rate, an alert, and every other metric.

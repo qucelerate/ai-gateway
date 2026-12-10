@@ -26,7 +26,7 @@ use crate::{
         semantic_cache::{
             AliasCacheSetting, CacheKeys, CacheMatch, CacheMode, CachePolicyView, CachedAnswer,
             OriginalUsage, SEMANTIC_CANDIDATES, cacheable, content_aad, cosine, keys, partition,
-            semantic_text,
+            partition_scope, semantic_text,
         },
         trace_content::{new_content_key, open_content, seal_content},
     },
@@ -336,6 +336,12 @@ impl SemanticCache {
         let cache = self.clone();
         let organization_id = identity.organization_id;
         let service_account_id = identity.service_account_id.0;
+        // An end user's own entry is not written once they are revoked
+        // (D-046): the store checks, under the lock a revocation takes.
+        let end_user = identity
+            .end_user
+            .clone()
+            .filter(|_| partition_scope(&plan.partition) == "end_user");
         tokio::spawn(async move {
             let _permit = permit;
             drop(answer);
@@ -343,6 +349,7 @@ impl SemanticCache {
                 .write(
                     organization_id,
                     service_account_id,
+                    end_user,
                     plan,
                     vector,
                     bytes,
@@ -357,6 +364,7 @@ impl SemanticCache {
         &self,
         organization_id: OrganizationId,
         service_account_id: Uuid,
+        end_user: Option<String>,
         plan: CachePlan,
         vector: Option<Vec<f32>>,
         bytes: Vec<u8>,
@@ -394,6 +402,7 @@ impl SemanticCache {
             sealed_key: sealed_key.ciphertext,
             content_bytes: plaintext.len(),
             service_account_id: Some(service_account_id),
+            end_user,
             source_request_id: request_id,
             ttl_seconds: plan.setting.ttl_seconds,
         };

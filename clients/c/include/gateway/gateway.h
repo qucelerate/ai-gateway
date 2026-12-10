@@ -65,9 +65,9 @@ extern "C" {
 
 #define GW_VERSION_MAJOR 2026
 #define GW_VERSION_MINOR 12
-#define GW_VERSION_PATCH 12
+#define GW_VERSION_PATCH 13
 /* The same version as a string; CMakeLists.txt reads the version from here. */
-#define GW_VERSION_STRING "2026.12.12"
+#define GW_VERSION_STRING "2026.12.13"
 /* Defined when this header declares the files and batches calls. */
 #define GW_HAS_BATCHES 1
 /* Defined when this header declares image generation (gw_image_generations). */
@@ -238,7 +238,7 @@ GW_API gw_status gw_chat_request_add_message_n(gw_chat_request *request, const c
                                                size_t length);
 /** 0 to 2; unset uses the model's default. */
 GW_API gw_status gw_chat_request_set_temperature(gw_chat_request *request, double temperature);
-/** 1 to 4096; unset uses the model's default. */
+/** 1 to 1048576; unset uses the model's default. */
 GW_API gw_status gw_chat_request_set_max_tokens(gw_chat_request *request, int max_tokens);
 /**
  * Define a function the model may call. `description` may be NULL;

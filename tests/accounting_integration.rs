@@ -828,6 +828,7 @@ async fn setup_with_reasoning_allowance(
         api_key_id: Some(key.id),
         scopes: vec![],
         end_user: None,
+        idempotency: Default::default(),
     };
     let store = AccountingStore::new(pool.clone());
     let scope = QuotaScope {
@@ -2381,6 +2382,7 @@ async fn same_idempotency_key_is_isolated_between_service_accounts() {
         api_key_id: None,
         scopes: vec![],
         end_user: None,
+        idempotency: Default::default(),
     };
     let now = Utc::now();
     service
@@ -2811,6 +2813,7 @@ async fn rate_limits_count_new_reservations_per_scope_and_never_replays() {
         api_key_id: None,
         scopes: vec![],
         end_user: None,
+        idempotency: Default::default(),
     };
     set_rate_limit(&pool, org, Some(team), None, Some(1), None).await;
     assert!(chat("team-1", team_identity.clone()).await.is_ok());
@@ -3674,6 +3677,7 @@ impl InferenceProviderAdapter for TracedProvider {
                     choice_index: 0,
                     content_delta: Some(text.into()),
                     refusal_delta: None,
+                    reasoning_delta: None,
                     annotations: Vec::new(),
                 },
             ))

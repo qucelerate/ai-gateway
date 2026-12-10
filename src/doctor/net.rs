@@ -288,13 +288,11 @@ async fn tls_handshake(
             let _ = roots.add(certificate);
         }
     }
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "TLS is unavailable".to_owned())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "TLS is unavailable".to_owned())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let name = rustls_pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| "the host is not a valid TLS server name".to_owned())?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));

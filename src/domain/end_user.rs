@@ -567,6 +567,8 @@ pub enum EndUserInputError {
     Expiry,
     #[error("reason must be 1 to 500 characters")]
     Reason,
+    #[error("reason must be 1 to 255 characters, not only whitespace")]
+    RevocationReason,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -655,11 +657,71 @@ impl PlanInput {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndUserInput {
-    pub plan: Option<String>,
-    /// Monotonic: true permanently denies new admissions. False/omitted never
-    /// reactivates an account; retained credit and usage records are unchanged.
+    /// `None` when the body leaves `plan` out, `Some(None)` for `null` (the
+    /// default plan). Left out with `revoked: true` keeps the assignment;
+    /// left out otherwise means `null`, as it always did.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<Option<String>>,
+    /// Deprecated (D-046): `POST …/revocation` revokes. True revokes the
+    /// user as that does, without a reason; false or left out never
+    /// reactivates one.
     #[serde(default)]
     pub revoked: bool,
+}
+
+/// A field that is present, `null` or not: `Some(None)` for `null`, left
+/// `None` by `default` when absent.
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// What a plan write does to the user's assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanChange<'a> {
+    /// Leaves it as it is (a revocation through `PUT` without `plan`).
+    Keep,
+    /// Assigns the named plan, or `None` for the default.
+    Set(Option<&'a str>),
+}
+
+impl EndUserInput {
+    pub fn plan_change(&self) -> PlanChange<'_> {
+        match &self.plan {
+            Some(plan) => PlanChange::Set(plan.as_deref()),
+            None if self.revoked => PlanChange::Keep,
+            None => PlanChange::Set(None),
+        }
+    }
+}
+
+/// The body of `POST …/end-users/{end_user}/revocation` (D-046).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationInput {
+    /// The app's reason, 1 to 255 characters.
+    pub reason: String,
+}
+
+impl RevocationInput {
+    pub fn validate(self) -> Result<Self, EndUserInputError> {
+        let length = self.reason.chars().count();
+        // PostgreSQL text cannot hold NUL, and the reason goes out in a
+        // webhook: no control characters.
+        if !(1..=255).contains(&length)
+            || self.reason.trim().is_empty()
+            || self.reason.chars().any(char::is_control)
+        {
+            return Err(EndUserInputError::RevocationReason);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -779,9 +841,14 @@ pub struct PlanView {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EndUserView {
-    /// Retained tombstone; old recorded mutation snapshots omit this field.
+    /// When the user was revoked (D-046); `null` while they are not. Old
+    /// recorded mutation snapshots omit this field and the next.
     #[serde(default)]
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The app's reason for the revocation; `null` while not revoked, and
+    /// for a revocation made through `PUT … {"revoked": true}`.
+    #[serde(default)]
+    pub revoked_reason: Option<String>,
     /// The app's ID, as sent.
     pub id: String,
     pub plan: Option<String>,
@@ -838,6 +905,23 @@ pub struct CreditReversalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_reason_is_one_to_255_characters_without_control_characters() {
+        let reason = |text: &str| {
+            RevocationInput {
+                reason: text.to_owned(),
+            }
+            .validate()
+        };
+        assert!(reason("account_deleted").is_ok());
+        assert!(reason(&"é".repeat(255)).is_ok());
+        assert!(reason("").is_err());
+        assert!(reason("   ").is_err());
+        assert!(reason(&"a".repeat(256)).is_err());
+        assert!(reason("account\0deleted").is_err());
+        assert!(reason("line\nbreak").is_err());
+    }
 
     fn bucket(remaining: i128) -> Remaining {
         Remaining {

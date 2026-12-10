@@ -22,11 +22,15 @@ use crate::domain::{
     end_user::{
         self, CreditGrantInput, CreditGrantView, CreditReversalInput, CreditReversalView,
         END_USER_RATE_WINDOW_SECONDS, EndUserRateLimitKind, EndUserRateRefusal, EndUserRefusal,
-        EndUserRequirement, EndUserSettingsInput, EndUserSettingsView, EndUserView, PlanPeriod,
-        PlanRateLimits, PlanSpec, PlanView, WindowEntry, never_expires, token_admission,
+        EndUserRequirement, EndUserSettingsInput, EndUserSettingsView, EndUserView, PlanChange,
+        PlanPeriod, PlanRateLimits, PlanSpec, PlanView, WindowEntry, never_expires,
+        token_admission,
     },
+    identity::{OrganizationId, ServiceAccountId, UserAccountId},
+    outbox::{EndUserRevoked, OutboxPayload},
+    semantic_cache,
 };
-use crate::persistence::AccountingStoreError;
+use crate::persistence::{AccountingStoreError, outbox, semantic_cache::SemanticCacheStore};
 
 /// What a reservation charges for its end user.
 #[derive(Clone, Debug)]
@@ -157,8 +161,9 @@ mod admission_scope_tests {
             org.id.0,
             account.id.0,
             "waiting-user",
-            None,
+            crate::domain::end_user::PlanChange::Set(None),
             false,
+            owner.id.0,
             Utc::now(),
         )
         .await
@@ -763,6 +768,62 @@ pub(crate) async fn find_or_create(
     Ok((id, plan_id, created, revoked))
 }
 
+/// Revoke the end user `id`, whose row the caller holds locked and found not
+/// revoked: set `revoked_at`, `revoked_by` and `revoked_reason` (which a
+/// trigger keeps from then on), end their response-cache entries (D-045),
+/// then put `end_user.revoked` on the outbox, all in the caller's
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+async fn mark_revoked(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    service_account_id: Uuid,
+    id: Uuid,
+    external_id: &str,
+    reason: Option<&str>,
+    actor: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), EndUserWriteError> {
+    let revoked_at: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE gateway.end_user
+         SET revoked_at = $2, revoked_by = $3, revoked_reason = $4,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND revoked_at IS NULL
+         RETURNING revoked_at",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(actor)
+    .bind(reason)
+    .fetch_one(&mut *conn)
+    .await?;
+    let partition =
+        semantic_cache::end_user_partition(ServiceAccountId(service_account_id), external_id);
+    SemanticCacheStore::end_partition(
+        conn,
+        OrganizationId(organization_id),
+        &partition,
+        Some(UserAccountId(actor)),
+    )
+    .await?;
+    let payload = OutboxPayload::EndUserRevoked(EndUserRevoked {
+        service_account_id: ServiceAccountId(service_account_id),
+        end_user_id: id,
+        end_user: external_id.to_owned(),
+        reason: reason.map(str::to_owned),
+        revoked_at,
+    });
+    outbox::emit(conn, OrganizationId(organization_id), &payload)
+        .await
+        .map_err(|error| match error {
+            outbox::OutboxError::Database(error) => EndUserWriteError::Store(error),
+            outbox::OutboxError::Encode(error) => {
+                EndUserWriteError::Store(sqlx::Error::Encode(Box::new(error)))
+            }
+        })?;
+    Ok(())
+}
+
 /// This period's allowance bucket of the user, created from their plan by
 /// the first request that needs it.
 #[allow(clippy::too_many_arguments)]
@@ -843,7 +904,7 @@ pub(crate) async fn balances(
 
 /// Why an admin write is refused once it reads the database.
 #[derive(Debug)]
-pub(crate) enum EndUserWriteError {
+pub enum EndUserWriteError {
     /// The service account, user or grant is not in the organization.
     NotFound,
     /// The service account has no end-user settings yet.
@@ -855,6 +916,8 @@ pub(crate) enum EndUserWriteError {
     PlanInUse,
     CreditReferenceConflict,
     ReversalReferenceConflict,
+    /// The end user is revoked (D-046): no new grant or plan change.
+    Revoked,
     Store(sqlx::Error),
 }
 
@@ -866,7 +929,7 @@ impl From<sqlx::Error> for EndUserWriteError {
 
 /// A write that may find its result already made by an earlier request.
 #[derive(Debug)]
-pub(crate) enum Written<T> {
+pub enum Written<T> {
     Created(T),
     Updated(T),
     Existing(T),
@@ -911,6 +974,7 @@ struct PlanViewRow {
 #[derive(FromRow)]
 struct EndUserViewRow {
     revoked_at: Option<DateTime<Utc>>,
+    revoked_reason: Option<String>,
     external_id: String,
     plan: Option<String>,
     effective_plan: Option<String>,
@@ -1007,6 +1071,7 @@ impl EndUserViewRow {
             .max(0);
         EndUserView {
             revoked_at: self.revoked_at,
+            revoked_reason: self.revoked_reason,
             id: self.external_id,
             plan: self.plan,
             effective_plan: self.effective_plan,
@@ -1122,7 +1187,7 @@ const PLAN_SELECT: &str = "SELECT p.name, p.allowance_minor, p.period, p.period_
 /// `$1` organization, `$2` service account, `$3` now. The period is the
 /// plan in force's; without one, the UTC calendar month.
 const END_USER_SELECT: &str =
-    "SELECT u.revoked_at, u.external_id, ap.name AS plan, ep.name AS effective_plan,
+    "SELECT u.revoked_at, u.revoked_reason, u.external_id, ap.name AS plan, ep.name AS effective_plan,
         s.currency::TEXT AS currency, w.period_start, w.period_end,
         COALESCE(ep.allowance_minor, 0) AS allowance_minor,
         COALESCE(b.consumed_minor, 0) AS allowance_spent_minor,
@@ -1554,48 +1619,82 @@ impl EndUserStore {
     }
 
     /// Put an end user on a plan (`None`: the default), creating them if
-    /// new. Takes effect from their next request.
+    /// new. Takes effect from their next request. With `revoke`, the
+    /// deprecated `PUT … {"revoked": true}`, the user is then revoked as
+    /// [`Self::revoke`] does, without a reason.
+    ///
+    /// A revoked user's plan cannot change (409 `end_user_revoked`), with
+    /// one exception kept for retries of that `PUT`: `revoke` with the plan
+    /// they already have (or none named) is the user as they are, and
+    /// changes nothing.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_end_user(
         conn: &mut PgConnection,
         organization_id: Uuid,
         service_account_id: Uuid,
         external_id: &str,
-        plan: Option<&str>,
-        revoked: bool,
+        plan: PlanChange<'_>,
+        revoke: bool,
+        actor: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Written<EndUserView>, EndUserWriteError> {
         if !Self::service_account_exists(conn, organization_id, service_account_id).await? {
             return Err(EndUserWriteError::NotFound);
         }
+        let (id, current_plan, created, revoked) =
+            find_or_create(conn, organization_id, service_account_id, external_id).await?;
         let plan_id = match plan {
-            Some(name) => {
-                if Self::setting_currency(conn, service_account_id)
-                    .await?
-                    .is_none()
+            PlanChange::Keep => current_plan,
+            PlanChange::Set(None) => None,
+            PlanChange::Set(Some(name)) => {
+                let found = Self::plan_id_by_name(conn, service_account_id, name).await?;
+                // For a revoked user an unknown plan is a change too, and
+                // refused as one.
+                if !revoked
+                    && Self::setting_currency(conn, service_account_id)
+                        .await?
+                        .is_none()
                 {
                     return Err(EndUserWriteError::SettingsMissing);
                 }
-                Some(
-                    Self::plan_id_by_name(conn, service_account_id, name)
-                        .await?
-                        .ok_or(EndUserWriteError::UnknownPlan)?,
-                )
+                Some(found.ok_or(if revoked {
+                    EndUserWriteError::Revoked
+                } else {
+                    EndUserWriteError::UnknownPlan
+                })?)
             }
-            None => None,
         };
-        let (id, _, created, _) =
-            find_or_create(conn, organization_id, service_account_id, external_id).await?;
+        if revoked {
+            if revoke && plan_id == current_plan {
+                let view =
+                    Self::end_user(conn, organization_id, service_account_id, external_id, now)
+                        .await?
+                        .ok_or(EndUserWriteError::NotFound)?;
+                return Ok(Written::Existing(view));
+            }
+            return Err(EndUserWriteError::Revoked);
+        }
         sqlx::query(
-            "UPDATE gateway.end_user SET plan_id = $1,
-                 revoked_at = COALESCE(revoked_at, CASE WHEN $3 THEN $4::timestamptz END),
-                 updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+            "UPDATE gateway.end_user SET plan_id = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2",
         )
         .bind(plan_id)
         .bind(id)
-        .bind(revoked)
-        .bind(now)
         .execute(&mut *conn)
         .await?;
+        if revoke {
+            mark_revoked(
+                conn,
+                organization_id,
+                service_account_id,
+                id,
+                external_id,
+                None,
+                actor,
+                now,
+            )
+            .await?;
+        }
         let view = Self::end_user(conn, organization_id, service_account_id, external_id, now)
             .await?
             .ok_or(EndUserWriteError::NotFound)?;
@@ -1604,6 +1703,66 @@ impl EndUserStore {
         } else {
             Written::Updated(view)
         })
+    }
+
+    /// Revoke an end user for good (D-046), creating them revoked if never
+    /// seen: `Existing` when they already were, whatever `reason` says (the
+    /// first reason is kept). In the same transaction, their response-cache
+    /// entries end and `end_user.revoked` is put on the outbox. Runs on the
+    /// caller's transaction, which must commit for any of it to hold.
+    pub async fn revoke(
+        conn: &mut PgConnection,
+        organization_id: Uuid,
+        service_account_id: Uuid,
+        external_id: &str,
+        reason: &str,
+        actor: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Written<EndUserView>, EndUserWriteError> {
+        if !Self::service_account_exists(conn, organization_id, service_account_id).await? {
+            return Err(EndUserWriteError::NotFound);
+        }
+        let (id, _, created, revoked) =
+            find_or_create(conn, organization_id, service_account_id, external_id).await?;
+        if !revoked {
+            mark_revoked(
+                conn,
+                organization_id,
+                service_account_id,
+                id,
+                external_id,
+                Some(reason),
+                actor,
+                now,
+            )
+            .await?;
+        }
+        let view = Self::end_user(conn, organization_id, service_account_id, external_id, now)
+            .await?
+            .ok_or(EndUserWriteError::NotFound)?;
+        Ok(if revoked {
+            Written::Existing(view)
+        } else if created {
+            Written::Created(view)
+        } else {
+            Written::Updated(view)
+        })
+    }
+
+    /// The end user, if they are revoked: what a repeated revocation
+    /// answers.
+    pub(crate) async fn revoked(
+        conn: &mut PgConnection,
+        organization_id: Uuid,
+        service_account_id: Uuid,
+        external_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<EndUserView>, sqlx::Error> {
+        Ok(
+            Self::end_user(conn, organization_id, service_account_id, external_id, now)
+                .await?
+                .filter(|view| view.revoked_at.is_some()),
+        )
     }
 
     /// Grant credits, once per reference: the same reference with the same
@@ -1624,7 +1783,7 @@ impl EndUserStore {
         let currency = Self::setting_currency(conn, service_account_id)
             .await?
             .ok_or(EndUserWriteError::SettingsMissing)?;
-        let (end_user_id, _, _, _) =
+        let (end_user_id, _, _, revoked) =
             find_or_create(conn, organization_id, service_account_id, external_id).await?;
         let existing = sqlx::query_as::<_, (Uuid, Uuid, i64, Option<DateTime<Utc>>)>(
             "SELECT id, end_user_id, amount_minor, expires_at FROM gateway.end_user_credit_grant
@@ -1643,6 +1802,10 @@ impl EndUserStore {
                 .await?
                 .ok_or(EndUserWriteError::NotFound)?;
             return Ok(Written::Existing(view));
+        }
+        // A grant made before the revocation is returned above; no new one.
+        if revoked {
+            return Err(EndUserWriteError::Revoked);
         }
         if input.expired(now) {
             return Err(EndUserWriteError::Expired);

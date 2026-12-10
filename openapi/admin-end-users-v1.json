@@ -1303,6 +1303,147 @@
           }
         }
       }
+    },
+    "/api/admin/v1/organizations/{org}/service-accounts/{service_account_id}/end-users/{end_user}/revocation": {
+      "post": {
+        "operationId": "revokeEndUser",
+        "summary": "Revoke an end user for good",
+        "description": "Permission `end_user_write`. Audited as `end_user.revoke`; sends the `end_user.revoked` webhook once. From this commit every new request naming the user is refused with 403 `end_user_revoked` before anything is reserved, and their end-user-scoped cache entries are ended. Never undone: plan writes cannot clear `revoked_at`. Their plan, spend, credits, grants, reversals, usage and traces are kept, and requests already accepted may finish and settle. An ID the gateway has never seen is created revoked. No `If-Match`.",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "description": "Organization id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "service_account_id",
+            "in": "path",
+            "required": true,
+            "description": "The app's service account, in the organization.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "end_user",
+            "in": "path",
+            "required": true,
+            "description": "The app's ID for its user, percent-encoded: 1–256 bytes of UTF-8, no control characters, no leading or trailing whitespace.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 768
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional; when absent it is derived from the end user. A repeated revocation answers 200 with the user as they are, whatever the key or reason.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EndUserRevocationInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/WriteBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "`not_found`: the service account does not exist in the organization.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "Already revoked: the user as they are, with the first `revoked_at`.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndUser"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Revoked now (created revoked if never seen).",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndUser"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`idempotency_in_progress`, or `idempotency_conflict` when the key was used for another write.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`invalid_end_user_revocation` or `request_body_unprocessable`.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1731,7 +1872,8 @@
           "version",
           "created_at",
           "updated_at",
-          "revoked_at"
+          "revoked_at",
+          "revoked_reason"
         ],
         "properties": {
           "id": {
@@ -1834,6 +1976,13 @@
             ],
             "format": "date-time",
             "description": "The first revocation time. Null while active; plan writes cannot clear it."
+          },
+          "revoked_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app's reason for the revocation. Null while active, and for a revocation made through the deprecated `PUT … {\"revoked\": true}`."
           }
         }
       },
@@ -2046,6 +2195,21 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "EndUserRevocationInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The app's reason (for example `account_deleted`), sent in the `end_user.revoked` webhook; not blank."
           }
         }
       }

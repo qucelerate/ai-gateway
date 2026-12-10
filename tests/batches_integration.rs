@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[path = "support/forward_native_db.rs"]
+mod forward_native_db;
+
 const PEPPER: &str = "batches-test-pepper-0000000000000000";
 /// What one test line holds: its input bound (99 tokens) at the batch
 /// input price of 2, and its whole output cap of 10 at 6.
@@ -45,8 +48,11 @@ async fn serve(app: Router) -> String {
     format!("http://{address}")
 }
 
-/// One OpenAI deployment that serves chat and chat batches. `fast` has a
-/// batch route; `plain` routes chat only.
+/// An OpenAI deployment that serves chat and chat batches, and one that
+/// serves chat only. `fast` has a batch route; `single` routes chat only,
+/// to the first, so batches on its default batch route; `plain` routes
+/// chat only, to the second, so has no batch route; `mixed` routes chat to
+/// the first and a third whose batch price is in euros, so has none either.
 fn manifest() -> CatalogManifest {
     let capability = |operation: &str| {
         json!({
@@ -55,14 +61,16 @@ fn manifest() -> CatalogManifest {
             "chat_input_count_mode": "unsupported"
         })
     };
-    let price = |operation: &str, input: i64, output: i64| {
+    let price = |deployment: &str, operation: &str, input: i64, output: i64| {
         json!({
-            "deployment": "chat-a", "operation": operation, "input_minor_per_token": input,
+            "deployment": deployment, "operation": operation, "input_minor_per_token": input,
             "output_minor_per_token": output, "cached_input_minor_per_token": 0,
             "reasoning_minor_per_token": 0, "other_minor_per_token": 0, "currency": "USD",
             "source": "batches-test", "source_version": "v1", "confidence": "known"
         })
     };
+    let mut euro_batch = price("chat-c", "chat_batch", 2, 6);
+    euro_batch["currency"] = "EUR".into();
     serde_json::from_value(json!({
         "release": {"version": "batches-1"},
         "providers": [{"adapter_instance_key": "openai-main", "family": "openai"}],
@@ -70,13 +78,25 @@ fn manifest() -> CatalogManifest {
                          "adapter_instance_key": "openai-main",
                          "capabilities": [capability("chat"), capability("chat_batch"),
                                           capability("embeddings"),
-                                          capability("embeddings_batch")]}],
-        "prices": [price("chat", 4, 12), price("chat_batch", 2, 6),
-                   price("embeddings", 1, 0), price("embeddings_batch", 1, 0)],
+                                          capability("embeddings_batch")]},
+                        {"name": "chat-b", "model": "gpt-single", "location": null,
+                         "adapter_instance_key": "openai-main",
+                         "capabilities": [capability("chat")]},
+                        {"name": "chat-c", "model": "gpt-euro", "location": null,
+                         "adapter_instance_key": "openai-main",
+                         "capabilities": [capability("chat"), capability("chat_batch")]}],
+        "prices": [price("chat-a", "chat", 4, 12), price("chat-a", "chat_batch", 2, 6),
+                   price("chat-a", "embeddings", 1, 0),
+                   price("chat-a", "embeddings_batch", 1, 0), price("chat-b", "chat", 4, 12),
+                   price("chat-c", "chat", 4, 12),
+                   euro_batch],
         "routes": [
             {"alias": "fast", "operation": "chat", "deployment": "chat-a"},
             {"alias": "fast", "operation": "chat_batch", "deployment": "chat-a"},
-            {"alias": "plain", "operation": "chat", "deployment": "chat-a"},
+            {"alias": "single", "operation": "chat", "deployment": "chat-a"},
+            {"alias": "plain", "operation": "chat", "deployment": "chat-b"},
+            {"alias": "mixed", "operation": "chat", "deployment": "chat-a"},
+            {"alias": "mixed", "operation": "chat", "deployment": "chat-c"},
             {"alias": "embed", "operation": "embeddings_batch", "deployment": "chat-a"}
         ]
     }))
@@ -275,7 +295,25 @@ async fn reserved_in_budget(pool: &PgPool, org: OrganizationId) -> i64 {
 
 #[tokio::test]
 async fn a_batch_is_validated_routed_and_reserved_whole_before_it_is_accepted() {
-    let Some(url) = database_url() else {
+    batch_validated_routed_and_reserved(false).await;
+}
+
+#[tokio::test]
+async fn forward_native_batch_stamps_original_roots_through_real_multirow_writer() {
+    batch_validated_routed_and_reserved(true).await;
+}
+
+async fn batch_validated_routed_and_reserved(enrolled: bool) {
+    // Enrollment is permanent: the enrolled variant runs on the disposable
+    // database rather than consuming the shared one's scope slots.
+    let url = if enrolled {
+        forward_native_db::forward_native_database()
+            .await
+            .map(|database| database.app_url)
+    } else {
+        database_url()
+    };
+    let Some(url) = url else {
         return;
     };
     let _sweep = FILE_SWEEP.lock().await;
@@ -309,6 +347,10 @@ async fn a_batch_is_validated_routed_and_reserved_whole_before_it_is_accepted() 
         base: serve(gateway::transport::router(state)).await,
     };
     let tenant = tenant(&pool, 1_000_000).await;
+    if enrolled {
+        sqlx::query("SELECT gateway.enroll_forward_native_scope(organization_id,id) FROM gateway.service_account WHERE organization_id=$1")
+            .bind(tenant.org.0).execute(&pool).await.unwrap();
+    }
     let bearer = &tenant.bearer;
 
     // Upload: the file is stored and read back as written.
@@ -347,6 +389,11 @@ async fn a_batch_is_validated_routed_and_reserved_whole_before_it_is_accepted() 
     assert_eq!(batch["input_file_id"], file_id);
     let held = reservations(&pool, tenant.org).await;
     assert_eq!(held.len(), 3);
+    if enrolled {
+        let roots:i64=sqlx::query_scalar("SELECT count(*) FROM gateway.accounting_reservation WHERE organization_id=$1 AND id=native_root_reservation_id AND idempotency_key=native_root_idempotency_key")
+            .bind(tenant.org.0).fetch_one(&pool).await.unwrap();
+        assert_eq!(roots, 3);
+    }
     // The message's tokenizer bound at 2 and the whole cap of 10 at 6:
     // 258 each.
     for (state, amount, ttl, in_batch) in &held {
@@ -801,6 +848,133 @@ async fn a_batch_no_budget_covers_is_refused_with_nothing_held() {
         )
         .await;
     assert_eq!(status, 200, "{accepted}");
+}
+
+/// An alias with no batch route batches on its chat route's deployment
+/// when that deployment has a batch capability and price: natively, at the
+/// batch price, in one job with an explicit route's lines there, and
+/// recorded against the alias's chat route.
+#[tokio::test]
+async fn an_alias_with_no_batch_route_batches_on_its_chat_deployment() {
+    let Some(url) = database_url() else {
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .unwrap();
+    gateway::persistence::migrations::run(&pool).await.unwrap();
+    let vars = [
+        ("DATABASE_URL", url.clone()),
+        ("GATEWAY_PROFILE", "api".to_owned()),
+        ("BIND_ADDR", "127.0.0.1:0".to_owned()),
+        ("API_KEY_PEPPER", PEPPER.to_owned()),
+        ("OPENAI_API_KEY", "sk-batches".to_owned()),
+        ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1".to_owned()),
+    ];
+    let config = AppConfig::from_lookup(GatewayCommand::Run, &|name: &str| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    })
+    .unwrap();
+    let state = gateway::application::connect(&config)
+        .await
+        .unwrap()
+        .with_trace_objects(Some(
+            Arc::new(MemoryTraceObjects::default()) as Arc<dyn TraceObjects>
+        ));
+    let client = Client {
+        http: reqwest::Client::new(),
+        base: serve(gateway::transport::router(state)).await,
+    };
+    let tenant = tenant(&pool, 1_000_000).await;
+
+    // The served version carries the default route beside the declared
+    // ones, under the chat route's id; `plain`'s deployment has no batch
+    // capability, so it gets none.
+    let document: Value = sqlx::query_scalar(
+        "SELECT v.document FROM gateway.config_feed f
+         JOIN gateway.config_version v ON v.organization_id = f.organization_id
+          AND v.id = f.version_id
+         WHERE f.organization_id = $1 AND f.kind = 'version'
+         ORDER BY f.sequence DESC LIMIT 1",
+    )
+    .bind(tenant.org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let routes = document["routes"].as_array().unwrap();
+    let route = |alias: &str, operation: &str| {
+        routes
+            .iter()
+            .find(|route| route["alias"] == alias && route["operation"] == operation)
+            .cloned()
+    };
+    let chat = route("single", "chat").unwrap();
+    let batch = route("single", "chat_batch").expect("a default batch route");
+    assert_eq!(batch["route_id"], chat["route_id"]);
+    assert_eq!(batch["deployment"], "chat-a");
+    assert_eq!(batch["price"]["input_minor_per_token"], 2);
+    assert_eq!(batch["capability"]["max_output_tokens"], 64);
+    assert!(route("plain", "chat_batch").is_none());
+    // A route's deployments share a currency: batch prices in two leave
+    // the alias without a default rather than dropping one of them.
+    assert!(route("mixed", "chat").is_some());
+    assert!(route("mixed", "chat_batch").is_none());
+    assert!(route("single", "embeddings_batch").is_none());
+    assert_eq!(
+        routes
+            .iter()
+            .filter(|route| route["alias"] == "fast" && route["operation"] == "chat_batch")
+            .count(),
+        1,
+        "an explicit batch route is not defaulted again"
+    );
+
+    // Its lines are reserved at the batch price and share the explicit
+    // route's job on the same deployment.
+    let content = [line("a", "single"), line("b", "fast")].join("\n");
+    let (_, file) = client.upload(&tenant.bearer, "batch", &content).await;
+    let (status, accepted) = client
+        .create(
+            &tenant.bearer,
+            "defaulted",
+            json!({"input_file_id": file["id"], "endpoint": "/v1/chat/completions",
+                   "completion_window": "24h"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{accepted}");
+    let held = reservations(&pool, tenant.org).await;
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|row| row.1 == LINE_HOLD), "{held:?}");
+    let recorded: Vec<(String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT catalog_operation, catalog_route_id, catalog_price_source
+         FROM gateway.accounting_reservation
+         WHERE organization_id = $1 AND deployment = 'chat-a'
+         ORDER BY catalog_route_id = $2 DESC",
+    )
+    .bind(tenant.org.0)
+    .bind(Uuid::parse_str(chat["route_id"].as_str().unwrap()).unwrap())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, "chat_batch");
+    assert_eq!(
+        recorded[0].1.map(|id| id.to_string()).as_deref(),
+        chat["route_id"].as_str()
+    );
+    let (jobs, modes): (i64, Vec<String>) = sqlx::query_as(
+        "SELECT count(*), array_agg(DISTINCT mode) FROM gateway.batch_job
+         WHERE organization_id = $1",
+    )
+    .bind(tenant.org.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((jobs, modes), (1, vec!["native".to_owned()]));
 }
 
 #[tokio::test]

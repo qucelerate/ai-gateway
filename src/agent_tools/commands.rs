@@ -224,12 +224,15 @@ Commands:
   tokens create AGENT --name N [--expires-in-days D] [--service-account-id SA] | revoke AGENT TOKEN
   service-accounts list | get ID | create --name N | delete ID
   keys list SA | get SA KEY | create SA --scopes inference,embeddings[,catalog-read][,mcp] [--expires-at TIME]
-       | rotate SA KEY | revoke SA KEY
+       [--idempotency required|generated] | rotate SA KEY | revoke SA KEY
+       (generated: the key makes a missing Idempotency-Key, for OpenAI SDKs; fixed
+       for the key's life, copied on rotation)
   end-users settings SA | configure SA --currency C [--requirement optional|required]
        [--default-plan P] | plans SA | plan-set SA PLAN --allowance MINOR
        [--period monthly|weekly|daily|days] [--period-days N] [--requests-per-minute N]
        [--tokens-per-minute N] [--max-concurrent N] | plan-delete SA PLAN
        | list SA | get SA USER | assign SA USER --plan P|default
+       | revoke SA USER --reason TEXT (permanent: the user is never served again)
        (plan-set replaces the whole plan: what it leaves out is monthly, unlimited)
   credits list SA USER | grant SA USER --reference R --amount MINOR [--expires-at TIME]
        | reverse SA USER GRANT --reference R --amount MINOR --reason TEXT
@@ -398,6 +401,9 @@ fn command(words: &[&str], args: &mut Args, read_json: JsonSource) -> Result<Cal
             let scopes = args.require("scopes")?;
             let mut body = json!({ "scopes": scopes.split(',').map(wire_scope).collect::<Result<Vec<_>, _>>()? });
             body["expires_at"] = args.take("expires-at").map_or(Value::Null, Value::String);
+            if let Some(idempotency) = args.take("idempotency") {
+                body["idempotency"] = json!(wire_idempotency(&idempotency)?);
+            }
             Call::new("POST", format!("{}/keys", service_account(account))).body(body)
         }
         ["keys", "rotate", account, key] => {
@@ -465,6 +471,10 @@ fn command(words: &[&str], args: &mut Args, read_json: JsonSource) -> Result<Cal
             Call::new("PUT", end_user(account, user))
                 .body(json!({ "plan": plan }))
                 .precondition(Precondition::Fetch(end_user(account, user)))
+        }
+        ["end-users", "revoke", account, user] => {
+            Call::new("POST", format!("{}/revocation", end_user(account, user)))
+                .body(json!({ "reason": args.require("reason")? }))
         }
         ["credits", "list", account, user] => {
             Call::get(format!("{}/credit-grants", end_user(account, user)))
@@ -912,6 +922,17 @@ fn number(value: &str, name: &str) -> Result<u64, String> {
 
 /// An API key scope as the API spells it: `inference`, `catalog-read` and
 /// `CatalogRead` all mean `CatalogRead`.
+/// A key's `idempotency` setting (D-048) as the API spells it.
+fn wire_idempotency(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "required" => Ok("required"),
+        "generated" => Ok("generated"),
+        _ => Err(format!(
+            "unknown idempotency `{value}`; expected required or generated"
+        )),
+    }
+}
+
 fn wire_scope(scope: &str) -> Result<&'static str, String> {
     match scope
         .trim()
@@ -1019,6 +1040,34 @@ mod tests {
             Some(json!({ "scopes": ["Inference", "CatalogRead"], "expires_at": null }))
         );
         assert!(plan_of(&["keys", "create", "sa", "--scopes", "everything"]).is_err());
+        let call = plan_of(&[
+            "keys",
+            "create",
+            "sa",
+            "--scopes",
+            "inference",
+            "--idempotency",
+            "generated",
+        ])
+        .unwrap();
+        assert_eq!(
+            call.body,
+            Some(
+                json!({ "scopes": ["Inference"], "expires_at": null, "idempotency": "generated" })
+            )
+        );
+        assert!(
+            plan_of(&[
+                "keys",
+                "create",
+                "sa",
+                "--scopes",
+                "inference",
+                "--idempotency",
+                "auto"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1112,6 +1161,26 @@ mod tests {
             format!("{ORG}/service-accounts/sa/end-users/u/credit-grants/g-1/reversals")
         );
         assert!(plan_of(&["credits", "grant", "sa", "u", "--amount", "10"]).is_err());
+    }
+
+    #[test]
+    fn revokes_an_end_user_with_a_reason() {
+        let call = plan_of(&[
+            "end-users",
+            "revoke",
+            "sa",
+            "user/7",
+            "--reason",
+            "account_deleted",
+        ])
+        .unwrap();
+        assert_eq!(call.method, "POST");
+        assert_eq!(
+            call.path,
+            format!("{ORG}/service-accounts/sa/end-users/user%2F7/revocation")
+        );
+        assert_eq!(call.body, Some(json!({ "reason": "account_deleted" })));
+        assert!(plan_of(&["end-users", "revoke", "sa", "u"]).is_err());
     }
 
     #[test]

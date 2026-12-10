@@ -84,7 +84,7 @@
         },
         "responses": {
           "200": {
-            "description": "Completed chat response",
+            "description": "Completed chat response; with `stream: true`, OpenAI-format server-sent events (D-049)",
             "content": {
               "application/json": {
                 "schema": {
@@ -99,6 +99,18 @@
                       "choices": [],
                       "usage": null
                     }
+                  }
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "`data: ` lines, each a `ChatCompletionChunk`, ending with `data: [DONE]`."
+                },
+                "examples": {
+                  "streamed": {
+                    "value": "data: {\"id\":\"chatcmpl-request-id\",\"object\":\"chat.completion.chunk\",\"created\":1765324800,\"model\":\"chat-default\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-request-id\",\"object\":\"chat.completion.chunk\",\"created\":1765324800,\"model\":\"chat-default\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
                   }
                 }
               }
@@ -2033,7 +2045,8 @@
       "IdempotencyKey": {
         "name": "Idempotency-Key",
         "in": "header",
-        "required": true,
+        "required": false,
+        "description": "Required by an API key created with `idempotency: required` (the default): without it the request is refused with 400 `idempotency_key_required`. With a key created with `idempotency: generated`, a request without it gets one made for it (`auto-<uuid>`), so each such request, and each retry of it, is a new request. A key the client sends is always honored.",
         "schema": {
           "type": "string",
           "minLength": 1,
@@ -2422,7 +2435,29 @@
           "max_tokens": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 4096
+            "maximum": 1048576,
+            "description": "The most output tokens to generate. A ceiling only: the deployment's own output limit and what the budget can cover lower it. Not with `max_completion_tokens`."
+          },
+          "max_completion_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1048576,
+            "description": "OpenAI's newer name for `max_tokens`, which OpenAI clients send in its place (D-049). A request sends one or the other; both is refused with `max_tokens_invalid`."
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "On `/chat/completions`, `true` streams the answer as OpenAI's server-sent `chat.completion.chunk` events, ending with `data: [DONE]` (D-049). The native stream, `/chat/completions/stream`, ignores it. A batch line may not set it."
+          },
+          "stream_options": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "include_usage": {
+                "type": "boolean",
+                "description": "Send a last chunk, with empty `choices`, whose `usage` holds `prompt_tokens`, `completion_tokens` and `total_tokens`."
+              }
+            },
+            "description": "Options of an OpenAI-format stream (D-049); ignored otherwise."
           },
           "user": {
             "type": "string",
@@ -2579,6 +2614,15 @@
         "properties": {
           "id": {
             "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "const": "chat.completion",
+            "description": "OpenAI's object type (D-049)."
+          },
+          "created": {
+            "type": "integer",
+            "description": "When the response was made, in Unix seconds, as OpenAI's `created` (D-049)."
           },
           "model": {
             "type": "string"
@@ -4440,6 +4484,151 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 1000000
+              }
+            }
+          }
+        }
+      },
+      "ChatCompletionChunk": {
+        "type": "object",
+        "description": "One server-sent event of an OpenAI-format stream (`stream: true` on `/chat/completions`, D-049), as `data: <chunk>`; the stream ends with `data: [DONE]`. An error after the stream has started is sent as `data: {\"error\": {...}}` and the stream closes without `[DONE]`.",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`chatcmpl-` and the request id, the same on every chunk."
+          },
+          "object": {
+            "type": "string",
+            "const": "chat.completion.chunk"
+          },
+          "created": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string",
+            "description": "The model alias the request named."
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "index",
+                "delta"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "delta": {
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "type": "string",
+                      "const": "assistant",
+                      "description": "On a choice's first chunk."
+                    },
+                    "content": {
+                      "type": "string"
+                    },
+                    "reasoning_content": {
+                      "type": "string",
+                      "description": "The model's reasoning, where the provider streams it."
+                    },
+                    "refusal": {
+                      "type": "string"
+                    },
+                    "tool_calls": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "index"
+                        ],
+                        "properties": {
+                          "index": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "id": {
+                            "type": "string",
+                            "description": "On the call's first delta."
+                          },
+                          "type": {
+                            "type": "string",
+                            "const": "function",
+                            "description": "On the call's first delta."
+                          },
+                          "function": {
+                            "type": "object",
+                            "properties": {
+                              "name": {
+                                "type": "string",
+                                "description": "On the call's first delta."
+                              },
+                              "arguments": {
+                                "type": "string",
+                                "description": "A fragment of the arguments' JSON; concatenate them in order."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "finish_reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "stop",
+                    "length",
+                    "tool_calls",
+                    "content_filter",
+                    null
+                  ]
+                }
+              }
+            }
+          },
+          "usage": {
+            "type": "object",
+            "description": "On the last chunk (whose `choices` is empty), when `stream_options.include_usage` is true.",
+            "properties": {
+              "prompt_tokens": {
+                "type": "integer"
+              },
+              "completion_tokens": {
+                "type": "integer"
+              },
+              "total_tokens": {
+                "type": "integer"
+              },
+              "completion_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "reasoning_tokens": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "prompt_tokens_details": {
+                "type": "object",
+                "properties": {
+                  "cached_tokens": {
+                    "type": "integer"
+                  }
+                }
               }
             }
           }

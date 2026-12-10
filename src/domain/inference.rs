@@ -1353,8 +1353,25 @@ pub struct StreamChoiceDelta {
     pub choice_index: u32,
     pub content_delta: Option<String>,
     pub refusal_delta: Option<String>,
+    /// The model's reasoning, where the provider streams it as text
+    /// (`reasoning_content` on OpenAI-compatible servers such as llama.cpp
+    /// and vLLM). Only the OpenAI-format stream passes it on (D-049); the
+    /// native stream, the response, traces and the cache leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_delta: Option<String>,
     #[serde(default)]
     pub annotations: Vec<Annotation>,
+}
+
+impl StreamChoiceDelta {
+    /// Whether the delta carries only reasoning: nothing the native stream,
+    /// the response or the cache keeps.
+    pub fn is_reasoning_only(&self) -> bool {
+        self.reasoning_delta.is_some()
+            && self.content_delta.is_none()
+            && self.refusal_delta.is_none()
+            && self.annotations.is_empty()
+    }
 }
 
 impl fmt::Debug for StreamChoiceDelta {
@@ -1368,6 +1385,10 @@ impl fmt::Debug for StreamChoiceDelta {
             .field(
                 "refusal_delta",
                 &self.refusal_delta.as_ref().map(|_| "REDACTED"),
+            )
+            .field(
+                "reasoning_delta",
+                &self.reasoning_delta.as_ref().map(|_| "REDACTED"),
             )
             .field("annotations", &self.annotations)
             .finish()

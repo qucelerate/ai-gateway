@@ -398,6 +398,12 @@ pub(crate) fn check_capabilities(
     check_tools(alias, request)
 }
 
+/// Why a request with tools is refused by an alias whose deployments are
+/// not all set to take them (D-032), and where an administrator sets it
+/// (Phase 20): self-hosted and other OpenAI-compatible deployments start
+/// without it.
+pub(crate) const TOOLS_NOT_SET_DETAIL: &str = "this model alias does not take tools: not every deployment it routes to is set to take them. An organization administrator turns on Tool calling for each of them in the admin console (Providers & catalog, Edit on the deployment) or through the admin catalog API (the chat capability's tools), which publishes a new catalog release";
+
 /// Refuses a request that uses tools where `alias` cannot serve them as
 /// asked (D-032), before anything is reserved.
 pub(crate) fn check_tools(
@@ -408,9 +414,7 @@ pub(crate) fn check_tools(
         return Ok(());
     }
     if !alias.tools {
-        return Err(InferenceFacadeError::ToolsUnsupported(
-            "this model alias does not take tools: not every deployment it routes to is set to take them",
-        ));
+        return Err(InferenceFacadeError::ToolsUnsupported(TOOLS_NOT_SET_DETAIL));
     }
     if alias.mixed_tool_call_ids {
         return Err(InferenceFacadeError::ToolsUnsupported(
@@ -1974,6 +1978,7 @@ mod tests {
                 api_key_id: None,
                 scopes: vec![ApiKeyScope::Inference],
                 end_user: None,
+                idempotency: Default::default(),
             },
             &alias,
             CorrelationId::new(),
@@ -2010,6 +2015,7 @@ mod tests {
                 api_key_id: None,
                 scopes: vec![ApiKeyScope::Inference],
                 end_user: None,
+                idempotency: Default::default(),
             },
             &alias,
             CorrelationId::new(),
@@ -2041,6 +2047,7 @@ mod tests {
                 api_key_id: None,
                 scopes: vec![ApiKeyScope::Inference],
                 end_user: None,
+                idempotency: Default::default(),
             },
             &alias,
             CorrelationId::new(),
@@ -2066,6 +2073,7 @@ mod tests {
             api_key_id: None,
             scopes: vec![ApiKeyScope::Inference],
             end_user: None,
+            idempotency: Default::default(),
         };
         let same_identity = base_identity.clone();
         let other_org_identity = VerifiedIdentity {
@@ -2277,6 +2285,7 @@ mod tests {
             api_key_id: None,
             scopes: vec![ApiKeyScope::Inference],
             end_user: None,
+            idempotency: Default::default(),
         };
         let tripped = identity(OrganizationId::new());
         let alias = facade

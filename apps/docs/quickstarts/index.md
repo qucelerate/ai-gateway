@@ -15,6 +15,7 @@ If you can sign in to your organization's admin console, its **Playground** page
 [Image generation](/quickstarts/image-generation.md)  
 [Audio](/quickstarts/audio.md)  
 [Realtime voice](/quickstarts/realtime.md)  
+[OpenAI SDK and coding agents](/quickstarts/openai-sdk.md)  
 [Gemini API apps](/quickstarts/gemini-api.md)  
 [MCP servers](/quickstarts/mcp.md)  
 [Embeddings](/quickstarts/embeddings.md)  

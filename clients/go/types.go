@@ -246,7 +246,7 @@ func JSONSchemaFormat(name, description string, schema json.RawMessage, strict *
 }
 
 // ChatRequest is the body of a chat call. Temperature (0 to 2) and
-// MaxTokens (1 to 4096) are optional; use Float and Int to set them.
+// MaxTokens (1 to 1048576) are optional; use Float and Int to set them.
 type ChatRequest struct {
 	Model       string    `json:"model"`
 	Messages    []Message `json:"messages"`

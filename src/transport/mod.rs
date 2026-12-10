@@ -45,3 +45,4 @@ pub mod webhooks;
 pub use http::{data_plane_router, router};
 
 pub(crate) mod native_stream;
+pub(crate) mod openai_stream;

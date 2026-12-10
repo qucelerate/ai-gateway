@@ -1689,16 +1689,17 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE TRIGGER {trigger} BEFORE UPDATE OF state ON gateway.accounting_reservation
+    catalog_ddl(
+        &pool,
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE UPDATE OF state ON gateway.accounting_reservation
          FOR EACH ROW WHEN (NEW.organization_id = '{}' AND NEW.realtime_response = 1
                             AND NEW.state = 'released')
          EXECUTE FUNCTION {function}",
-        org.0
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
+            org.0
+        ),
+    )
+    .await;
 
     // The provider will not open the session: the response's hold fails to
     // release, the session's own is released anyway, and the hold is
@@ -1708,12 +1709,11 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
         held.len() == 2 && held.iter().all(|held| held.1 == "released")
     })
     .await;
-    sqlx::query(AssertSqlSafe(format!(
-        "DROP TRIGGER {trigger} ON gateway.accounting_reservation"
-    )))
-    .execute(&pool)
-    .await
-    .unwrap();
+    catalog_ddl(
+        &pool,
+        format!("DROP TRIGGER {trigger} ON gateway.accounting_reservation"),
+    )
+    .await;
     sqlx::query(AssertSqlSafe(format!("DROP FUNCTION {function}")))
         .execute(&pool)
         .await
@@ -1725,6 +1725,31 @@ async fn a_failed_release_leaves_the_sessions_own_released() {
     assert!(refused.is_err());
     assert_eq!(held[0], own("released"));
     assert_eq!(in_flight(&pool, policy).await, 0);
+}
+
+/// Runs `sql`, which changes a gateway table's triggers, holding the
+/// migration run's advisory lock: the other tests here run migrations, whose
+/// grants update the same catalog rows, and concurrent updates fail with
+/// `tuple concurrently updated`. Polled, as the migration run polls it.
+async fn catalog_ddl(pool: &PgPool, sql: String) {
+    let mut connection = pool.acquire().await.unwrap();
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(gateway::persistence::migrations::MIGRATION_LOCK_KEY)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let result = sqlx::query(AssertSqlSafe(sql))
+        .execute(&mut *connection)
+        .await;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(gateway::persistence::migrations::MIGRATION_LOCK_KEY)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    result.unwrap();
 }
 
 /// A turn of the fake Gemini Live, as Gemini sends one: the user's words,

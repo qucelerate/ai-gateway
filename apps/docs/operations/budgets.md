@@ -41,16 +41,21 @@ A budget is not a ceiling on your provider's invoice. The provider bills from it
 
 ### Revoking an app user
 
-Versioned `PUT …/service-accounts/{id}/end-users/{end_user}` accepts
-`revoked: true` alongside `plan` (which may be null). It permanently blocks new
-admissions, including free requests and purchased-credit spending. The first
-`revoked_at` time stays set when later requests omit revocation or send false.
-For an unseen ID, use `If-Match: "v0"`; otherwise use the observed version.
+When the app deletes or bans an account, revoke its end user for good:
 
-This is an API operation; it does not add an admin-console control. Balances,
-purchase/refund references and usage records stay available. Previously accepted
-reservations and batches may finish and settle. The owning application must stop
-issuing new work for the deleted account and apply its retention policy.
+```http
+POST …/service-accounts/{id}/end-users/{end_user}/revocation
+{"reason": "account_deleted"}
+```
+
+- From that commit, every new request naming the user is refused with `403 end_user_revoked` before anything is reserved, even a free request or one that would spend purchased credits. Requests already accepted, batches included, may finish and settle.
+- The answer is the user, `201` when revoked now and `200` when they already were (whatever the reason or `Idempotency-Key`, which is optional and derived from the user when absent), so a deletion worker can simply retry until it gets either. An ID the gateway has never seen is created revoked, so a user deleted before their first request is refused on it.
+- It is never undone: `revoked_at` and `revoked_reason` never change. Plan changes and new grants are refused with `409 end_user_revoked`; reversals of earlier grants still work.
+- Their plan, allowance spend, credit balance, grants, reversals, usage and traces stay as they were and stay listed. The user's own response-cache entries end in the same commit.
+- The `end_user.revoked` webhook event is sent once, with the app's ID for the user and its reason.
+- Needs `end_user_write`. In the console: *Identities → a service account → End users → Revoke*, which then marks the user *Revoked*. `gwctl end-users revoke SA USER --reason TEXT` and the `revoke_end_user` MCP tool do the same.
+
+The older `PUT …/end-users/{end_user}` with `"revoked": true` still works and is deprecated; it records no reason. The app remains responsible for its own retention of the account's data.
 
 ### Binding new admissions to a user version and deadline
 

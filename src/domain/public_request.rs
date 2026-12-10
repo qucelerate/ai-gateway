@@ -26,6 +26,11 @@ pub const MAX_TEXT_BYTES: usize = 128 * 1024;
 /// `max_input_bytes` are what bound a prompt in practice; a 128 KiB bound
 /// here would refuse prompts past about 30,000 tokens whatever they allow.
 pub const MAX_CHAT_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// The most output tokens a chat request may ask for (D-049). A request's
+/// `max_tokens` is only a ceiling: the deployment's own `max_output_tokens`
+/// and what the budget can cover lower it, so this bound only keeps the
+/// number sane. Coding agents ask for 32,000 and more.
+pub const MAX_OUTPUT_TOKENS: u32 = 1_048_576;
 /// Tools one request may define, and calls one message may carry (D-032).
 pub const MAX_TOOLS: usize = 128;
 pub const MAX_TOOL_CALLS: usize = 128;
@@ -42,6 +47,18 @@ pub struct ChatBody {
     pub messages: Vec<PublicMessage>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// OpenAI's newer name for `max_tokens`, which OpenAI clients send in
+    /// its place (Phase 20); a request may send one or the other.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
+    /// `true` streams the answer in OpenAI's `chat.completion.chunk` format
+    /// (D-049). Read by the transport; a batch line may not set it.
+    #[serde(default)]
+    pub stream: Option<bool>,
+    /// What an OpenAI-format stream adds (D-049): `include_usage` sends the
+    /// usage as a last chunk.
+    #[serde(default)]
+    pub stream_options: Option<PublicStreamOptions>,
     /// OpenAI's end-user field: the app's user, where `Gateway-End-User`
     /// is not sent (D-028).
     #[serde(default)]
@@ -60,6 +77,15 @@ pub struct ChatBody {
     /// `medium`, `high`, `xhigh` or `max`; absent, the provider's default.
     #[serde(default)]
     pub reasoning_effort: Option<Value>,
+}
+
+/// OpenAI's `stream_options` (D-049).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicStreamOptions {
+    /// Send a last chunk with the request's usage.
+    #[serde(default)]
+    pub include_usage: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -713,10 +739,11 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
     {
         return Err(RequestBoundError::TemperatureInvalid);
     }
-    if body
-        .max_tokens
-        .is_some_and(|value| !(1..=4096).contains(&value))
-    {
+    if body.max_tokens.is_some() && body.max_completion_tokens.is_some() {
+        return Err(RequestBoundError::MaxTokensInvalid);
+    }
+    let max_tokens = body.max_tokens.or(body.max_completion_tokens);
+    if max_tokens.is_some_and(|value| !(1..=MAX_OUTPUT_TOKENS).contains(&value)) {
         return Err(RequestBoundError::MaxTokensInvalid);
     }
     Ok((
@@ -724,7 +751,7 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
         ChatRequest {
             messages,
             temperature: body.temperature,
-            max_tokens: body.max_tokens,
+            max_tokens,
             tools,
             tool_choice,
             parallel_tool_calls: body.parallel_tool_calls,
@@ -1039,6 +1066,10 @@ pub fn embedding_request(
 #[derive(Debug, Serialize)]
 pub struct ChatBodyResponse {
     pub id: String,
+    /// `chat.completion`, as OpenAI's clients expect (D-049).
+    pub object: &'static str,
+    /// When the response was made, in Unix seconds (D-049).
+    pub created: i64,
     pub model: String,
     pub choices: Vec<ChoiceResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]

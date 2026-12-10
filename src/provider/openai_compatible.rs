@@ -827,6 +827,14 @@ fn process_sse_data(
                     .get("refusal")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                // llama.cpp and vLLM stream a reasoning model's thinking as
+                // `reasoning_content` (newer vLLM: `reasoning`); passed on
+                // only by the OpenAI-format stream (D-049).
+                let reasoning = ["reasoning_content", "reasoning"]
+                    .iter()
+                    .find_map(|field| delta.get(*field).and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                    .map(ToOwned::to_owned);
                 if let Some(role) = delta.get("role")
                     && parse_role(role.as_str()).is_err()
                 {
@@ -836,11 +844,12 @@ fn process_sse_data(
                     Ok(annotations) => annotations,
                     Err(error) => return vec![Err(error)],
                 };
-                if content.is_some() || refusal.is_some() {
+                if content.is_some() || refusal.is_some() || reasoning.is_some() {
                     events.push(Ok(ChatStreamEvent::ChoiceDelta(StreamChoiceDelta {
                         choice_index: index,
                         content_delta: content,
                         refusal_delta: refusal,
+                        reasoning_delta: reasoning,
                         annotations,
                     })));
                 } else if !annotations.is_empty() {
@@ -848,6 +857,7 @@ fn process_sse_data(
                         choice_index: index,
                         content_delta: None,
                         refusal_delta: None,
+                        reasoning_delta: None,
                         annotations,
                     })));
                 }

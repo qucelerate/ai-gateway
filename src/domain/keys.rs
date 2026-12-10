@@ -5,7 +5,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-use super::identity::{ApiKeyMetadata, ApiKeyScope};
+use super::identity::{ApiKeyIdempotency, ApiKeyMetadata, ApiKeyScope};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +70,11 @@ pub enum KeyError {
 pub struct ApiKeyMutationRequest {
     pub scopes: Vec<ApiKeyScope>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Whether the key generates a missing `Idempotency-Key` (D-048).
+    /// Serialized only when it is not the default, so the admin idempotency
+    /// fingerprint of a request without it is what it was before the field.
+    #[serde(default, skip_serializing_if = "ApiKeyIdempotency::is_required")]
+    pub idempotency: ApiKeyIdempotency,
 }
 
 impl ApiKeyMutationRequest {
@@ -247,6 +252,7 @@ mod replay_tests {
             revoked_at: None,
             disabled_at: None,
             status: "active".into(),
+            idempotency: ApiKeyIdempotency::Required,
         };
         let replay = ApiKeyOperationResponse::replayed(metadata);
         assert_eq!(

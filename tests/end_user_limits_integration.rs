@@ -318,6 +318,7 @@ async fn app(budget: i64) -> Option<App> {
             api_key_id: Some(key.id),
             scopes: vec![],
             end_user: None,
+            idempotency: Default::default(),
         },
         organization: org.id.0,
         service_account: account.id.0,

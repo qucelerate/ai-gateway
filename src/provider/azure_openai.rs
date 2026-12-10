@@ -1174,6 +1174,7 @@ fn process_sse_data(
                         choice_index: index,
                         content_delta: content,
                         refusal_delta: refusal,
+                        reasoning_delta: None,
                         annotations,
                     })));
                 } else if !annotations.is_empty() {
@@ -1181,6 +1182,7 @@ fn process_sse_data(
                         choice_index: index,
                         content_delta: None,
                         refusal_delta: None,
+                        reasoning_delta: None,
                         annotations,
                     })));
                 }

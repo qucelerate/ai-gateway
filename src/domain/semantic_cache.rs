@@ -19,7 +19,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::domain::{
-    identity::{OrganizationId, VerifiedIdentity},
+    identity::{OrganizationId, ServiceAccountId, VerifiedIdentity},
     inference::{
         ChatChoice, ChatMessage, ChatRequest, ChatRole, ChatStreamEvent, ChoiceFinished,
         ContentPart, FinishReason, ResponseCompletion, ResponseStarted, SafeMetadata,
@@ -277,11 +277,17 @@ pub fn partition(scope: CacheScope, identity: &VerifiedIdentity) -> String {
         (CacheScope::Organization, _) => "org".to_owned(),
         (CacheScope::ServiceAccount, _) | (CacheScope::EndUser, None) => format!("sa:{account}"),
         (CacheScope::EndUser, Some(end_user)) => {
-            let digest = Sha256::digest(end_user.as_bytes());
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("sa:{account}:eu:{hex}")
+            end_user_partition(identity.service_account_id, end_user)
         }
     }
+}
+
+/// The partition of one end user of a service account: what a revocation
+/// ends (D-046). The app's ID is hashed, never stored here.
+pub fn end_user_partition(service_account_id: ServiceAccountId, end_user: &str) -> String {
+    let digest = Sha256::digest(end_user.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sa:{}:eu:{hex}", service_account_id.0)
 }
 
 /// The key the cache's digests are made under, derived from the
@@ -456,6 +462,7 @@ impl CachedAnswer {
                     content_delta: (!choice.message.content.is_empty())
                         .then(|| choice.message.content.clone()),
                     refusal_delta: choice.refusal.clone(),
+                    reasoning_delta: None,
                     annotations: choice.annotations.clone(),
                 }));
             }
@@ -650,7 +657,7 @@ pub struct CacheHitView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::identity::{ServiceAccountId, TeamId};
+    use crate::domain::identity::TeamId;
 
     fn setting(alias: &str, mode: CacheMode) -> AliasCacheSetting {
         AliasCacheSetting {
@@ -701,6 +708,7 @@ mod tests {
             api_key_id: None,
             scopes: Vec::new(),
             end_user: end_user.map(str::to_owned),
+            idempotency: Default::default(),
         }
     }
 
@@ -971,6 +979,7 @@ mod tests {
             choice_index: 0,
             content_delta: Some("partial".into()),
             refusal_delta: None,
+            reasoning_delta: None,
             annotations: Vec::new(),
         }));
         assert!(open.finish().is_none());
@@ -982,6 +991,7 @@ mod tests {
             choice_index: 0,
             content_delta: Some("x".repeat(MAX_CONTENT_BYTES + 1)),
             refusal_delta: None,
+            reasoning_delta: None,
             annotations: Vec::new(),
         }));
         for event in answer.replay("m") {
