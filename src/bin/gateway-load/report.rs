@@ -220,7 +220,7 @@ const FIRST_HOUR_S: f64 = 3_600.0;
 
 /// Growth and autovacuum of each table over the load, with what it comes
 /// to a request and, at the offered rate, a month: the figures the
-/// partitioning decision waits on (`docs/architecture-plan.md`, D-030).
+/// partitioning decision waits on (D-030, `docs/decisions.md`).
 fn tables(samples: &Samples, warmup: f64, sent: u64, rate_per_s: f64) -> Value {
     if samples.tables_start.is_empty() || samples.tables_end.is_empty() {
         return Value::Null;

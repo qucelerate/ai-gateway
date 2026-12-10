@@ -17,6 +17,25 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.12] - 2026-12-09
+
+### Added
+
+- Contributor and coding-agent orientation: `AGENTS.md` (imported by
+  `CLAUDE.md`) with the repository's commands and rules, and
+  `ARCHITECTURE.md`, a map of the code and its invariants.
+- A `Makefile` (`make setup`, `make check`, `make help`), `.editorconfig`,
+  a pinned Node.js version (`.nvmrc`) and pre-commit hooks for `cargo fmt`
+  and gitleaks (`.pre-commit-config.yaml`).
+- `docs/api.md`, an index of the OpenAPI contracts and how they are
+  generated and checked.
+- Admin console CI reports test coverage and checks for dead code with
+  knip.
+
+### Fixed
+
+- The admin console declares its `@ibm/plex-sans` font dependency.
+
 ## [2026.12.11] - 2026-12-09
 
 ### Changed

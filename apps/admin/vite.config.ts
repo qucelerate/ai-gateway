@@ -30,6 +30,11 @@ export default defineConfig(({ mode }) => {
         },
       },
     },
-    test: { environment: 'jsdom', setupFiles: ['./src/test-setup.ts'] },
+    test: {
+      environment: 'jsdom',
+      setupFiles: ['./src/test-setup.ts'],
+      // `npm run test:coverage` (CI): a summary in the log, lcov in coverage/.
+      coverage: { provider: 'v8', include: ['src/**'], reporter: ['text-summary', 'lcov'] },
+    },
   };
 });

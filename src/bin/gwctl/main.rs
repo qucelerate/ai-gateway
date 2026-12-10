@@ -1,5 +1,5 @@
 //! `gwctl`: a client CLI over the gateway's admin and inference APIs, for
-//! scripts and autonomous agents (plan §10, Phase 5). It authenticates with
+//! scripts and autonomous agents (Phase 5). It authenticates with
 //! an agent token, so every change it makes is permission-checked and
 //! audited under that agent, and prints JSON.
 //!

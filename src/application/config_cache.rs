@@ -7,7 +7,7 @@
 //! reservation instead). The process checks on every poll that the feed
 //! entry it applied is still at its position, and reloads everything when it
 //! is not: after a restore or a failover that lost entries, positions are
-//! handed out again. See docs/architecture-plan.md §2.
+//! handed out again. See docs/architecture.md §2.
 
 use std::{
     collections::HashMap,

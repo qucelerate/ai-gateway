@@ -444,7 +444,7 @@ pub enum GatewayProfile {
     Worker,
     /// Inference only: `/api/inference/v1/*`, `/healthz` and `/readyz`, no
     /// admin API, no sign-in and no worker loops; see
-    /// docs/architecture-plan.md §2.
+    /// docs/architecture.md §2.
     DataPlane,
 }
 

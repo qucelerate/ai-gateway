@@ -1,4 +1,4 @@
-// The documentation release gate's contract checks (plan §9): the published
+// The documentation release gate's contract checks (architecture §9): the published
 // OpenAPI is a valid document whose schemas compile; every copyable example
 // matches it (a curl request's path, required headers and body; a problem
 // document or a chat response; an SSE transcript's events and their data); and every versioned

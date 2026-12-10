@@ -36,3 +36,6 @@ apps/admin/.vitest/
 # Local agent and editor state.
 .serena/
 .claude/
+
+# Test coverage reports (apps/admin: npm run test:coverage)
+coverage/

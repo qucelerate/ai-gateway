@@ -1,0 +1,8 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreUnresolved": ["^\\./@carbon/react/scss/"],
+  "rules": {
+    "exports": "warn",
+    "types": "warn"
+  }
+}

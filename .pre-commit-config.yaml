@@ -1,0 +1,17 @@
+# Optional local hooks (https://pre-commit.com): `pre-commit install` once,
+# or `make setup`. CI runs the same checks, so the hooks only catch problems
+# earlier.
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+  - repo: https://github.com/gitleaks/gitleaks
+    # Same version as the release export's scan (docs: Releases).
+    rev: v8.24.3
+    hooks:
+      - id: gitleaks

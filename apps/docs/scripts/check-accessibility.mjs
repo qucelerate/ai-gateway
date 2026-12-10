@@ -1,4 +1,4 @@
-// The documentation release gate's accessibility check (plan §9: WCAG 2.2
+// The documentation release gate's accessibility check (architecture §9: WCAG 2.2
 // AA): every page of the built site, in light and dark mode, scanned with
 // axe for WCAG 2.0–2.2 A and AA rules. Serves .vitepress/dist itself, so run
 // `npm run build` first. Run from apps/docs:

@@ -8,6 +8,7 @@ on:
     tags: ["v*"]
     paths:
       - "apps/admin/**"
+      - "knip.json"
       - ".github/workflows/admin-frontend-ci.yml"
   # By hand, on main or a release tag: when GitHub loses a push's runs
   # (an incident can leave them queued for good), run each again here.
@@ -15,6 +16,7 @@ on:
   pull_request:
     paths:
       - "apps/admin/**"
+      - "knip.json"
       - ".github/workflows/admin-frontend-ci.yml"
 
 permissions:
@@ -50,8 +52,15 @@ jobs:
           IBM_TELEMETRY_DISABLED: 'true'
         run: npm ci
 
-      - name: Run tests
-        run: npm test
+      - name: Run tests with coverage
+        # Prints the coverage summary; the lcov report is left in coverage/.
+        run: npm run test:coverage
+
+      - name: Check for dead code
+        # knip (config: knip.json at the repository root) fails on unused
+        # files and dependencies, unlisted dependencies and unresolved
+        # imports; unused exports and types are reported as warnings.
+        run: npm run knip
 
       - name: Build application
         run: npm run build

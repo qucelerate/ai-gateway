@@ -30,6 +30,9 @@ between them. Each release commit's tree supersedes everything before it.
 - Security issues: never in a public issue or pull request. See
   [SECURITY.md](SECURITY.md).
 - Be kind: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Working with a coding agent? [AGENTS.md](AGENTS.md) holds the same rules
+  in short form (`CLAUDE.md` imports it), and [ARCHITECTURE.md](ARCHITECTURE.md)
+  maps the code.
 
 ## Sign your commits (DCO)
 
@@ -48,8 +51,15 @@ email address you can be reached at. Commits without it cannot be ported.
 ## Building and testing
 
 You need stable Rust (`rustup`), Docker with Compose v2 (for PostgreSQL), and
-Node.js 22.22.2 or later for the web apps. These are the checks CI runs; run
-the ones your change touches before you open a pull request.
+Node.js 22.22.2 or later for the web apps (`.nvmrc` pins it). These are the
+checks CI runs; run the ones your change touches before you open a pull
+request.
+
+`make setup` installs the Rust components, the apps' npm dependencies and
+the [pre-commit](https://pre-commit.com) hooks (`cargo fmt` and gitleaks on
+each commit); `make check` runs the gateway and console checks below in one
+go (including `cargo audit`, which needs `cargo install cargo-audit`), and
+`make help` lists the rest.
 
 ### Gateway (Rust)
 
@@ -130,6 +140,15 @@ Compose stack with fake providers; see `tests/functional/README.md`.
 - Don't commit secrets, real account IDs or real hostnames. CI scans for
   secrets with gitleaks (`.gitleaks.toml`); use obvious placeholders
   (`123456789012`, `example-project-123456`, `00000000-0000-4000-8000-000000000001`).
+
+### Branch protection
+
+`main` is protected by repository rulesets: it cannot be deleted or
+force-pushed, and release tags (`v*`) are immutable once pushed. Changes
+reach `main` only through a pull request that a maintainer has reviewed
+and approved, with CI green and review threads resolved. In the
+development repository, `main` additionally requires one approving review,
+resolved threads, linear history and squash merges.
 
 ## Releases
 

@@ -2293,7 +2293,7 @@ async fn reads_use_postgresql_until_the_backfill_completes_and_whenever_clickhou
 }
 
 /// Times the sink and the reads on a few hundred thousand requests
-/// (`docs/architecture-plan.md` §10 records the figures). Ignored: it needs
+/// (`docs/operations.md` records the figures). Ignored: it needs
 /// `GATEWAY_MEASURE_DATABASE_URL`, an empty database of its own with the
 /// `gateway` schema created (it is filled and left full), and a release
 /// build:

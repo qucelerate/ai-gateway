@@ -1,0 +1,10 @@
+# Settings for @kodus/agent-readiness (`npx @kodus/agent-readiness .`).
+# The checks below look only at the repository root, where this repository
+# has no JavaScript package, so they cannot see what it does have:
+criteria:
+  # The browser end-to-end suite is Playwright in tests/functional
+  # (tests/functional/run.sh); the Rust integration suites are tests/*.rs.
+  e2e-tests: false
+  # The admin console (apps/admin) is a Vite app served by the gateway; its
+  # bundle is not size-budgeted.
+  bundle-analysis: false

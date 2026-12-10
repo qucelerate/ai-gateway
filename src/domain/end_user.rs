@@ -1,4 +1,4 @@
-//! Budgets per end user of an app (D-028, plan §6).
+//! Budgets per end user of an app (D-028, docs/architecture.md §6).
 //!
 //! An app's service account names the user behind a request; each user is on
 //! one of the service account's plans, an allowance per period (a month,

@@ -90,7 +90,7 @@ jobs:
         run: npm run build
 
       # The release pipeline must give the same site for the same commit
-      # (plan §9): a second build is compared with the first.
+      # (docs/architecture.md §9): a second build is compared with the first.
       - name: Check the build is reproducible
         run: |
           cp -r .vitepress/dist "$RUNNER_TEMP/first"
