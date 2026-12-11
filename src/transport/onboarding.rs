@@ -39,14 +39,17 @@ use crate::{
     domain::{
         admin::{AdminPermission, AdminScope},
         auth::AuthCrypto,
+        auto_offer::{ListedModel, ListedPrice},
         catalog::ProviderFamily,
         credentials::{ProviderSecret, ProviderSecretInput},
         identity::{OrganizationId, UserAccountId},
         inference::ProviderErrorCategory,
         onboarding::{AwsBatch, CredentialProbe, OnboardingError, OnboardingIdentities, Probe},
+        pricing::minor_exponent,
     },
     persistence::{
-        admin::AdminStore, auth::AuthStore, provider_credentials::ProviderCredentialStore,
+        admin::AdminStore, auth::AuthStore, auto_offer::AutoOfferStore,
+        provider_credentials::ProviderCredentialStore,
     },
     transport::admin_identities::{no_store, problem, request_context},
 };
@@ -72,6 +75,7 @@ pub struct OnboardingState {
     identities: OnboardingIdentities,
     credentials: ProviderCredentialStore,
     probe: Option<Arc<dyn CredentialProbe>>,
+    prices: AutoOfferStore,
 }
 
 /// `probe` signs in with credentials to verify them; without it,
@@ -83,6 +87,7 @@ pub fn router(
     identities: OnboardingIdentities,
     credentials: ProviderCredentialStore,
     probe: Option<Arc<dyn CredentialProbe>>,
+    prices: AutoOfferStore,
 ) -> Router {
     let state = OnboardingState {
         auth,
@@ -91,6 +96,7 @@ pub fn router(
         identities,
         credentials,
         probe,
+        prices,
     };
     Router::new()
         .route(ROUTE_ONBOARDING, get(summary))
@@ -280,6 +286,55 @@ struct Verified {
 struct VerifiedModel {
     model: String,
     display_name: Option<String>,
+    /// Its published price, found as automatic offers find it; absent when
+    /// no source prices it (never guessed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price: Option<VerifiedPrice>,
+}
+
+/// A published price per million tokens, as the console enters one.
+#[derive(Serialize)]
+struct VerifiedPrice {
+    source: String,
+    item: String,
+    currency: String,
+    input: String,
+    output: String,
+    cached_input: String,
+    /// The source states no cached input price: input's stands in.
+    cached_input_assumed: bool,
+    /// Every amount is the published one; otherwise some were rounded up or
+    /// charged at a higher tier's price (long context).
+    exact: bool,
+}
+
+impl VerifiedPrice {
+    /// Money units per token are 10⁻⁶ of the smallest unit, so per million
+    /// tokens they count smallest units: `exponent` decimals of currency.
+    fn from_listed(price: ListedPrice) -> Option<Self> {
+        let exponent = minor_exponent(&price.currency)?;
+        let per_million = |units: i64| {
+            let scale = 10_i64.pow(exponent);
+            let (whole, fraction) = (units / scale, units % scale);
+            let fraction = format!("{fraction:0width$}", width = exponent as usize);
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        };
+        Some(Self {
+            input: per_million(price.input),
+            output: per_million(price.output),
+            cached_input: per_million(price.cached_input),
+            cached_input_assumed: price.cached_input_assumed,
+            source: price.source,
+            item: price.item,
+            currency: price.currency,
+            exact: price.exact,
+        })
+    }
 }
 
 impl Verified {
@@ -393,16 +448,50 @@ async fn verify(
             let count = models.len();
             models.sort_by(|a, b| a.model.cmp(&b.model));
             models.truncate(MAX_VERIFIED_MODELS);
+            let listed: Vec<ListedModel> = models
+                .into_iter()
+                .map(|model| ListedModel {
+                    model: model.model,
+                    display_name: model.display_name,
+                    operations: model.operations,
+                    availability: model.availability,
+                    missing: false,
+                    blocked: None,
+                    unchecked: false,
+                })
+                .collect();
+            // Prices are a convenience: a store failure lists the models
+            // without them rather than failing the verification.
+            let prices = state
+                .prices
+                .listed_prices(
+                    organization_id,
+                    &request.adapter_instance_key,
+                    family,
+                    region.as_deref(),
+                    &listed,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error = %error,
+                        organization_id = %organization_id.0,
+                        "listing prices for a verified connection failed; listing its models without prices"
+                    );
+                    vec![None; listed.len()]
+                });
             Verified {
                 status: "connected",
                 reason: None,
                 message: format!("The gateway signed in and can see {count} models."),
                 models: Some(
-                    models
+                    listed
                         .into_iter()
-                        .map(|model| VerifiedModel {
+                        .zip(prices)
+                        .map(|(model, price)| VerifiedModel {
                             model: model.model,
                             display_name: model.display_name,
+                            price: price.and_then(VerifiedPrice::from_listed),
                         })
                         .collect(),
                 ),
@@ -749,6 +838,47 @@ mod tests {
         assert_eq!(
             consent("error=%22%3E%3Cscript%3E").await,
             "/admin/providers?connect=azure&error=script"
+        );
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+
+    fn listed(currency: &str, input: i64, output: i64, cached_input: i64) -> ListedPrice {
+        ListedPrice {
+            source: "aws-price-list:bedrock".into(),
+            item: "Claude Sonnet 4.6".into(),
+            currency: currency.into(),
+            input,
+            output,
+            cached_input,
+            cached_input_assumed: false,
+            reasoning: 0,
+            other: 0,
+            exact: true,
+        }
+    }
+
+    #[test]
+    fn listed_prices_are_stated_per_million_tokens() {
+        // 330 money units per token is 330 cents, $3.30, per million.
+        let price = VerifiedPrice::from_listed(listed("USD", 330, 1500, 33)).unwrap();
+        assert_eq!(
+            (
+                price.input.as_str(),
+                price.output.as_str(),
+                price.cached_input.as_str()
+            ),
+            ("3.3", "15", "0.33")
+        );
+        // A zero-decimal currency counts whole units.
+        let yen = VerifiedPrice::from_listed(listed("JPY", 450, 2250, 45)).unwrap();
+        assert_eq!((yen.input.as_str(), yen.output.as_str()), ("450", "2250"));
+        assert_eq!(
+            VerifiedPrice::from_listed(listed("ZZZ", 1, 1, 1)).map(|p| p.input),
+            None
         );
     }
 }

@@ -221,7 +221,12 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
             </p>
             <p><AccessNote family="bedrock" /></p>
             {shown.launch_url
-              ? <p><a className={buttonClass()} href={shown.launch_url} target="_blank" rel="noopener noreferrer">Launch in AWS CloudFormation</a> <span className="muted">Review and create the stack while signed in to account {accountId}.</span></p>
+              ? <>
+                  <Message kind="warning" className="connect-account-note" title={<>Sign in to AWS account {accountId} first</>}>
+                    The link opens CloudFormation in whichever account your browser is signed in to. If AWS asks you to sign in, or shows another account, sign in to {accountId} and open the link again. Then review and create the stack.
+                  </Message>
+                  <p><a className={buttonClass()} href={shown.launch_url} target="_blank" rel="noopener noreferrer">Launch in AWS CloudFormation</a></p>
+                </>
               : <p className="muted">One-click setup is not available in this region's partition: use the AWS CLI or Terraform.</p>}
             <Scripts scripts={[['AWS CLI', shown.cli, 'qucelerate-aws.sh'], ['Terraform', shown.terraform, 'qucelerate-aws.tf']]} />
           </Step>

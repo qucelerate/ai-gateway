@@ -15,6 +15,7 @@ import {
   fromObservation,
   newChoice,
   offeredOperations,
+  withListedPrice,
   perMillion,
   pricesCacheWrite,
   pricesReasoning,
@@ -61,11 +62,26 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
 
   const shown = models.filter(model => model.model.toLowerCase().includes(filter.trim().toLowerCase()));
   const chosen = (model: string) => choices.some(choice => choice.model === model);
+  // A chosen model starts at its defaults: its id as alias, the family's
+  // operations, and the price verification found published for it, so it
+  // needs no editing unless no source prices it.
+  const fresh = (model: string) => {
+    const price = models.find(listed => listed.model === model)?.price;
+    return price ? withListedPrice(newChoice(family, model), price) : newChoice(family, model);
+  };
   const toggle = (model: string) => setChoices(current => (
     current.some(choice => choice.model === model)
       ? current.filter(choice => choice.model !== model)
-      : [...current, newChoice(family, model)]
+      : [...current, fresh(model)]
   ));
+  // Bulk choice works on what the search shows, every match and not only
+  // the first SHOWN, and keeps choices made outside it.
+  const allShownChosen = shown.length > 0 && shown.every(model => chosen(model.model));
+  const chooseShown = () => setChoices(current => [
+    ...current,
+    ...shown.filter(model => !current.some(choice => choice.model === model.model)).map(model => fresh(model.model)),
+  ]);
+  const clearShown = () => setChoices(current => current.filter(choice => !shown.some(model => model.model === choice.model)));
   const update = (next: ModelChoice) => setChoices(current => current.map(choice => (choice.model === next.model ? next : choice)));
 
   const submit = async () => {
@@ -86,7 +102,7 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
   return (
     <section className="add-provider" aria-labelledby="add-provider-title">
       <h4 id="add-provider-title">Add it as a provider</h4>
-      <p className="muted">Choose the models to offer. Each gets an alias, the name requests use, and its price, which budgets and usage are charged at. The catalog’s current release, plus <strong>{accountKey}</strong>, becomes the active one.</p>
+      <p className="muted">Choose the models to offer. Each starts with its own name as the alias requests use and its published price, which budgets and usage are charged at; open one to change them now, or change them later under Catalog. A model no price source covers needs a price entered. The catalog’s current release, plus <strong>{accountKey}</strong>, becomes the active one.</p>
       {models.length === 0
         ? <Message kind="info">The connection listed no models, so there is nothing to add yet.</Message>
         : (
@@ -99,6 +115,15 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
                   <TextInput id="add-provider-filter" value={filter} onChange={event => setFilter(event.target.value)} placeholder="claude, gpt-4o, gemini…" />
                 </FormField>
               )}
+              <div className="model-bulk">
+                <Button type="button" variant="ghost" onClick={chooseShown} disabled={shown.length === 0 || allShownChosen}>
+                  {filter.trim() ? `Select all ${shown.length} matching` : `Select all ${shown.length}`}
+                </Button>
+                <Button type="button" variant="ghost" onClick={clearShown} disabled={!shown.some(model => chosen(model.model))}>
+                  {filter.trim() ? 'Clear matching' : 'Clear all'}
+                </Button>
+                <span className="muted">{choices.length === 1 ? 'One model chosen' : `${choices.length} models chosen`}</span>
+              </div>
               <div className="checkbox-group" role="group" aria-label="Models">
                 {shown.slice(0, SHOWN).map(model => (
                   <CheckOption key={model.model} checked={chosen(model.model)} onChange={() => toggle(model.model)}><code>{model.model}</code></CheckOption>
@@ -155,9 +180,22 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
     source: null,
     cachedAssumed: field === 'cachedInput' ? false : choice.cachedAssumed,
   });
+  // Collapsed to a summary at its defaults; open from the start only when
+  // it needs something (no published price).
+  const [initiallyOpen] = useState(() => problem !== null);
+  const summary = problem
+    ? 'needs a price'
+    : choice.source
+      ? `${choice.input} in / ${choice.output} out ${choice.currency} per million, from ${choice.source.item}`
+      : `${choice.input} in / ${choice.output} out ${choice.currency} per million`;
   return (
-    <fieldset className="plain-fieldset add-provider-model">
-      <legend><code>{choice.model}</code></legend>
+    <details className="add-provider-model" open={initiallyOpen}>
+      <summary>
+        <code>{choice.model}</code>{choice.alias !== choice.model && <> as <code>{choice.alias}</code></>}{' '}
+        <span className={problem ? 'choice-needs' : 'muted'}>{summary}</span>
+      </summary>
+    <fieldset className="plain-fieldset">
+      <legend className="sr-only">{choice.model}</legend>
       <FormField label="Alias" htmlFor={`${id}-alias`} hint="The model name requests send.">
         <TextInput id={`${id}-alias`} value={choice.alias} onChange={event => onChange({ ...choice, alias: event.target.value })} />
       </FormField>
@@ -247,6 +285,7 @@ function ChoiceForm({ organizationId, family, choice, onChange }: {
       {choice.source && <p className="muted">From {choice.source.name}: {choice.source.item}</p>}
       {problem && (choice.input || choice.output || Object.values(choice.audio).some(Boolean) || Object.values(choice.realtime).some(Boolean)) && <Message kind="error">{problem}</Message>}
     </fieldset>
+    </details>
   );
 }
 

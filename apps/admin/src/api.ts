@@ -1506,10 +1506,26 @@ export type Verification = {
   status: 'connected' | 'awaiting_approval' | 'not_configured' | 'failed';
   reason?: 'authentication' | 'authorization' | 'unavailable' | 'timeout' | 'unsupported' | 'provider';
   message: string;
-  models?: { model: string; display_name: string | null }[];
+  models?: VerifiedModel[];
   model_count?: number;
   region?: string;
 };
+
+/** A listed model's published price per million tokens, found as automatic
+ * offers find it; absent when no source prices it (never guessed). */
+export type VerifiedPrice = {
+  source: string;
+  item: string;
+  currency: string;
+  input: string;
+  output: string;
+  cached_input: string;
+  /** No cached input price is published: input's stands in. */
+  cached_input_assumed: boolean;
+  /** Every amount is the published one; otherwise an upper bound. */
+  exact: boolean;
+};
+export type VerifiedModel = { model: string; display_name: string | null; price?: VerifiedPrice };
 
 export type ApiProblem = {
   type: string;

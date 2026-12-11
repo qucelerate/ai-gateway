@@ -22,8 +22,8 @@ use gateway::{
     domain::onboarding::OnboardingIdentities,
     domain::{auth::AuthCrypto, identity::MembershipRole, keys::ApiKeyPepper},
     persistence::{
-        AdminStore, AuthStore, IdentityStore, cloud_principals::CloudPrincipalStore,
-        provider_credentials::ProviderCredentialStore,
+        AdminStore, AuthStore, IdentityStore, auto_offer::AutoOfferStore,
+        cloud_principals::CloudPrincipalStore, provider_credentials::ProviderCredentialStore,
     },
     transport::onboarding::router,
 };
@@ -101,6 +101,7 @@ impl Harness {
             identities(),
             ProviderCredentialStore::new(pool.clone()),
             Some(Arc::new(FakeProbe)),
+            AutoOfferStore::new(pool.clone()),
         );
         Self {
             pool,

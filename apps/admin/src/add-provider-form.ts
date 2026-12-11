@@ -1,4 +1,4 @@
-import type { CatalogManifest, CatalogOperation, ManifestCapability, PriceObservation, ProviderFamily } from './api';
+import type { CatalogManifest, CatalogOperation, ManifestCapability, PriceObservation, ProviderFamily, VerifiedPrice } from './api';
 import { audioOperationOf, audioPriceProblem, audioPriceUnits, blankAudioPrices, hearsAudio, speaks, takesAudioByDefault, transcribes, writeAudioPrices, type AudioPriceForm } from './audio-prices';
 import { blankImageOption, generatesImages, imageManifest, imageOptionsProblem, isImageModel, type ImageOptionForm, type ImagePricing } from './image-options';
 import { parseMoney } from './money';
@@ -22,8 +22,10 @@ export type ModelChoice = {
   /** The cached input price is the input price standing in for one the
    * price list does not publish, until one is entered. */
   cachedAssumed: boolean;
-  /** The price source the prices came from; null when typed. */
-  source: { name: string; item: string } | null;
+  /** The price source the prices came from; null when typed. `exact`
+   * false: the source's amounts were rounded up or raised to a higher
+   * tier's, so the price is an upper bound. */
+  source: { name: string; item: string; exact?: boolean } | null;
   /** Whether its chat and chat batch take tool definitions (D-032). */
   tools: boolean;
   /** Whether its chat and chat batch read images (D-036). Which models do
@@ -216,6 +218,19 @@ export function fromObservation(choice: ModelChoice, observation: PriceObservati
   };
 }
 
+/** A new choice priced at what verification found published for it. */
+export function withListedPrice(choice: ModelChoice, price: VerifiedPrice): ModelChoice {
+  return {
+    ...choice,
+    currency: price.currency,
+    input: price.input,
+    output: price.output,
+    cachedInput: price.cached_input,
+    cachedAssumed: price.cached_input_assumed,
+    source: { name: price.source, item: price.item, exact: price.exact },
+  };
+}
+
 export function newChoice(family: ProviderFamily, model: string): ModelChoice {
   return {
     model,
@@ -375,7 +390,7 @@ export function addProvider(base: CatalogManifest | null, addition: Addition, no
         source_version: choice.source ? choice.source.item.slice(0, 128) : date,
         // Rounded up to whole units per token, or charging cached input as
         // input, a price is an upper bound.
-        confidence: input.exact && output.exact && cached.exact && reasoning.exact && cacheWrite.exact && audio.exact && !choice.cachedAssumed ? 'known' : 'conservative',
+        confidence: input.exact && output.exact && cached.exact && reasoning.exact && cacheWrite.exact && audio.exact && !choice.cachedAssumed && choice.source?.exact !== false ? 'known' : 'conservative',
         // Per-image prices (D-037), left out when priced by tokens.
         ...(operation === 'image_generation' && images.prices.length ? { image_prices: images.prices } : {}),
       };

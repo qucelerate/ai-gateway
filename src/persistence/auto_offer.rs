@@ -23,8 +23,8 @@ use crate::domain::{
     auto_offer::{
         AutoOfferInput, AutoOfferView, Blocked, ERROR_ACCOUNT_NOT_DECLARED,
         ERROR_INCOMPATIBLE_PRICE_OVERRIDE, ERROR_INVALID_RELEASE, ERROR_NO_ACTIVE_RELEASE,
-        ListedModel, OfferStatus, OfferedModelView, PlanInput, PreviousOffer, deployment_name,
-        distinct_deployment_name, plan, price_list_items,
+        ListedModel, ListedPrice, OfferStatus, OfferedModelView, PlanInput, PreviousOffer, Pricing,
+        deployment_name, distinct_deployment_name, listed_price, plan, price_list_items,
     },
     catalog::{CatalogOperation, ProviderFamily},
     discovery::ModelAvailability,
@@ -102,6 +102,57 @@ fn action(value: &str) -> AuditAction {
 impl AutoOfferStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// The published price of each of `listed` (a verified connection's
+    /// listing, not yet in the catalog), in its order: found as a run
+    /// would offer it as account `adapter_instance_key` at `location`, so
+    /// models chosen by hand are priced exactly as automatic offers price
+    /// them. `None` where no source prices one.
+    pub async fn listed_prices(
+        &self,
+        organization_id: OrganizationId,
+        adapter_instance_key: &str,
+        family: ProviderFamily,
+        location: Option<&str>,
+        listed: &[ListedModel],
+    ) -> Result<Vec<Option<ListedPrice>>, sqlx::Error> {
+        let mut conn = self.pool.acquire().await?;
+        let models: Vec<&str> = listed.iter().map(|m| m.model.as_str()).collect();
+        let deployments: Vec<String> = listed
+            .iter()
+            .map(|m| deployment_name(adapter_instance_key, &m.model))
+            .collect();
+        let deployment_refs: Vec<&str> = deployments.iter().map(String::as_str).collect();
+        let named: Vec<String> = listed
+            .iter()
+            .filter_map(|m| price_list_items(family, listed, &m.model))
+            .flat_map(|(standard, long_context)| [standard, long_context])
+            .collect();
+        let named: Vec<(&str, &str)> = named
+            .iter()
+            .map(|item| (AWS_PRICE_LIST_SOURCE, item.as_str()))
+            .collect();
+        let (sources, mappings) = PriceSyncStore::published(
+            &mut conn,
+            organization_id,
+            family,
+            &models,
+            &deployment_refs,
+            &named,
+        )
+        .await?;
+        let pricing = Pricing {
+            family,
+            listed,
+            sources: &sources,
+            mappings: &mappings,
+        };
+        Ok(listed
+            .iter()
+            .zip(&deployments)
+            .map(|(m, deployment)| listed_price(&pricing, deployment, &m.model, location))
+            .collect())
     }
 
     pub async fn view(

@@ -428,6 +428,55 @@
                     "string",
                     "null"
                   ]
+                },
+                "price": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "source",
+                    "item",
+                    "currency",
+                    "input",
+                    "output",
+                    "cached_input",
+                    "cached_input_assumed",
+                    "exact"
+                  ],
+                  "description": "The model's published price, found exactly as automatic model offers find it (a mapped item, a price published for the model, then the AWS Price List item named after the listing's name, ` · global` for a global inference profile, at the higher of its standard and long-context prices). Absent when no price source prices it: a price is never guessed.",
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "description": "The price source, such as `aws-price-list:bedrock`."
+                    },
+                    "item": {
+                      "type": "string",
+                      "description": "The source's item, such as `Claude Sonnet 4.6 · global`."
+                    },
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    },
+                    "input": {
+                      "type": "string",
+                      "description": "Per million tokens, a decimal such as `3.3`."
+                    },
+                    "output": {
+                      "type": "string",
+                      "description": "Per million tokens."
+                    },
+                    "cached_input": {
+                      "type": "string",
+                      "description": "Per million tokens; the input price where the source publishes none."
+                    },
+                    "cached_input_assumed": {
+                      "type": "boolean",
+                      "description": "The source publishes no cached input price, so `cached_input` is input's: an upper bound."
+                    },
+                    "exact": {
+                      "type": "boolean",
+                      "description": "Every amount is the published one; otherwise some were rounded up to a whole money unit or raised to a higher tier's price."
+                    }
+                  }
                 }
               }
             },

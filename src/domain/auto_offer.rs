@@ -312,6 +312,8 @@ struct OfferedPrice {
     cached_input: i64,
     reasoning: i64,
     other: i64,
+    /// The source states no cached input price: input's stands in.
+    cached_assumed: bool,
     /// Every amount is the published one; otherwise some were rounded up or
     /// charged at a higher dimension's price.
     exact: bool,
@@ -730,6 +732,87 @@ fn price_for(
     location: Option<&str>,
     embeddings_only: bool,
 ) -> Option<OfferedPrice> {
+    priced_from(
+        &Pricing {
+            family: input.family,
+            listed: input.listed,
+            sources: input.sources,
+            mappings: input.mappings,
+        },
+        deployment,
+        model,
+        location,
+        embeddings_only,
+    )
+}
+
+/// What a listed model is priced from: the account's listing (for the AWS
+/// Price List's names), the family's current source snapshots and the
+/// organization's price mappings.
+pub struct Pricing<'a> {
+    pub family: ProviderFamily,
+    pub listed: &'a [ListedModel],
+    pub sources: &'a [SourceObservations],
+    pub mappings: &'a [PriceMappingRow],
+}
+
+/// A listed model's published price, found exactly as automatic offers find
+/// it, in money units per token.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ListedPrice {
+    pub source: String,
+    pub item: String,
+    pub currency: String,
+    pub input: i64,
+    pub output: i64,
+    /// Input's price where the source states none for cached input.
+    pub cached_input: i64,
+    /// The source states no cached input price: input's stands in.
+    pub cached_input_assumed: bool,
+    pub reasoning: i64,
+    pub other: i64,
+    /// Every amount is the published one; otherwise some were rounded up or
+    /// charged at a higher dimension's price.
+    pub exact: bool,
+}
+
+/// The price automatic offers would give `model`, listed in `pricing`, as
+/// deployment `deployment` at `location`; `None` when no source prices it,
+/// which is never guessed. A console choosing models prices them with it,
+/// so a manual choice and an automatic offer agree.
+pub fn listed_price(
+    pricing: &Pricing<'_>,
+    deployment: &str,
+    model: &str,
+    location: Option<&str>,
+) -> Option<ListedPrice> {
+    let embeddings_only = pricing
+        .listed
+        .iter()
+        .find(|listed| listed.model == model)
+        .is_some_and(|listed| operations(pricing.family, listed) == [CatalogOperation::Embeddings]);
+    let price = priced_from(pricing, deployment, model, location, embeddings_only)?;
+    Some(ListedPrice {
+        source: price.source,
+        item: price.item,
+        currency: price.currency,
+        input: price.input,
+        output: price.output,
+        cached_input: price.cached_input,
+        cached_input_assumed: price.cached_assumed,
+        reasoning: price.reasoning,
+        other: price.other,
+        exact: price.exact,
+    })
+}
+
+fn priced_from(
+    input: &Pricing<'_>,
+    deployment: &str,
+    model: &str,
+    location: Option<&str>,
+    embeddings_only: bool,
+) -> Option<OfferedPrice> {
     let mut sources: Vec<&SourceObservations> = input
         .sources
         .iter()
@@ -796,6 +879,12 @@ impl OfferedPrice {
             cached_input: raised(self.cached_input, other.cached_input),
             reasoning: raised(self.reasoning, other.reasoning),
             other: raised(self.other, other.other),
+            // The raised cached price is the tier's it came from.
+            cached_assumed: if other.cached_input > self.cached_input {
+                other.cached_assumed
+            } else {
+                self.cached_assumed
+            },
             ..self.clone()
         };
         OfferedPrice {
@@ -835,14 +924,18 @@ fn per_token(
     };
     // Cached input the source does not price is charged as input, an upper
     // bound; a family that never reports it is charged nothing for it.
-    let (cached_input, cached_exact) = if PriceDimension::CachedInput.reported_by(family) {
-        match units(PriceDimension::CachedInput) {
-            Some(units) => units?,
-            None => (input, false),
-        }
-    } else {
-        (0, true)
-    };
+    let (cached_input, cached_exact, cached_assumed) =
+        if PriceDimension::CachedInput.reported_by(family) {
+            match units(PriceDimension::CachedInput) {
+                Some(units) => {
+                    let (units, exact) = units?;
+                    (units, exact, false)
+                }
+                None => (input, false, true),
+            }
+        } else {
+            (0, true, false)
+        };
     // Reasoning and other usage are charged at their published price where
     // the family reports them, and not at all otherwise.
     let (reasoning, reasoning_exact) = optional(PriceDimension::Reasoning)?;
@@ -856,6 +949,7 @@ fn per_token(
         cached_input,
         reasoning,
         other,
+        cached_assumed,
         exact: input_exact && output_exact && cached_exact && reasoning_exact && other_exact,
     })
 }
@@ -1332,6 +1426,61 @@ mod tests {
             price_list_items(ProviderFamily::Bedrock, &owned, PROFILE),
             None
         );
+    }
+
+    #[test]
+    fn a_listed_model_is_priced_as_an_offer_would_be() {
+        let listed = [
+            named("anthropic.claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            named(
+                "global.anthropic.claude-sonnet-4-6",
+                "Global Anthropic Claude Sonnet 4.6",
+            ),
+            listed("unnamed.model"),
+        ];
+        let at = |item: &str, input: &str, output: &str| {
+            observed(item, None, Some("us-east-1"), input, output)
+        };
+        let sources = sources(vec![
+            at("Claude Sonnet 4.6", "3.3", "16.5"),
+            at("Claude Sonnet 4.6 · global", "3", "15"),
+        ]);
+        let pricing = Pricing {
+            family: ProviderFamily::Bedrock,
+            listed: &listed,
+            sources: &sources,
+            mappings: &[],
+        };
+        let price = |model: &str| listed_price(&pricing, "bedrock-x", model, Some("us-east-1"));
+        // Named after the listing's name, as automatic offers name it; a
+        // global profile takes the global price.
+        let regional = price("anthropic.claude-sonnet-4-6").expect("priced by its name");
+        assert_eq!(
+            (
+                regional.source.as_str(),
+                regional.item.as_str(),
+                regional.input,
+                regional.output
+            ),
+            ("aws-price-list:bedrock", "Claude Sonnet 4.6", 330, 1650)
+        );
+        // No cached input price is published: input's stands in, so the
+        // price is an upper bound.
+        assert_eq!(
+            (
+                regional.cached_input,
+                regional.cached_input_assumed,
+                regional.exact
+            ),
+            (330, true, false)
+        );
+        let global = price("global.anthropic.claude-sonnet-4-6").expect("priced by its name");
+        assert_eq!(
+            (global.item.as_str(), global.input, global.output),
+            ("Claude Sonnet 4.6 · global", 300, 1500)
+        );
+        // Never guessed.
+        assert_eq!(price("unnamed.model"), None);
     }
 
     fn sources_with(

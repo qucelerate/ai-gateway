@@ -17,6 +17,26 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.16] - 2026-12-11
+
+### Fixed
+
+- Adding a Bedrock account's models asked for every price by hand: the
+  AWS Price List names models ("Claude Sonnet 5"), not identifiers, so
+  *Find its price* found nothing. Verification now returns each listed
+  model's published price, found as automatic offers find it
+  (`openapi/admin-onboarding-v1.json`, `models[].price`), and the console
+  starts each chosen model at that price. Each chosen model is a one-line
+  summary, opened to change it or when it needs a price.
+
+### Changed
+
+- Console, connect a provider: *Select all* and *Clear all* choose or clear
+  every model the connection listed (every match while searching). The
+  AWS account to sign in to is a warning above *Launch in AWS
+  CloudFormation*, not a note after it. Explanatory text in the wizard is
+  14px instead of 12px.
+
 ## [2026.12.15] - 2026-12-11
 
 ### Fixed
@@ -813,7 +833,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...main
+[2026.12.16]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...v2026.12.16
 [2026.12.15]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...v2026.12.15
 [2026.12.14]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.13...v2026.12.14
 [2026.12.13]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.12...v2026.12.13

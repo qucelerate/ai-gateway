@@ -299,6 +299,7 @@ pub fn router(state: AppState) -> Router {
         state.onboarding().clone(),
         state.provider_credentials().clone(),
         state.verifier().cloned(),
+        state.auto_offer().clone(),
     );
     let budgets = crate::transport::budgets::router(
         state.auth().clone(),

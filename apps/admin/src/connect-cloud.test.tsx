@@ -13,6 +13,7 @@ const summary = {
   azure: { client_id: '00000000-0000-4000-8000-000000000020' },
   google: { service_account: 'gateway-dev@gw.iam.gserviceaccount.com' },
 };
+let verified: unknown;
 const connected = { status: 'connected', message: 'The gateway signed in and can see 2 models.', model_count: 2, models: [{ model: 'anthropic.claude', display_name: null }, { model: 'us.amazon.nova-micro-v1:0', display_name: 'Nova Micro' }], region: 'us-east-2' };
 
 const baseManifest = {
@@ -39,6 +40,7 @@ describe('connect a cloud', () => {
     accounts = [];
     activation = () => json({ release: { id: 'rel-2' }, activation_version: 4 });
     accountsFail = false;
+    verified = connected;
     fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith('/onboarding')) return json(summary);
       if (url.includes('/onboarding/aws?')) {
@@ -52,7 +54,7 @@ describe('connect a cloud', () => {
       if (url.includes('/onboarding/google?')) {
         return json({ service_account: 'qucelerate-gateway@acme-ai-123.iam.gserviceaccount.com', project_id: 'acme-ai-123', gcloud: 'gcloud iam service-accounts create ...', cloud_shell_url: 'https://shell.cloud.google.com/?cloudshell_project=acme-ai-123', terraform: 'resource "google_service_account" "x" {}' });
       }
-      if (url.includes('/onboarding/verify')) return json(connected);
+      if (url.includes('/onboarding/verify')) return json(verified);
       if (url.endsWith('/catalog/releases/rel-1/manifest')) return json(baseManifest);
       if (url.endsWith('/activate')) return activation();
       if (url.endsWith('/catalog/releases') && init?.method === 'POST') {
@@ -163,6 +165,10 @@ describe('connect a cloud', () => {
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(`/api/admin/v1/organizations/${ORG}/onboarding/aws?account_id=123456789012&region=us-east-2`);
     const launch = Array.from(container.querySelectorAll('a')).find(node => node.textContent === 'Launch in AWS CloudFormation');
     expect(launch?.getAttribute('href')).toContain('quickcreate');
+    // The account to sign in to is a warning read before the link, not after.
+    const note = container.querySelector('.connect-account-note');
+    expect(note?.textContent).toContain('Sign in to AWS account 123456789012 first');
+    expect(note && launch && note.compareDocumentPosition(launch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelector('pre.script')?.textContent).toContain('aws iam create-role');
     act(() => button('Terraform').click());
     expect(container.querySelector('pre.script')?.textContent).toContain('aws_iam_role');
@@ -546,6 +552,46 @@ describe('connect a cloud', () => {
     expect(container.textContent).toContain('Added bedrock-123456789012 with one model');
     // Now declared, the connection can be saved for it.
     expect(button('Save for bedrock-123456789012')).toBeDefined();
+  });
+
+  it('chooses every listed model at once, and clears them', async () => {
+    await verifyAws();
+    const boxes = () => Array.from(container.querySelectorAll<HTMLInputElement>('[aria-label="Models"] input'));
+    act(() => button('Select all 2').click());
+    expect(boxes().every(box => box.checked)).toBe(true);
+    expect(container.textContent).toContain('2 models chosen');
+    expect(button('Select all 2').disabled).toBe(true);
+    act(() => button('Clear all').click());
+    expect(boxes().some(box => box.checked)).toBe(false);
+    expect(container.textContent).toContain('0 models chosen');
+  });
+
+  it('prices chosen models as verification found them, so all can be added with no editing', async () => {
+    verified = {
+      ...connected,
+      models: [
+        { model: 'anthropic.claude', display_name: 'Claude 3 Haiku', price: { source: 'aws-price-list:bedrock', item: 'Claude 3 Haiku', currency: 'USD', input: '0.25', output: '1.25', cached_input: '0.25', cached_input_assumed: true, exact: false } },
+        { model: 'us.amazon.nova-micro-v1:0', display_name: 'Nova Micro' },
+      ],
+    };
+    await verifyAws();
+    act(() => button('Select all 2').click());
+    // The priced one is a closed summary; the other is open, needing a price.
+    const rows = Array.from(container.querySelectorAll<HTMLDetailsElement>('details.add-provider-model'));
+    expect(rows.map(row => [row.open, row.querySelector('summary')?.textContent])).toEqual([
+      [false, 'anthropic.claude 0.25 in / 1.25 out USD per million, from Claude 3 Haiku'],
+      [true, 'us.amazon.nova-micro-v1:0 needs a price'],
+    ]);
+    expect(button('Add bedrock-123456789012 and activate').disabled).toBe(true);
+    choose('us.amazon.nova-micro-v1:0');
+    expect(button('Add bedrock-123456789012 and activate').disabled).toBe(false);
+    act(() => button('Add bedrock-123456789012 and activate').click());
+    await settle();
+    const [[, create]] = requests('POST', /\/catalog\/releases$/);
+    const manifest = JSON.parse(String((create as RequestInit).body));
+    // Input standing in for cached input makes the published price an upper bound.
+    expect(manifest.prices[1]).toMatchObject({ deployment: 'bedrock-123456789012-anthropic.claude', input_minor_per_token: 25, output_minor_per_token: 125, cached_input_minor_per_token: 25, source: 'aws-price-list:bedrock', source_version: 'Claude 3 Haiku', confidence: 'conservative' });
+    expect(manifest.routes.slice(1)).toContainEqual({ alias: 'anthropic.claude', operation: 'chat', deployment: 'bedrock-123456789012-anthropic.claude' });
   });
 
   it('builds on a release activated meanwhile instead of replacing it', async () => {
