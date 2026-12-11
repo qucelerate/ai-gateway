@@ -6,7 +6,7 @@ generation, transcription, and speech. It is a transport wrapper;
 authorization, budgets, routing, and settlement stay on the gateway.
 
 ```sh
-cargo add qucelerate-ai-gateway@=2026.12.14
+cargo add qucelerate-ai-gateway@=2026.12.15
 ```
 
 The client carries the gateway's calendar version (`YYYY.M.PATCH`). Cargo

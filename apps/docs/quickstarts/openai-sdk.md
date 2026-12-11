@@ -142,7 +142,7 @@ A coding agent needs the model to take tools. If a request with tools is refused
 The chat request takes the fields OpenAI clients send:
 
 - `model` and `messages`, with `system`, `developer`, `user`, `assistant` and `tool` messages. A `tool` message carries `tool_call_id`.
-- `tools`, `tool_choice` and `parallel_tool_calls`.
+- `tools`, `tool_choice` and `parallel_tool_calls`. A tool's `function.strict` may be `false`, OpenAI's default, which the SDKs and opencode send; `strict: true` is refused with `chat_tools_invalid`.
 - `temperature`.
 - `max_tokens`, or `max_completion_tokens` in its place. Send one or the other, not both. Either one is a ceiling: the gateway lowers it to the deployment's output limit and to what the budget can cover.
 - `response_format` and `reasoning_effort` ([Reasoning effort](/quickstarts/reasoning.md)).

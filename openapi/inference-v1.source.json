@@ -3683,6 +3683,11 @@
                 "type": "object",
                 "description": "A JSON Schema for the arguments, whose `type` is `object`. Defaults to an object with no properties. Passed to the provider as it is; providers accept different subsets of JSON Schema.",
                 "additionalProperties": true
+              },
+              "strict": {
+                "type": ["boolean", "null"],
+                "enum": [false, null],
+                "description": "OpenAI's strict schema adherence. Only `false` (OpenAI's default, which OpenAI SDKs and coding agents send) or null is accepted; `true` is refused with `chat_tools_invalid`."
               }
             }
           }

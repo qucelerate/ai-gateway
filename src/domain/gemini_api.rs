@@ -531,6 +531,7 @@ pub(crate) fn tools(value: Value) -> Result<Vec<PublicTool>, Invalid> {
                     name,
                     description,
                     parameters,
+                    strict: None,
                 },
             });
         }

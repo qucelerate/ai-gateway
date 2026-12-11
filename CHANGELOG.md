@@ -17,6 +17,16 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.15] - 2026-12-11
+
+### Fixed
+
+- A tool definition may carry `function.strict: false`, as opencode 2.x and
+  the OpenAI SDKs send it. It was refused with 422
+  `request_body_unprocessable`, so opencode 2.x failed on every request
+  with tools. `strict: true` is refused with `chat_tools_invalid`, since no
+  provider path enforces it.
+
 ## [2026.12.14] - 2026-12-10
 
 ### Added
@@ -803,7 +813,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...main
+[2026.12.15]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...v2026.12.15
 [2026.12.14]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.13...v2026.12.14
 [2026.12.13]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.12...v2026.12.13
 [2026.12.12]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.11...v2026.12.12

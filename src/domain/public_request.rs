@@ -144,6 +144,11 @@ pub struct PublicFunction {
     /// A JSON Schema object; no parameters when absent.
     #[serde(default)]
     pub parameters: Option<Value>,
+    /// OpenAI's strict schema adherence. `false` or absent, its default,
+    /// is accepted (OpenAI SDKs and opencode send it); `true` is refused,
+    /// because no provider path enforces it.
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1026,7 +1031,13 @@ fn tools(tools: Vec<PublicTool>) -> Result<Vec<ToolDefinition>, RequestBoundErro
                 name,
                 description,
                 parameters,
+                strict,
             } = tool.function;
+            if strict == Some(true) {
+                return Err(tools_invalid(
+                    "strict: true is not supported; send false or leave it out",
+                ));
+            }
             if !valid_tool_name(&name) {
                 return Err(tools_invalid(
                     "a tool name is 1 to 64 letters, digits, underscores or hyphens, not starting with a digit or hyphen",
@@ -1375,6 +1386,24 @@ mod tool_tests {
     }
 
     #[test]
+    fn strict_false_is_accepted_and_strict_true_refused() {
+        let mut tool = weather();
+        tool["function"]["strict"] = json!(false);
+        let with_false = parse(json!({"model": "m", "messages": turn(), "tools": [tool.clone()]}))
+            .expect("strict: false, as opencode sends it, is accepted");
+        let without =
+            parse(json!({"model": "m", "messages": turn(), "tools": [weather()]})).unwrap();
+        assert_eq!(format!("{with_false:?}"), format!("{without:?}"));
+        tool["function"]["strict"] = Value::Null;
+        parse(json!({"model": "m", "messages": turn(), "tools": [tool.clone()]}))
+            .expect("strict: null is accepted");
+        tool["function"]["strict"] = json!(true);
+        assert!(
+            invalid(json!({"model": "m", "messages": turn(), "tools": [tool]})).contains("strict")
+        );
+    }
+
+    #[test]
     fn malformed_tool_requests_are_refused_with_a_reason() {
         let user = json!([{"role": "user", "content": "x"}]);
         let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
@@ -1434,7 +1463,7 @@ mod tool_tests {
         assert!(
             serde_json::from_value::<ChatBody>(json!({"model": "m",
             "messages": user, "tools": [{"type": "function",
-            "function": {"name": "a", "strict": true}}]}))
+            "function": {"name": "a", "examples": []}}]}))
             .is_err()
         );
     }
