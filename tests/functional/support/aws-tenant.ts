@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { fakeRequests } from './fakes.js';
 import type { Owner } from './seed.js';
-import { setChecked } from './carbon.js';
+import { modelCheckbox, setChecked } from './carbon.js';
 import { CONNECT_TAB, openManaged, openSection, selectOrganization } from './shell.js';
 
 // What a new tenant does before its first inference call, through the admin
@@ -40,7 +40,7 @@ export async function provisionAwsTenant(page: Page, owner: Owner, accountName =
 
   await test.step('add a model under an alias, with its prices', async () => {
     const add = page.getByRole('region', { name: 'Add it as a provider' });
-    await setChecked(add.getByRole('checkbox', { name: MODEL, exact: true }), true);
+    await setChecked(modelCheckbox(add, MODEL), true);
     const model = add.getByRole('group', { name: MODEL });
     await model.getByLabel('Alias').fill(ALIAS);
     // Tool calling, as an administrator turns it on for a model that calls

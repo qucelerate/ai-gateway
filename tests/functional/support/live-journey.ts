@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { setChecked } from './carbon.js';
+import { modelCheckbox, setChecked } from './carbon.js';
 import { CONNECT_TAB, openManaged, openSection } from './shell.js';
 
 // The steps every live spec shares once a cloud's own setup is done: verify
@@ -54,7 +54,7 @@ export async function offerAndSave(page: Page, accountKey: string, model: string
     }
     const filter = add.getByLabel('Find a model');
     if (await filter.isVisible()) await filter.fill(model);
-    await setChecked(add.getByRole('checkbox', { name: model, exact: true }), true);
+    await setChecked(modelCheckbox(add, model), true);
     const group = add.getByRole('group', { name: model });
     await group.getByLabel('Alias').fill(alias);
     await group.getByLabel(/^Input/).fill(prices.input);

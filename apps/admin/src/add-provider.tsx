@@ -75,11 +75,18 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
       : [...current, fresh(model)]
   ));
   // Bulk choice works on what the search shows, every match and not only
-  // the first SHOWN, and keeps choices made outside it.
-  const allShownChosen = shown.length > 0 && shown.every(model => chosen(model.model));
+  // the first SHOWN, and keeps choices made outside it. It takes only the
+  // models with a published price, so it needs no editing; a model without
+  // one is chosen on its own and given a price.
+  // A family with no published prices (Anthropic, OpenAI) has none to
+  // choose by: there, every shown model is taken, as before.
+  const anyPriced = models.some(model => model.price);
+  const priced = anyPriced ? shown.filter(model => model.price) : shown;
+  const unpriced = shown.length - priced.length;
+  const allPricedChosen = priced.length > 0 && priced.every(model => chosen(model.model));
   const chooseShown = () => setChoices(current => [
     ...current,
-    ...shown.filter(model => !current.some(choice => choice.model === model.model)).map(model => fresh(model.model)),
+    ...priced.filter(model => !current.some(choice => choice.model === model.model)).map(model => fresh(model.model)),
   ]);
   const clearShown = () => setChoices(current => current.filter(choice => !shown.some(model => model.model === choice.model)));
   const update = (next: ModelChoice) => setChoices(current => current.map(choice => (choice.model === next.model ? next : choice)));
@@ -116,17 +123,26 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
                 </FormField>
               )}
               <div className="model-bulk">
-                <Button type="button" variant="ghost" onClick={chooseShown} disabled={shown.length === 0 || allShownChosen}>
-                  {filter.trim() ? `Select all ${shown.length} matching` : `Select all ${shown.length}`}
+                <Button type="button" variant="ghost" onClick={chooseShown} disabled={priced.length === 0 || allPricedChosen}>
+                  {unpriced === 0
+                    ? (filter.trim() ? `Select all ${priced.length} matching` : `Select all ${priced.length}`)
+                    : `Select all ${priced.length} priced`}
                 </Button>
                 <Button type="button" variant="ghost" onClick={clearShown} disabled={!shown.some(model => chosen(model.model))}>
                   {filter.trim() ? 'Clear matching' : 'Clear all'}
                 </Button>
                 <span className="muted">{choices.length === 1 ? 'One model chosen' : `${choices.length} models chosen`}</span>
               </div>
+              {unpriced > 0 && (
+                <p className="muted">
+                  {unpriced === 1 ? 'One model has' : `${unpriced} models have`} no published price per token (an image model priced per image, or one not priced yet). Choose one on its own to enter a price.
+                </p>
+              )}
               <div className="checkbox-group" role="group" aria-label="Models">
                 {shown.slice(0, SHOWN).map(model => (
-                  <CheckOption key={model.model} checked={chosen(model.model)} onChange={() => toggle(model.model)}><code>{model.model}</code></CheckOption>
+                  <CheckOption key={model.model} checked={chosen(model.model)} onChange={() => toggle(model.model)}>
+                    <code>{model.model}</code>{anyPriced && !model.price && <span className="muted"> · no published price</span>}
+                  </CheckOption>
                 ))}
               </div>
               {shown.length > SHOWN && <p className="muted">{shown.length - SHOWN} more match; narrow the search.</p>}

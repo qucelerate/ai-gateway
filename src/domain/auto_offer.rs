@@ -953,7 +953,16 @@ fn per_token(
         reasoning,
         other,
         cached_assumed,
-        exact: input_exact && output_exact && cached_exact && reasoning_exact && other_exact,
+        // A model priced only at Bedrock's Mantle endpoint is charged that
+        // price here, which AWS does not publish for this API: an estimate.
+        exact: input_exact
+            && output_exact
+            && cached_exact
+            && reasoning_exact
+            && other_exact
+            && !observed
+                .item
+                .ends_with(crate::domain::public_prices::AWS_MANTLE_STANDARD_SUFFIX),
     })
 }
 
@@ -1199,6 +1208,43 @@ mod tests {
             display_name: Some(name.into()),
             ..listed(model)
         }
+    }
+
+    #[test]
+    fn a_price_published_only_for_mantle_is_an_estimate() {
+        let listed = [
+            named("amazon.ergo-1.0", "Ergo 1.0"),
+            named("anthropic.claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ];
+        let at = |item: &str| ObservedPrice {
+            prices: DimensionPrices {
+                cached_input: PriceAmount::parse("0.33"),
+                ..observed(item, None, None, "3.3", "16.5").prices
+            },
+            ..observed(item, None, Some("us-east-1"), "3.3", "16.5")
+        };
+        let sources = sources(vec![
+            at("amazon.ergo-1.0-mantle-standard"),
+            at("Claude Sonnet 4.6"),
+        ]);
+        let names = names_of(&sources);
+        let pricing = Pricing {
+            family: ProviderFamily::Bedrock,
+            listed: &listed,
+            sources: &sources,
+            mappings: &[],
+            price_list: &names,
+        };
+        let price = |model: &str| {
+            listed_price(&pricing, "bedrock-x", model, Some("us-east-1")).expect("priced")
+        };
+        let mantle = price("amazon.ergo-1.0");
+        assert_eq!(mantle.item, "amazon.ergo-1.0-mantle-standard");
+        assert_eq!((mantle.input, mantle.output), (330, 1650));
+        assert!(!mantle.exact, "Mantle's price stands in for Converse's");
+        let standard = price("anthropic.claude-sonnet-4-6");
+        assert_eq!(standard.item, "Claude Sonnet 4.6");
+        assert!(standard.exact, "the same amounts, published for this API");
     }
 
     #[test]

@@ -511,7 +511,7 @@ describe('connect a cloud', () => {
     await settle();
   };
   const choose = (model: string) => {
-    const box = Array.from(container.querySelectorAll('.check-option')).find(node => node.textContent === model)?.querySelector('input') as HTMLInputElement;
+    const box = Array.from(container.querySelectorAll('.check-option')).find(node => node.querySelector('code')?.textContent === model)?.querySelector('input') as HTMLInputElement;
     act(() => box.click());
   };
 
@@ -554,7 +554,9 @@ describe('connect a cloud', () => {
     expect(button('Save for bedrock-123456789012')).toBeDefined();
   });
 
-  it('chooses every listed model at once, and clears them', async () => {
+  it('chooses every priced model at once, and clears them', async () => {
+    const price = { source: 'aws-price-list:bedrock', item: 'Claude 3 Haiku', currency: 'USD', input: '0.25', output: '1.25', cached_input: '0.25', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: connected.models.map(model => ({ ...model, price })) };
     await verifyAws();
     const boxes = () => Array.from(container.querySelectorAll<HTMLInputElement>('[aria-label="Models"] input'));
     act(() => button('Select all 2').click());
@@ -566,6 +568,15 @@ describe('connect a cloud', () => {
     expect(container.textContent).toContain('0 models chosen');
   });
 
+  it('chooses every model at once where no model has a published price', async () => {
+    await verifyAws();
+    const boxes = () => Array.from(container.querySelectorAll<HTMLInputElement>('[aria-label="Models"] input'));
+    expect(container.textContent).not.toContain('no published price');
+    act(() => button('Select all 2').click());
+    expect(boxes().every(box => box.checked)).toBe(true);
+    expect(container.textContent).toContain('2 models chosen');
+  });
+
   it('prices chosen models as verification found them, so all can be added with no editing', async () => {
     verified = {
       ...connected,
@@ -575,8 +586,14 @@ describe('connect a cloud', () => {
       ],
     };
     await verifyAws();
-    act(() => button('Select all 2').click());
-    // The priced one is a closed summary; the other is open, needing a price.
+    // Select all takes only the priced model: nothing to edit.
+    expect(container.textContent).toContain('One model has no published price');
+    expect(container.textContent).toContain('us.amazon.nova-micro-v1:0 · no published price');
+    act(() => button('Select all 1 priced').click());
+    expect(container.textContent).toContain('One model chosen');
+    expect(button('Add bedrock-123456789012 and activate').disabled).toBe(false);
+    // The other is chosen on its own, open and needing a price.
+    act(() => (Array.from(container.querySelectorAll<HTMLInputElement>('[aria-label="Models"] input'))[1]).click());
     const rows = Array.from(container.querySelectorAll<HTMLDetailsElement>('details.add-provider-model'));
     expect(rows.map(row => [row.open, row.querySelector('summary')?.textContent])).toEqual([
       [false, 'anthropic.claude 0.25 in / 1.25 out USD per million, from Claude 3 Haiku'],

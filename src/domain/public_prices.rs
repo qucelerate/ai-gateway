@@ -578,14 +578,18 @@ impl PriceListNames {
             .iter()
             .filter(|item| {
                 !item.contains(" · ")
-                    && !item.ends_with("-mantle-standard")
+                    && !item.ends_with(AWS_MANTLE_STANDARD_SUFFIX)
                     && !item.ends_with("-latency-optimized")
                     && !item.ends_with(AWS_CROSS_REGION_GLOBAL_SUFFIX)
             })
-            .map(|item| (compared(item), item.clone()))
+            // `Nova2.0Lite` is also `Nova 2 Lite`.
+            .flat_map(|item| {
+                [compared(item), compared(&without_point_zero(item))].map(|key| (key, item.clone()))
+            })
             .filter(|(key, _)| key.len() >= MIN_COMPARED)
             .collect();
         base.sort();
+        base.dedup();
         Self { base, items }
     }
 
@@ -638,11 +642,25 @@ impl PriceListNames {
                 .flatten()
                 .any(|candidate| keys.iter().any(|key| key == candidate))
         });
-        let first = found.next()?;
+        let Some(first) = found.next() else {
+            return self.mantle_item(model);
+        };
         // Several spellings of one name are one item only if they are the same.
         found
             .all(|(_, item)| *item == first.1)
             .then_some(first.1.as_str())
+    }
+
+    /// A model the price list prices only at Bedrock's OpenAI-compatible
+    /// (Mantle) endpoint, as `{model}-mantle-standard`: its standard
+    /// on-demand price there, the only one AWS publishes for it. The model
+    /// without its version, and with a trailing `-instruct`, are tried too.
+    fn mantle_item(&self, model: &str) -> Option<&str> {
+        let model = without_version(model);
+        [model.to_owned(), format!("{model}-instruct")]
+            .into_iter()
+            .map(|model| format!("{model}{AWS_MANTLE_STANDARD_SUFFIX}"))
+            .find_map(|item| self.items.get(&item).map(String::as_str))
     }
 
     /// The global cross-region item of standard-tier `item`, in whichever
@@ -655,6 +673,33 @@ impl PriceListNames {
             format!("{item}{AWS_GLOBAL_SUFFIX}")
         }
     }
+}
+
+/// The price list's item for a model's standard tier at Bedrock's
+/// OpenAI-compatible (Mantle) endpoint.
+pub const AWS_MANTLE_STANDARD_SUFFIX: &str = "-mantle-standard";
+
+/// `2.0` written as `2`, as a listing name does: `Nova2.0Lite` is
+/// `Nova2Lite`. Other decimals are kept.
+fn without_point_zero(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let after_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        let point_zero = chars[i] == '.' && chars.get(i + 1) == Some(&'0');
+        // `2.0` ends there: not `2.05`, and not `1.0.1`.
+        let ends = !chars
+            .get(i + 2)
+            .is_some_and(|next| next.is_ascii_digit() || *next == '.');
+        if after_digit && point_zero && ends {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Shorter compared names (`v3`) are too generic to match on.
@@ -856,13 +901,13 @@ mod tests {
                 "Voxtral Mini 3B 2507",
                 "Voxtral-Mini-3B-2507",
             ),
+            ("amazon.nova-2-lite-v1:0", "Nova 2 Lite", "Nova2.0Lite"),
         ] {
             assert_eq!(item(model, name), Some(expected), "{model}");
         }
         // Never guessed: another version, another size, or a name the list
         // does not use is no match.
         for (model, name) in [
-            ("amazon.nova-2-lite-v1:0", "Nova 2 Lite"),
             ("qwen.qwen3-235b-a22b-2507-v1:0", "Qwen3 235B A22B 2507"),
             ("meta.llama3-1-8b-instruct-v1:0", "Llama 3.1 8B Instruct"),
             ("xai.grok-4.7", "Grok 4.7"),
@@ -922,6 +967,47 @@ mod tests {
         );
         assert_eq!(without_version("claude-sonnet-4-6"), "claude-sonnet-4-6");
         assert_eq!(without_version("gpt-oss-120b-1:0"), "gpt-oss-120b");
+    }
+
+    #[test]
+    fn a_model_priced_only_at_mantle_takes_that_price() {
+        let names = PriceListNames::new(
+            [
+                "amazon.ergo-1.0-mantle-standard",
+                "qwen.qwen3-next-80b-a3b-instruct-mantle-standard",
+                "Gemma-3-12B-IT",
+                "google.gemma-3-12b-it-mantle-standard",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            names.standard_item("amazon.ergo-1.0", Some("Ergo 1.0")),
+            Some("amazon.ergo-1.0-mantle-standard")
+        );
+        assert_eq!(
+            names.standard_item("qwen.qwen3-next-80b-a3b", Some("Qwen3 Next 80B A3B")),
+            Some("qwen.qwen3-next-80b-a3b-instruct-mantle-standard")
+        );
+        // The standard item, when there is one, comes first.
+        assert_eq!(
+            names.standard_item("google.gemma-3-12b-it", Some("Gemma 3 12B IT")),
+            Some("Gemma-3-12B-IT")
+        );
+        assert_eq!(names.standard_item("amazon.other-1.0", Some("Other")), None);
+    }
+
+    #[test]
+    fn a_point_zero_version_is_spelled_either_way() {
+        let names = price_list();
+        assert_eq!(
+            names.standard_item("amazon.nova-2-lite-v1:0", Some("Nova 2 Lite")),
+            Some("Nova2.0Lite")
+        );
+        assert_eq!(without_point_zero("Nova2.0Lite"), "Nova2Lite");
+        assert_eq!(without_point_zero("GLM 4.05"), "GLM 4.05");
+        assert_eq!(without_point_zero("v1.0"), "v1");
+        assert_eq!(without_point_zero("1.0.1"), "1.0.1");
+        assert_eq!(without_point_zero("Écrit 2.0"), "Écrit 2");
     }
 
     #[test]

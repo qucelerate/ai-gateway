@@ -17,6 +17,19 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.18] - 2026-12-12
+
+### Fixed
+
+- Bedrock models AWS prices only at its OpenAI-compatible (Mantle)
+  endpoint, such as `amazon.ergo-1.0`, and `Nova 2 Lite` (`Nova2.0Lite` in
+  the price list) still asked for a price. They now take the published
+  price; a Mantle price is marked `conservative`.
+- Console, connect a provider: *Select all* chooses only models with a
+  published price, so the whole selection can be added without editing.
+  Models without one are marked *no published price* and can be chosen one
+  by one.
+
 ## [2026.12.17] - 2026-12-11
 
 ### Added
@@ -860,7 +873,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...main
+[2026.12.18]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...v2026.12.18
 [2026.12.17]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...v2026.12.17
 [2026.12.16]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...v2026.12.16
 [2026.12.15]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...v2026.12.15

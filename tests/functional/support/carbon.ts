@@ -16,3 +16,12 @@ export async function setChecked(box: Locator, checked: boolean): Promise<void> 
   }
   await expect(box).toBeChecked({ checked });
 }
+
+/**
+ * A model's checkbox in the connect wizard, by its id: a model without a
+ * published price is labelled `{id} · no published price`.
+ */
+export function modelCheckbox(scope: Locator, model: string): Locator {
+  const id = model.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return scope.getByRole('checkbox', { name: new RegExp(`^${id}( · no published price)?$`) });
+}
