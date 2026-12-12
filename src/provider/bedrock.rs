@@ -822,10 +822,10 @@ impl BedrockAdapter {
                             .await?;
                     }
                     speech::push_speech_models(&mut models, &self.region)?;
+                    let models = with_base_modalities(models.finish(), &bases);
                     if !check {
-                        return Ok(models.finish());
+                        return Ok(models);
                     }
-                    let models = models.finish();
                     let entitlements = self
                         .entitlements(
                             models
@@ -1441,6 +1441,39 @@ fn push_own_resources(
     Ok(())
 }
 
+/// The listing with each inference profile and provisioned model given the
+/// operations and image input its foundation model lists, where it states
+/// none of its own: Bedrock lists modalities only for foundation models.
+fn with_base_modalities(
+    models: Vec<DiscoveredModel>,
+    bases: &HashMap<String, String>,
+) -> Vec<DiscoveredModel> {
+    let foundation: HashMap<String, (Option<Vec<CatalogOperation>>, bool)> = models
+        .iter()
+        .filter(|model| bases.get(&model.model) == Some(&model.model))
+        .map(|model| {
+            (
+                model.model.clone(),
+                (model.operations.clone(), model.reads_images),
+            )
+        })
+        .collect();
+    models
+        .into_iter()
+        .map(|mut model| {
+            if let Some((operations, reads_images)) = bases
+                .get(&model.model)
+                .and_then(|base| foundation.get(base))
+                && model.operations.is_none()
+            {
+                model.operations.clone_from(operations);
+                model.reads_images |= reads_images;
+            }
+            model
+        })
+        .collect()
+}
+
 /// Each system inference profile of a `ListInferenceProfiles` page with the
 /// foundation model it routes to, when all its regions route to one.
 fn push_profile_bases(bases: &mut HashMap<String, String>, page: &Value) {
@@ -1504,12 +1537,19 @@ fn push_foundation_models(
         } else {
             model
         };
-        let embeds = item
-            .get("outputModalities")
-            .and_then(Value::as_array)
-            .is_some_and(|modalities| modalities.iter().any(|m| m.as_str() == Some("EMBEDDING")));
-        let model = if embeds {
+        let modality = |field: &str, name: &str| {
+            item.get(field)
+                .and_then(Value::as_array)
+                .is_some_and(|modalities| modalities.iter().any(|m| m.as_str() == Some(name)))
+        };
+        // An embedding model embeds and an image model makes images; a model
+        // that answers in text and takes images reads them (D-036).
+        let model = if modality("outputModalities", "EMBEDDING") {
             model.with_operations(&[CatalogOperation::Embeddings])
+        } else if modality("outputModalities", "IMAGE") {
+            model.with_operations(&[CatalogOperation::ImageGeneration])
+        } else if modality("outputModalities", "TEXT") && modality("inputModalities", "IMAGE") {
+            model.reading_images()
         } else {
             model
         };
@@ -3186,6 +3226,70 @@ mod tests {
             Some(vec![CatalogOperation::Embeddings])
         );
         assert_eq!(operations("amazon.nova-micro-v1:0"), None);
+    }
+
+    #[test]
+    fn listed_modalities_set_operations_and_image_input_for_models_and_their_profiles() {
+        let mut models = ModelListBuilder::default();
+        let mut bases = HashMap::new();
+        push_foundation_models(
+            &mut models,
+            &mut bases,
+            &json!({"modelSummaries": [
+                {"modelId": "amazon.nova-pro-v1:0",
+                 "inputModalities": ["TEXT", "IMAGE", "VIDEO"], "outputModalities": ["TEXT"]},
+                {"modelId": "stability.sd3-5-large-v1:0",
+                 "inputModalities": ["TEXT", "IMAGE"], "outputModalities": ["IMAGE"]},
+                {"modelId": "cohere.embed-v4:0",
+                 "inputModalities": ["TEXT", "IMAGE"], "outputModalities": ["EMBEDDING"]},
+                {"modelId": "amazon.nova-micro-v1:0",
+                 "inputModalities": ["TEXT"], "outputModalities": ["TEXT"]}
+            ]}),
+        )
+        .unwrap();
+        push_page(
+            &mut models,
+            &json!({"inferenceProfileSummaries": [
+                {"inferenceProfileId": "us.amazon.nova-pro-v1:0"},
+                {"inferenceProfileId": "us.stability.sd3-5-large-v1:0"},
+                {"inferenceProfileId": "us.cohere.embed-v4:0"},
+                {"inferenceProfileId": "us.unrouted"}
+            ]}),
+            &INFERENCE_PROFILE_PAGE,
+        )
+        .unwrap();
+        for (profile, base) in [
+            ("us.amazon.nova-pro-v1:0", "amazon.nova-pro-v1:0"),
+            (
+                "us.stability.sd3-5-large-v1:0",
+                "stability.sd3-5-large-v1:0",
+            ),
+            ("us.cohere.embed-v4:0", "cohere.embed-v4:0"),
+        ] {
+            bases.insert(profile.to_owned(), base.to_owned());
+        }
+        let models = with_base_modalities(models.finish(), &bases);
+        let listed = |id: &str| {
+            let model = models.iter().find(|m| m.model == id).unwrap();
+            (model.operations.clone(), model.reads_images)
+        };
+        for prefix in ["", "us."] {
+            assert_eq!(
+                listed(&format!("{prefix}amazon.nova-pro-v1:0")),
+                (None, true)
+            );
+            assert_eq!(
+                listed(&format!("{prefix}stability.sd3-5-large-v1:0")),
+                (Some(vec![CatalogOperation::ImageGeneration]), false)
+            );
+            // An embedding model reads images only to embed them.
+            assert_eq!(
+                listed(&format!("{prefix}cohere.embed-v4:0")),
+                (Some(vec![CatalogOperation::Embeddings]), false)
+            );
+        }
+        assert_eq!(listed("amazon.nova-micro-v1:0"), (None, false));
+        assert_eq!(listed("us.unrouted"), (None, false));
     }
 
     #[tokio::test]

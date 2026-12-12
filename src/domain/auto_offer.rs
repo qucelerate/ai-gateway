@@ -38,9 +38,7 @@ use super::{
         ObservedPrice, PriceDimension, PriceMappingRow, SourceObservations, minor_exponent,
         money_units_per_token, published_for,
     },
-    public_prices::{
-        AWS_LONG_CONTEXT_SUFFIX, AWS_MANTLE_STANDARD_SUFFIX, AWS_PRICE_LIST_SOURCE, PriceListNames,
-    },
+    public_prices::{AWS_LONG_CONTEXT_SUFFIX, AWS_PRICE_LIST_SOURCE, PriceListNames},
 };
 
 /// The organization has no active release.
@@ -722,16 +720,15 @@ fn price_list_match(
     }
     match family {
         ProviderFamily::Bedrock => {}
-        // Mantle's own price, exactly as the price list names it (#618).
+        // Mantle's own price, else the model's Converse price as an
+        // estimate (#618).
         ProviderFamily::BedrockMantle => {
-            let item = format!("{model}{AWS_MANTLE_STANDARD_SUFFIX}");
-            return names.contains(&item).then(|| {
-                (
-                    item.clone(),
-                    format!("{item}{AWS_LONG_CONTEXT_SUFFIX}"),
-                    false,
-                )
-            });
+            let (item, stands_in) = names.mantle_deployment_item(model)?;
+            return Some((
+                item.to_owned(),
+                format!("{item}{AWS_LONG_CONTEXT_SUFFIX}"),
+                stands_in,
+            ));
         }
         _ => return None,
     }
@@ -1373,6 +1370,31 @@ mod tests {
             price_list_items(ProviderFamily::BedrockMantle, &listed, "qwen.other", &names),
             None
         );
+    }
+
+    #[test]
+    fn a_mantle_deployment_without_a_mantle_price_takes_converses_as_an_estimate() {
+        let listed = [listed("openai.gpt-5.4")];
+        let at = |item: &str| ObservedPrice {
+            prices: DimensionPrices {
+                cached_input: PriceAmount::parse("0.25"),
+                ..observed(item, None, None, "2.5", "15").prices
+            },
+            ..observed(item, None, Some("us-east-2"), "2.5", "15")
+        };
+        let sources = sources(vec![at("OpenAI GPT-5.4")]);
+        let names = names_of(&sources);
+        let pricing = Pricing {
+            family: ProviderFamily::BedrockMantle,
+            listed: &listed,
+            sources: &sources,
+            mappings: &[],
+            price_list: &names,
+        };
+        let price = listed_price(&pricing, "mantle-x", "openai.gpt-5.4", Some("us-east-2"))
+            .expect("priced");
+        assert_eq!((price.item.as_str(), price.input), ("OpenAI GPT-5.4", 250));
+        assert!(!price.exact, "Converse's price stands in for Mantle's");
     }
 
     #[test]

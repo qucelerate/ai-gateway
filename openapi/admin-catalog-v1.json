@@ -1971,7 +1971,7 @@
       "get": {
         "operationId": "listPriceSources",
         "summary": "Price sources",
-        "description": "Permission `catalog_read` (owner, admin, operator, auditor, read-only member; org-wide only). Not audited. The gateway's configured price sources, ordered by `source`: operator price sheets configured with `GATEWAY_PRICE_SHEET_URL_{FAMILY}`, and the public price lists enabled with `GATEWAY_PUBLIC_PRICE_SOURCES`: the Azure Retail Prices API (`azure-retail:azure-openai`) and the AWS Price List (`aws-price-list:bedrock`), which keep on-demand token prices only. Sources are gateway-wide, not per organization; their URLs are never returned. A source no worker has configured for an hour is retired: no longer listed, fetched or compared. Configured again, it has no snapshot until a fetch succeeds. The worker fetches each daily, or within about a minute of a `catalog_write` request to fetch it now; after a failed fetch it retries 15 minutes later, then 30 minutes after that, and after a third consecutive failure waits for the next daily fetch.",
+        "description": "Permission `catalog_read` (owner, admin, operator, auditor, read-only member; org-wide only). Not audited. The gateway's configured price sources, ordered by `source`: operator price sheets configured with `GATEWAY_PRICE_SHEET_URL_{FAMILY}`, and the public price lists enabled with `GATEWAY_PUBLIC_PRICE_SOURCES`: the Azure Retail Prices API (`azure-retail:azure-openai`) and the AWS Price List (`aws-price-list:bedrock`), which keep on-demand token prices only. Sources are gateway-wide, not per organization; their URLs are never returned. A source no worker has configured for an hour is retired: no longer listed, fetched or compared. Configured again, it has no snapshot until a fetch succeeds. The worker fetches each every 6 hours by default (`GATEWAY_PRICE_FETCH_HOURS`) and when it starts, unless attempted in the last 10 minutes, or within about a minute of a `catalog_write` request to fetch it now; after a failed fetch it retries 15 minutes later, then 30 minutes after that, and after a third consecutive failure waits for the next scheduled fetch.",
         "parameters": [
           {
             "name": "org",
@@ -2019,7 +2019,7 @@
       "post": {
         "operationId": "requestPriceSourceFetch",
         "summary": "Fetch a price source now",
-        "description": "Permission `catalog_write` (owner, admin; org-wide only). Audited as `price_source.fetch_requested`. Makes the source due now, so the worker fetches it within about a minute instead of at its next daily fetch, such as after opting an account into automatic offers. Sources are gateway-wide: a source attempted in the last 10 minutes, by any organization's request or the daily schedule, is not fetched again, and a request then answers `429`. The response is the source as it stands; read it again from the list to see the fetch's outcome.",
+        "description": "Permission `catalog_write` (owner, admin; org-wide only). Audited as `price_source.fetch_requested`. Makes the source due now, so the worker fetches it within about a minute instead of at its next scheduled fetch, such as after opting an account into automatic offers. Sources are gateway-wide: a source attempted in the last 10 minutes, by any organization's request or the worker's schedule, is not fetched again, and a request then answers `429`. The response is the source as it stands; read it again from the list to see the fetch's outcome.",
         "parameters": [
           {
             "name": "org",

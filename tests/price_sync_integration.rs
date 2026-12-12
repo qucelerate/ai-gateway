@@ -36,8 +36,8 @@ use gateway::{
     jobs::{
         egress::DeliveryPolicy,
         pricing::{
-            AwsPriceListSource, AzureRetailSource, PriceSheetSource, PriceSource, PricingReport,
-            PricingRunner,
+            AwsPriceListSource, AzureRetailSource, FETCH_INTERVAL, PriceSheetSource, PriceSource,
+            PricingReport, PricingRunner,
         },
     },
     persistence::{
@@ -450,6 +450,11 @@ fn report(changed: u64, unchanged: u64, failed: u64) -> PricingReport {
     }
 }
 
+/// How long after a fetch the worker fetches a source again.
+fn fetch_interval() -> Duration {
+    Duration::from_std(FETCH_INTERVAL).unwrap()
+}
+
 /// Asserts `at` lies within a few seconds of `now + offset`.
 fn assert_near(at: DateTime<Utc>, offset: Duration) {
     let expected = Utc::now() + offset;
@@ -457,6 +462,55 @@ fn assert_near(at: DateTime<Utc>, offset: Duration) {
         (at - expected).num_seconds().abs() <= 10,
         "{at} is not near {expected}"
     );
+}
+
+#[tokio::test]
+async fn a_starting_worker_fetches_every_source_not_fetched_in_the_last_minutes() {
+    let _guard = database_guard();
+    let Some(url) = test_database_url() else {
+        return;
+    };
+    let harness = Harness::new(&url).await;
+    let server = SheetServer::start().await;
+    server.respond("openai.json", StatusCode::OK, openai_sheet("2.50"));
+    let source = || vec![server.source(ProviderFamily::OpenAi, "openai.json")];
+    assert_eq!(
+        harness.runner(source()).run_once().await.unwrap(),
+        report(1, 0, 0)
+    );
+
+    // A worker restarted straight away does not fetch again.
+    assert_eq!(
+        harness.runner(source()).run_once().await.unwrap(),
+        report(0, 0, 0)
+    );
+
+    // One started after the last attempt has aged fetches before the next fetch is due.
+    sqlx::query(
+        "UPDATE gateway.price_source SET last_attempt_at = last_attempt_at - interval '1 hour'",
+    )
+    .execute(&harness.pool)
+    .await
+    .unwrap();
+    assert!(harness.state("price-sheet:openai").await.next_fetch_at > Utc::now());
+    // It schedules the next fetch at its configured interval.
+    let restarted = harness
+        .runner(source())
+        .with_interval(StdDuration::from_secs(2 * 60 * 60));
+    assert_eq!(restarted.run_once().await.unwrap(), report(0, 1, 0));
+    assert_near(
+        harness.state("price-sheet:openai").await.next_fetch_at,
+        Duration::hours(2),
+    );
+
+    // Only on its first run.
+    sqlx::query(
+        "UPDATE gateway.price_source SET last_attempt_at = last_attempt_at - interval '1 hour'",
+    )
+    .execute(&harness.pool)
+    .await
+    .unwrap();
+    assert_eq!(restarted.run_once().await.unwrap(), report(0, 0, 0));
 }
 
 #[tokio::test]
@@ -475,9 +529,9 @@ async fn price_sheets_are_versioned_confirmed_and_swept() {
     let snapshot = first.current_snapshot_id.unwrap();
     assert_eq!(first.last_error_code, None);
     assert_eq!(first.lease_token, None);
-    assert_near(first.next_fetch_at, Duration::hours(24));
+    assert_near(first.next_fetch_at, fetch_interval());
 
-    // Not due again until tomorrow.
+    // Not due again until the next interval.
     assert_eq!(runner.run_once().await.unwrap(), report(0, 0, 0));
 
     // The same prices, spelled differently, confirm the current snapshot.
@@ -622,7 +676,7 @@ async fn price_sheets_are_versioned_confirmed_and_swept() {
 }
 
 #[tokio::test]
-async fn failed_fetches_back_off_then_wait_for_the_next_day() {
+async fn failed_fetches_back_off_then_wait_for_the_next_fetch() {
     let _guard = database_guard();
     let Some(url) = test_database_url() else {
         return;
@@ -657,7 +711,7 @@ async fn failed_fetches_back_off_then_wait_for_the_next_day() {
             vec![b' '; 8 * 1024 * 1024 + 1],
             "response_too_large",
             0,
-            Duration::hours(24),
+            fetch_interval(),
         ),
     ];
     for (status, body, code, count, delay) in failures {
@@ -1912,7 +1966,7 @@ async fn an_administrator_can_ask_for_a_fetch_now() {
     assert_eq!(runner.run_once().await.unwrap(), report(0, 1, 0));
     assert_near(
         harness.state("price-sheet:openai").await.next_fetch_at,
-        Duration::hours(24),
+        fetch_interval(),
     );
 }
 

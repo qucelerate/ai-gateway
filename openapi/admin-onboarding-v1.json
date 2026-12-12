@@ -205,6 +205,7 @@
           "role_arn",
           "external_id",
           "launch_url",
+          "update_cli",
           "template_url",
           "accept_model_agreements",
           "batch_bucket",
@@ -227,6 +228,13 @@
               "null"
             ],
             "description": "CloudFormation quick-create with the parameters filled in; null without a published template, and in GovCloud and China, whose consoles cannot read it (use `cli` or `terraform`)."
+          },
+          "update_cli": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "AWS CLI commands that update an existing `qucelerate-gateway` stack to the published template with these parameters, for an account whose stack predates it (quick-create answers `AlreadyExistsException`); null when `launch_url` is."
           },
           "template_url": {
             "type": [
@@ -418,7 +426,9 @@
               "additionalProperties": false,
               "required": [
                 "model",
-                "display_name"
+                "display_name",
+                "images",
+                "tools"
               ],
               "properties": {
                 "model": {
@@ -429,6 +439,22 @@
                     "string",
                     "null"
                   ]
+                },
+                "operations": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "The catalog operations the provider's listing says the model supports, such as `image_generation` or `embeddings`. Absent when it says none."
+                },
+                "images": {
+                  "type": "boolean",
+                  "description": "Its chat certainly reads images: the listing says so, or the gateway knows the model does (D-036)."
+                },
+                "tools": {
+                  "type": "boolean",
+                  "description": "Its chat certainly takes tool definitions (D-032)."
                 },
                 "price": {
                   "type": "object",

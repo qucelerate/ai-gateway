@@ -142,7 +142,7 @@ export function Pricing({ organizationId, canChange, ...signIn }: Props) {
               <div>
                 <h3>Price sources</h3>
                 <p className="muted">
-                  Providers’ published prices, read once a day. The gateway operator configures them for every organization.
+                  Providers’ published prices, read every few hours. The gateway operator configures them for every organization.
                   {canChange && ' Fetch now reads one within a minute, such as after offering an account’s models automatically.'}
                 </p>
               </div>

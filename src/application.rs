@@ -1919,6 +1919,7 @@ pub async fn connect_worker(config: &AppConfig) -> Result<crate::jobs::Worker, A
             crate::persistence::price_sync::PriceSyncStore::new(pool.clone()),
             price_sources(config),
         )
+        .with_interval(config.price_fetch_interval)
         .with_notifications(),
         adoption: crate::persistence::price_adoption::PriceAdoptionStore::new(pool.clone()),
         notifications: crate::persistence::notifications::NotificationStore::new(pool.clone()),

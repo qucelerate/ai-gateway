@@ -32,7 +32,7 @@ use crate::domain::{
     public_prices::{AWS_PRICE_LIST_SOURCE, PriceListNames},
 };
 
-/// Consecutive failed fetches before a source waits for its next daily fetch.
+/// Consecutive failed fetches before a source waits for its next scheduled fetch.
 pub const MAX_FETCH_FAILURES: i32 = 3;
 
 /// The least time between a fetch and one an administrator asks for. Sources
@@ -228,6 +228,26 @@ impl PriceSyncStore {
     /// The organizations' price mappings, in the same database.
     pub fn mappings(&self) -> PriceMappingStore {
         PriceMappingStore::new(self.pool.clone())
+    }
+
+    /// Makes the sources due now, unless one was attempted in the last
+    /// [`MIN_REQUESTED_FETCH_INTERVAL`], as a worker does when it starts.
+    pub async fn make_due_on_start(
+        &self,
+        sources: &[&str],
+        now: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE gateway.price_source SET next_fetch_at = LEAST(next_fetch_at, $2)
+             WHERE source = ANY($1) AND retired_at IS NULL
+               AND (last_attempt_at IS NULL OR last_attempt_at <= $3)",
+        )
+        .bind(sources)
+        .bind(now)
+        .bind(now - MIN_REQUESTED_FETCH_INTERVAL)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Records that this worker has `sources` configured. A new or retired

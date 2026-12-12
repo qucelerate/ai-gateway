@@ -274,7 +274,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "fetch_price_source",
-        description: "Fetches a price source within about a minute instead of at its next daily fetch, such as after enabling automatic offers. Refused if the source was fetched in the last 10 minutes.",
+        description: "Fetches a price source within about a minute instead of at its next scheduled fetch, such as after enabling automatic offers. Refused if the source was fetched in the last 10 minutes.",
         words: &["prices", "fetch", "{source}"],
         params: &[required(
             "source",

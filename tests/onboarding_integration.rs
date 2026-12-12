@@ -28,7 +28,7 @@ use gateway::{
     transport::onboarding::router,
 };
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -249,6 +249,14 @@ impl gateway::domain::onboarding::CredentialProbe for FakeProbe {
                 models: vec![
                     DiscoveredModel::new("us.amazon.nova-micro-v1:0", Some("Nova Micro")).unwrap(),
                     DiscoveredModel::new("anthropic.claude-sonnet", None).unwrap(),
+                    DiscoveredModel::new("amazon.nova-pro-v1:0", None)
+                        .unwrap()
+                        .reading_images(),
+                    DiscoveredModel::new("stability.sd3-5-large-v1:0", None)
+                        .unwrap()
+                        .with_operations(&[
+                            gateway::domain::catalog::CatalogOperation::ImageGeneration,
+                        ]),
                 ],
                 region: Some("us-east-2".into()),
             }),
@@ -435,8 +443,27 @@ async fn verification_signs_in_only_for_owners_and_approved_principals() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers["cache-control"], "no-store");
     assert_eq!(body["status"], "connected");
-    assert_eq!(body["model_count"], 2);
-    assert_eq!(body["models"][0]["model"], "anthropic.claude-sonnet");
+    assert_eq!(body["model_count"], 4);
+    let models: Vec<_> = body["models"].as_array().unwrap().iter().collect();
+    assert_eq!(models[0]["model"], "amazon.nova-pro-v1:0");
+    // What each model certainly does: the listing's operations and image
+    // input, and Claude's tools and images, which the gateway knows.
+    let does = |model: &Value| {
+        (
+            model["operations"].clone(),
+            model["images"].clone(),
+            model["tools"].clone(),
+        )
+    };
+    assert_eq!(does(models[0]), (Value::Null, json!(true), json!(false)));
+    assert_eq!(models[1]["model"], "anthropic.claude-sonnet");
+    assert_eq!(does(models[1]), (Value::Null, json!(true), json!(true)));
+    assert_eq!(models[2]["model"], "stability.sd3-5-large-v1:0");
+    assert_eq!(
+        does(models[2]),
+        (json!(["image_generation"]), json!(false), json!(false))
+    );
+    assert_eq!(does(models[3]), (Value::Null, json!(false), json!(false)));
     assert_eq!(body["region"], "us-east-2");
 
     // A refusal says what to check, without the provider's response.

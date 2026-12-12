@@ -35,6 +35,8 @@ use super::identity::OrganizationId;
 
 /// The role the AWS instructions create in a tenant's account.
 pub const AWS_ROLE_NAME: &str = "QucelerateGateway";
+/// The CloudFormation stack the published template is launched as.
+pub const AWS_STACK_NAME: &str = "qucelerate-gateway";
 /// The service account the Google instructions create in a tenant's project.
 pub const GOOGLE_ACCOUNT_ID: &str = "qucelerate-gateway";
 
@@ -135,6 +137,11 @@ pub struct AwsInstructions {
     /// without a published template, and in GovCloud and China, whose
     /// consoles cannot read it.
     pub launch_url: Option<String>,
+    /// The AWS CLI commands that update an existing `qucelerate-gateway`
+    /// stack to the published template with these parameters, for an
+    /// account whose stack predates it (quick-create then answers
+    /// `AlreadyExistsException`); absent with `launch_url`.
+    pub update_cli: Option<String>,
     pub template_url: Option<String>,
     /// Whether the role may also accept models' agreements.
     pub accept_model_agreements: bool,
@@ -252,7 +259,7 @@ impl OnboardingIdentities {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
                 query
                     .append_pair("templateURL", template.as_str())
-                    .append_pair("stackName", "qucelerate-gateway")
+                    .append_pair("stackName", AWS_STACK_NAME)
                     .append_pair("param_GatewayPrincipalArn", principal)
                     .append_pair("param_ExternalId", &external_id);
                 // The template's parameter defaults to false, so a template
@@ -269,6 +276,33 @@ impl OnboardingIdentities {
                 let query = query.finish();
                 format!("{url}#/stacks/quickcreate?{query}")
             });
+        let update_cli = launch_url.as_ref().and(self.aws_template_url.as_ref()).map(|template| {
+            let mut parameters = vec![
+                format!("ParameterKey=GatewayPrincipalArn,ParameterValue={principal}"),
+                format!("ParameterKey=ExternalId,ParameterValue={external_id}"),
+                format!("ParameterKey=AcceptModelAgreements,ParameterValue={accept_agreements}"),
+            ];
+            if let Some(batch) = batch {
+                parameters.push(format!("ParameterKey=BatchBucket,ParameterValue={}", batch.bucket));
+                parameters.push(format!(
+                    "ParameterKey=BatchServiceRoleArn,ParameterValue={}",
+                    batch.service_role_arn
+                ));
+            }
+            let parameters = parameters
+                .iter()
+                .map(|parameter| format!("'{parameter}'"))
+                .collect::<Vec<_>>()
+                .join(" \\\n    ");
+            format!(
+                "# Run with credentials for AWS account {account_id}, where the stack\n\
+                 # {AWS_STACK_NAME} already exists. It updates the role's permissions in place.\n\
+                 aws cloudformation update-stack --region {region} --stack-name {AWS_STACK_NAME} \\\n  \
+                 --template-url '{template}' --capabilities CAPABILITY_NAMED_IAM \\\n  \
+                 --parameters \\\n    {parameters}\n\
+                 aws cloudformation wait stack-update-complete --region {region} --stack-name {AWS_STACK_NAME}\n"
+            )
+        });
         let trust = serde_json::to_string_pretty(&serde_json::json!({
             "Version": "2012-10-17",
             "Statement": [{
@@ -355,6 +389,7 @@ impl OnboardingIdentities {
             role_arn,
             external_id,
             launch_url,
+            update_cli,
             template_url: self.aws_template_url.as_ref().map(Url::to_string),
             accept_model_agreements: accept_agreements,
             batch_bucket: batch.map(|batch| batch.bucket.to_owned()),
@@ -1094,6 +1129,22 @@ mod tests {
             "arn:aws:iam::123456789012:user/example-gateway"
         );
         assert!(params["templateURL"].ends_with("aws-bedrock-role-v2.yaml"));
+        // An existing stack is updated to the same template and parameters.
+        let update = aws.update_cli.unwrap();
+        shell_parses(&update);
+        for part in [
+            "aws cloudformation update-stack --region us-west-2 --stack-name qucelerate-gateway",
+            "--template-url 'https://",
+            "aws-bedrock-role-v2.yaml'",
+            "--capabilities CAPABILITY_NAMED_IAM",
+            "'ParameterKey=GatewayPrincipalArn,ParameterValue=arn:aws:iam::123456789012:user/example-gateway'",
+            &format!("'ParameterKey=ExternalId,ParameterValue={external_id}'"),
+            "'ParameterKey=AcceptModelAgreements,ParameterValue=false'",
+            "wait stack-update-complete",
+        ] {
+            assert!(update.contains(part), "{part}: {update}");
+        }
+        assert!(!update.contains("BatchBucket"));
         shell_parses(&aws.cli);
         terraform_parses(&aws.terraform);
         for script in [&aws.cli, &aws.terraform] {
@@ -1117,6 +1168,7 @@ mod tests {
                 "{region}"
             );
             assert_eq!(other.launch_url, None, "{region}");
+            assert_eq!(other.update_cli, None, "{region}");
             shell_parses(&other.cli);
             terraform_parses(&other.terraform);
         }
@@ -1333,6 +1385,15 @@ mod tests {
                 .collect();
         assert_eq!(params["param_BatchBucket"], "acme-gateway-batches");
         assert_eq!(params["param_BatchServiceRoleArn"], role);
+        let update = opted.update_cli.unwrap();
+        shell_parses(&update);
+        for part in [
+            "'ParameterKey=AcceptModelAgreements,ParameterValue=true'".to_owned(),
+            "'ParameterKey=BatchBucket,ParameterValue=acme-gateway-batches'".to_owned(),
+            format!("'ParameterKey=BatchServiceRoleArn,ParameterValue={role}'"),
+        ] {
+            assert!(update.contains(&part), "{part}: {update}");
+        }
         let policy = opted
             .cli
             .split("cat > qucelerate-bedrock.json <<'EOF'\n")

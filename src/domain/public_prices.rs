@@ -683,6 +683,39 @@ impl PriceListNames {
             .find_map(|item| self.items.get(&item).map(String::as_str))
     }
 
+    /// The item that prices a deployment at Bedrock's OpenAI-compatible
+    /// (Mantle) endpoint, and whether it only stands in for a Mantle price:
+    ///
+    /// 1. `{model}-mantle-standard`, as the price list names it;
+    /// 2. the one Mantle item whose model is spelled the same in letters and
+    ///    digits (`zai.glm-5` is `zai.glm5-mantle-standard`), or the model
+    ///    without its version or with `-instruct`;
+    /// 3. failing those, the model's Bedrock (Converse) price, which AWS
+    ///    publishes where it publishes no Mantle price (OpenAI's GPT-5.x,
+    ///    Claude): an estimate. A dated snapshot
+    ///    (`openai.gpt-5.4-2026-03-05`) takes its model's.
+    pub fn mantle_deployment_item(&self, model: &str) -> Option<(&str, bool)> {
+        let exact = format!("{model}{AWS_MANTLE_STANDARD_SUFFIX}");
+        if let Some(item) = self.items.get(&exact) {
+            return Some((item.as_str(), false));
+        }
+        let wanted = [compared(model), compared(without_version(model))];
+        let mut found = self.items.iter().filter(|item| {
+            item.strip_suffix(AWS_MANTLE_STANDARD_SUFFIX)
+                .is_some_and(|name| wanted.contains(&compared(name)))
+        });
+        if let Some(first) = found.next() {
+            return found.next().is_none().then_some((first.as_str(), false));
+        }
+        if let Some(item) = self.mantle_item(model) {
+            return Some((item, false));
+        }
+        let undated = without_date(model);
+        self.standard_item(undated, None)
+            .filter(|item| !item.ends_with(AWS_MANTLE_STANDARD_SUFFIX))
+            .map(|item| (item, true))
+    }
+
     /// The one standard-tier item whose words are the listing name's, in
     /// any order and case, a plural as its singular: `Titan Text Embeddings
     /// V2` is `TitanEmbeddingV2-Text`. `None` when none or several are.
@@ -774,6 +807,22 @@ fn without_point_zero(value: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// A model identifier without a trailing `-YYYY-MM-DD` snapshot date:
+/// `openai.gpt-5.4-2026-03-05` is `openai.gpt-5.4`. A shorter date
+/// (`-2507`) is kept, as part of the model.
+fn without_date(model: &str) -> &str {
+    let bytes = model.as_bytes();
+    let n = bytes.len();
+    let dated = n > 11
+        && bytes[n - 11] == b'-'
+        && bytes[n - 6] == b'-'
+        && bytes[n - 3] == b'-'
+        && [n - 10, n - 9, n - 8, n - 7, n - 5, n - 4, n - 2, n - 1]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit());
+    if dated { &model[..n - 11] } else { model }
 }
 
 /// Shorter compared names (`v3`) are too generic to match on.
@@ -1098,6 +1147,49 @@ mod tests {
         assert_eq!(
             names.global_item("xai.grok-4.6-mantle-standard"),
             "xai.grok-4.6-mantle-global-standard"
+        );
+    }
+
+    #[test]
+    fn a_mantle_deployment_finds_its_price_however_aws_spells_it() {
+        let names = PriceListNames::new(
+            [
+                "qwen.qwen3-32b-mantle-standard",
+                "zai.glm5-mantle-standard",
+                "OpenAI GPT-5.4",
+                "Claude Haiku 4.5",
+            ]
+            .map(str::to_owned),
+        );
+        // Mantle's own price, exactly or spelled otherwise.
+        assert_eq!(
+            names.mantle_deployment_item("qwen.qwen3-32b"),
+            Some(("qwen.qwen3-32b-mantle-standard", false))
+        );
+        assert_eq!(
+            names.mantle_deployment_item("zai.glm-5"),
+            Some(("zai.glm5-mantle-standard", false))
+        );
+        // Else the Converse price, standing in; a dated snapshot takes its
+        // model's.
+        assert_eq!(
+            names.mantle_deployment_item("openai.gpt-5.4"),
+            Some(("OpenAI GPT-5.4", true))
+        );
+        assert_eq!(
+            names.mantle_deployment_item("openai.gpt-5.4-2026-03-05"),
+            Some(("OpenAI GPT-5.4", true))
+        );
+        assert_eq!(
+            names.mantle_deployment_item("anthropic.claude-haiku-4-5"),
+            Some(("Claude Haiku 4.5", true))
+        );
+        // Never guessed.
+        assert_eq!(names.mantle_deployment_item("zai.glm-4.6"), None);
+        assert_eq!(without_date("openai.gpt-5.4-2026-03-05"), "openai.gpt-5.4");
+        assert_eq!(
+            without_date("qwen.qwen3-235b-a22b-2507"),
+            "qwen.qwen3-235b-a22b-2507"
         );
     }
 

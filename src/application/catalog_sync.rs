@@ -484,7 +484,7 @@ impl CatalogSyncService {
     }
 
     /// Makes a price source due now, so the worker fetches it within a
-    /// minute instead of at its next daily fetch. Sources are gateway-wide;
+    /// minute instead of at its next scheduled fetch. Sources are gateway-wide;
     /// a source fetched in the last few minutes is not fetched again.
     pub async fn request_price_fetch(
         &self,

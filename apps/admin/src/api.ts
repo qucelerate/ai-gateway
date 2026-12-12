@@ -1486,6 +1486,8 @@ export type AwsInstructions = {
   role_arn: string;
   external_id: string;
   launch_url: string | null;
+  /** AWS CLI commands that update an existing stack to the published template. */
+  update_cli: string | null;
   template_url: string | null;
   /** Whether the role may also accept models' AWS Marketplace agreements. */
   accept_model_agreements: boolean;
@@ -1525,7 +1527,17 @@ export type VerifiedPrice = {
   /** Every amount is the published one; otherwise an upper bound. */
   exact: boolean;
 };
-export type VerifiedModel = { model: string; display_name: string | null; price?: VerifiedPrice };
+/** A listed model. `operations`: what the listing says it supports, absent
+ * when it says nothing; `images` and `tools`: its chat certainly reads
+ * images and takes tools. */
+export type VerifiedModel = {
+  model: string;
+  display_name: string | null;
+  price?: VerifiedPrice;
+  operations?: string[];
+  images?: boolean;
+  tools?: boolean;
+};
 
 export type ApiProblem = {
   type: string;

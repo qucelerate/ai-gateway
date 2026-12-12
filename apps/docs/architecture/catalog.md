@@ -114,7 +114,7 @@ Pricing is separate from model discovery. A model can be known before its price 
 
 ### Price sources
 
-The worker fetches each price source daily and keeps what it publishes as a versioned snapshot:
+The worker fetches each price source every 6 hours by default, and on start-up, and keeps what it publishes as a versioned snapshot:
 
 | Source | Covers |
 | --- | --- |

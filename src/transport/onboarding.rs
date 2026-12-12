@@ -286,6 +286,16 @@ struct Verified {
 struct VerifiedModel {
     model: String,
     display_name: Option<String>,
+    /// The operations the listing states the model supports (an image
+    /// model's `image_generation`, an embedding model's `embeddings`);
+    /// absent when it states none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operations: Option<Vec<&'static str>>,
+    /// Its chat certainly reads images: the listing says so, or the model
+    /// is one the gateway knows does (D-036).
+    images: bool,
+    /// Its chat certainly takes tool definitions (D-032).
+    tools: bool,
     /// Its published price, found as automatic offers find it; absent when
     /// no source prices it (never guessed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +458,7 @@ async fn verify(
             let count = models.len();
             models.sort_by(|a, b| a.model.cmp(&b.model));
             models.truncate(MAX_VERIFIED_MODELS);
+            let reads_images: Vec<bool> = models.iter().map(|model| model.reads_images).collect();
             let listed: Vec<ListedModel> = models
                 .into_iter()
                 .map(|model| ListedModel {
@@ -488,7 +499,17 @@ async fn verify(
                     listed
                         .into_iter()
                         .zip(prices)
-                        .map(|(model, price)| VerifiedModel {
+                        .zip(reads_images)
+                        .map(|((model, price), reads_images)| VerifiedModel {
+                            operations: model.operations.as_ref().map(|operations| {
+                                operations
+                                    .iter()
+                                    .map(|operation| operation.as_str())
+                                    .collect()
+                            }),
+                            images: reads_images
+                                || crate::domain::catalog::takes_images(family, &model.model),
+                            tools: crate::domain::catalog::takes_tools(family, &model.model),
                             model: model.model,
                             display_name: model.display_name,
                             price: price.and_then(VerifiedPrice::from_listed),

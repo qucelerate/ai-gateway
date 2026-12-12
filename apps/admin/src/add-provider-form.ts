@@ -1,4 +1,4 @@
-import type { CatalogManifest, CatalogOperation, ManifestCapability, PriceObservation, ProviderFamily, VerifiedPrice } from './api';
+import type { CatalogManifest, CatalogOperation, ManifestCapability, PriceObservation, ProviderFamily, VerifiedModel, VerifiedPrice } from './api';
 import { audioOperationOf, audioPriceProblem, audioPriceUnits, blankAudioPrices, hearsAudio, speaks, takesAudioByDefault, transcribes, writeAudioPrices, type AudioPriceForm } from './audio-prices';
 import { blankImageOption, generatesImages, imageManifest, imageOptionsProblem, isImageModel, type ImageOptionForm, type ImagePricing } from './image-options';
 import { parseMoney } from './money';
@@ -28,8 +28,8 @@ export type ModelChoice = {
   source: { name: string; item: string; exact?: boolean } | null;
   /** Whether its chat and chat batch take tool definitions (D-032). */
   tools: boolean;
-  /** Whether its chat and chat batch read images (D-036). Which models do
-   * depends on the model, so the admin opts in. */
+  /** Whether its chat and chat batch read images (D-036). On where the
+   * listing says the model reads them; otherwise the admin opts in. */
   images: boolean;
   /** OpenAI's chat reasoning price, if the admin enters one: empty or 0
    * charges reasoning tokens at the output price. */
@@ -215,6 +215,23 @@ export function fromObservation(choice: ModelChoice, observation: PriceObservati
     cachedInput: perMillion(observation.cached_input, observation.per_tokens) ?? input,
     cachedAssumed: perMillion(observation.cached_input, observation.per_tokens) === null,
     source: { name: observation.source, item: observation.item },
+  };
+}
+
+/** A new choice doing what verification found the model supports: the
+ * operations its listing states, of those offered here (else the name's
+ * defaults), and images and tools where its chat certainly takes them. */
+export function withListedCapabilities(choice: ModelChoice, family: ProviderFamily, listed: VerifiedModel): ModelChoice {
+  const offered = offeredOperations(family);
+  // A listing's streamed chat is chat (D-020); a batch is added on its own.
+  const stated = (listed.operations ?? [])
+    .map(operation => (operation === 'chat_stream' ? 'chat' : operation))
+    .filter((operation): operation is CatalogOperation => offered.includes(operation as CatalogOperation) && !operation.endsWith('_batch'));
+  return {
+    ...choice,
+    operations: stated.length ? [...new Set(stated)] : choice.operations,
+    images: choice.images || Boolean(listed.images),
+    tools: choice.tools || Boolean(listed.tools),
   };
 }
 

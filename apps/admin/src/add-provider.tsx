@@ -15,6 +15,7 @@ import {
   fromObservation,
   newChoice,
   offeredOperations,
+  withListedCapabilities,
   withListedPrice,
   perMillion,
   pricesCacheWrite,
@@ -62,12 +63,14 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
 
   const shown = models.filter(model => model.model.toLowerCase().includes(filter.trim().toLowerCase()));
   const chosen = (model: string) => choices.some(choice => choice.model === model);
-  // A chosen model starts at its defaults: its id as alias, the family's
-  // operations, and the price verification found published for it, so it
-  // needs no editing unless no source prices it.
+  // A chosen model starts at its defaults: its id as alias, what its
+  // listing says it supports (else the family's operations for its name),
+  // and the price verification found published for it, so it needs no
+  // editing unless no source prices it.
   const fresh = (model: string) => {
-    const price = models.find(listed => listed.model === model)?.price;
-    return price ? withListedPrice(newChoice(family, model), price) : newChoice(family, model);
+    const listed = models.find(found => found.model === model);
+    const choice = listed ? withListedCapabilities(newChoice(family, model), family, listed) : newChoice(family, model);
+    return listed?.price ? withListedPrice(choice, listed.price) : choice;
   };
   const toggle = (model: string) => setChoices(current => (
     current.some(choice => choice.model === model)

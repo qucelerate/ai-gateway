@@ -37,6 +37,10 @@ pub struct DiscoveredModel {
     /// the model's family makes them certain; `None` when unknown. Never
     /// `Some` and empty.
     pub operations: Option<Vec<CatalogOperation>>,
+    /// The listing says the model reads images as well as text (Bedrock's
+    /// input modalities); `false` when it says otherwise or nothing. Not
+    /// stored with the listing: verification shows it.
+    pub reads_images: bool,
     pub availability: ModelAvailability,
     /// What a read-only control-plane check during listing says about
     /// calling it (D-018); `None` when the family checks nothing. Recorded as
@@ -258,10 +262,17 @@ impl DiscoveredModel {
             model: model.to_owned(),
             display_name,
             operations: None,
+            reads_images: false,
             availability: ModelAvailability::Listed,
             entitlement: None,
             deployment: None,
         })
+    }
+
+    /// The model as one its listing says reads images.
+    pub fn reading_images(mut self) -> Self {
+        self.reads_images = true;
+        self
     }
 
     /// The model with known operations; an empty list leaves them unknown.

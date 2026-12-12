@@ -17,6 +17,38 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.20] - 2026-12-12
+
+### Added
+
+- Connecting AWS tells an account whose `qucelerate-gateway` stack already
+  exists (quick-create answers `AlreadyExistsException`) how to update it
+  to the published template: the console's *Already have the stack?* steps
+  and an AWS CLI `update-stack` command, the AWS instructions' new
+  `update_cli`.
+
+### Changed
+
+- The worker fetches price sources every 6 hours instead of daily, and a
+  starting worker fetches each source not attempted in the last 10 minutes,
+  so prices a provider publishes reach the gateway without waiting for a
+  release or a day. `GATEWAY_PRICE_FETCH_HOURS` (1 to 168) sets the interval.
+
+- Connecting a provider lists what each model supports, and the console
+  starts a chosen model with it instead of chat alone: Bedrock's image
+  models make images, its embedding models embed, models that read images
+  have Images on, and Claude has Tools on. Inference profiles take their
+  foundation model's. Verification's models gain `operations`, `images`
+  and `tools`.
+
+### Fixed
+
+- Bedrock Mantle: 11 of an account's 50 Mantle models asked for a price.
+  A Mantle price spelled differently (`zai.glm-5` is
+  `zai.glm5-mantle-standard`) now matches, and a model AWS prices only for
+  Converse (GPT-5.4 to 5.6, Claude Haiku 4.5, and dated snapshots such as
+  `openai.gpt-5.4-2026-03-05`) takes that price, marked `conservative`.
+
 ## [2026.12.19] - 2026-12-12
 
 ### Added
@@ -895,7 +927,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...main
+[2026.12.20]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...v2026.12.20
 [2026.12.19]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...v2026.12.19
 [2026.12.18]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...v2026.12.18
 [2026.12.17]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...v2026.12.17

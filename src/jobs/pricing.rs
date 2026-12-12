@@ -1,11 +1,11 @@
-//! Price sync: fetches each configured price source daily and records what
+//! Price sync: fetches each configured price source every few hours and records what
 //! it publishes: operator price sheets, the Azure Retail Prices API for Azure
 //! OpenAI, and the AWS Price List for Bedrock.
 //!
 //! Every tick registers the configured sources, retires those no worker has
 //! configured for an hour, then fetches those that are due, one claim at a
 //! time. A failed fetch is retried a few times with a
-//! growing delay, then waits for the next daily fetch; it is recorded with a
+//! growing delay, then waits for the next scheduled fetch; it is recorded with a
 //! fixed error code, and the URL and response body never reach the source
 //! row or the log. Nothing here changes a catalog price.
 
@@ -36,8 +36,9 @@ use crate::{
     },
 };
 
-/// How often each source is fetched.
-pub const FETCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often each source is fetched unless `GATEWAY_PRICE_FETCH_HOURS`
+/// says otherwise. Providers publish new models' prices during the day.
+pub const FETCH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// Delay before the first retry of a failed fetch; later retries wait
 /// multiples of it.
 const RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
@@ -287,6 +288,10 @@ pub struct PricingRunner {
     store: PriceSyncStore,
     sources: Vec<Arc<dyn PriceSource>>,
     fetch_timeout: Option<Duration>,
+    interval: Duration,
+    /// Whether this worker has yet to run: its first run fetches every
+    /// source, so prices are read as this version reads them.
+    starting: std::sync::atomic::AtomicBool,
     /// Whether a failing source raises a notification.
     notify: bool,
 }
@@ -297,8 +302,16 @@ impl PricingRunner {
             store,
             sources,
             fetch_timeout: None,
+            interval: FETCH_INTERVAL,
+            starting: std::sync::atomic::AtomicBool::new(true),
             notify: false,
         }
+    }
+
+    /// Fetches each source this often instead of [`FETCH_INTERVAL`].
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
     }
 
     /// Tells the organizations that use the catalog when a source fails to
@@ -333,6 +346,16 @@ impl PricingRunner {
         self.store
             .register(&registrations, now, retire_before)
             .await?;
+        // A worker that starts, as after an upgrade, fetches every source
+        // now: a new version may read a price list more fully. Not one
+        // fetched in the last few minutes, so restarts do not refetch.
+        // Cleared only once that succeeds, so a failed tick tries again.
+        if self.starting.load(std::sync::atomic::Ordering::Relaxed) {
+            let ids: Vec<&str> = registrations.iter().map(|(id, _, _)| id.as_str()).collect();
+            self.store.make_due_on_start(&ids, now).await?;
+            self.starting
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut pending: Vec<String> = registrations.into_iter().map(|(id, _, _)| id).collect();
         while !pending.is_empty() {
             let now = Utc::now();
@@ -367,8 +390,7 @@ impl PricingRunner {
             .await
             .unwrap_or(Err(ERROR_TIMED_OUT));
         let now = Utc::now();
-        let next_fetch_at =
-            now + chrono::Duration::from_std(FETCH_INTERVAL).expect("interval fits");
+        let next_fetch_at = now + chrono::Duration::from_std(self.interval).expect("interval fits");
         match fetched {
             Ok(set) => {
                 // Resolves the source's failure warnings in the same

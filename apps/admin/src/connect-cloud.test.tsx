@@ -45,7 +45,7 @@ describe('connect a cloud', () => {
       if (url.endsWith('/onboarding')) return json(summary);
       if (url.includes('/onboarding/aws?')) {
         const accept = url.includes('accept_agreements=true');
-        return json({ role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway', external_id: `qucelerate-${ORG}`, launch_url: 'https://us-east-2.console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/quickcreate?templateURL=x', template_url: 'x', accept_model_agreements: accept, actions: accept ? ['bedrock:InvokeModel', 'aws-marketplace:Subscribe'] : ['bedrock:InvokeModel'], cli: accept ? 'aws iam create-role ... aws-marketplace:Subscribe' : 'aws iam create-role ...', terraform: 'resource "aws_iam_role" "x" {}' });
+        return json({ role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway', external_id: `qucelerate-${ORG}`, launch_url: 'https://us-east-2.console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/quickcreate?templateURL=x', template_url: 'x', update_cli: 'aws cloudformation update-stack --stack-name qucelerate-gateway', accept_model_agreements: accept, actions: accept ? ['bedrock:InvokeModel', 'aws-marketplace:Subscribe'] : ['bedrock:InvokeModel'], cli: accept ? 'aws iam create-role ... aws-marketplace:Subscribe' : 'aws iam create-role ...', terraform: 'resource "aws_iam_role" "x" {}' });
       }
       if (url.includes('/onboarding/azure')) {
         const role = url.includes('family=azure-ai-foundry') ? 'Cognitive Services User' : 'Cognitive Services OpenAI User';
@@ -172,6 +172,10 @@ describe('connect a cloud', () => {
     expect(container.querySelector('pre.script')?.textContent).toContain('aws iam create-role');
     act(() => button('Terraform').click());
     expect(container.querySelector('pre.script')?.textContent).toContain('aws_iam_role');
+    // An account whose stack exists is told how to update it.
+    const existing = Array.from(container.querySelectorAll('details')).find(node => node.querySelector('summary')?.textContent === 'Already have the stack?');
+    expect(existing?.textContent).toContain('AlreadyExistsException');
+    expect(existing?.querySelector('pre.script')?.textContent).toContain('aws cloudformation update-stack');
 
     act(() => button('Verify connection').click());
     await settle();

@@ -229,6 +229,15 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
                 </>
               : <p className="muted">One-click setup is not available in this region's partition: use the AWS CLI or Terraform.</p>}
             <Scripts scripts={[['AWS CLI', shown.cli, 'qucelerate-aws.sh'], ['Terraform', shown.terraform, 'qucelerate-aws.tf']]} />
+            {shown.update_cli && (
+              <details className="connect-more">
+                <summary>Already have the stack?</summary>
+                <p className="muted">
+                  If CloudFormation says the stack <code>qucelerate-gateway</code> already exists (<code>AlreadyExistsException</code>), this account was set up before. Update the stack instead, to give the role the current permissions: open the stack in CloudFormation, choose <strong>Update stack</strong>, then <strong>Replace existing template</strong> with the Amazon S3 URL{shown.template_url && <> <code>{shown.template_url}</code></>}, and keep the parameters. Or run:
+                </p>
+                <Scripts scripts={[['AWS CLI update', shown.update_cli, 'qucelerate-aws-update.sh']]} />
+              </details>
+            )}
           </Step>
           <Finish
             {...signIn}

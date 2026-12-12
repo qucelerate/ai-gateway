@@ -1107,6 +1107,9 @@ pub struct AppConfig {
     pub(crate) price_sheets: Vec<(ProviderFamily, Url)>,
     /// Public price lists the worker fetches.
     pub(crate) public_prices: PublicPrices,
+    /// `GATEWAY_PRICE_FETCH_HOURS`: how often the worker fetches each price
+    /// source (1 to 168 hours; 6 unless set).
+    pub(crate) price_fetch_interval: std::time::Duration,
     /// The gateway's own cloud identities, as tenants' onboarding names them.
     pub(crate) onboarding: crate::domain::onboarding::OnboardingIdentities,
     /// Where `GET /metrics` is served, apart from the API. Unset means no
@@ -1347,6 +1350,7 @@ impl fmt::Debug for AppConfig {
                     .collect::<Vec<_>>(),
             )
             .field("public_prices", &self.public_prices)
+            .field("price_fetch_interval", &self.price_fetch_interval)
             .field("metrics_addr", &self.metrics_addr)
             .field("listeners", &self.listeners)
             .finish()
@@ -1481,6 +1485,8 @@ pub enum ConfigError {
     InvalidPublicPriceSources,
     #[error("GATEWAY_AZURE_RETAIL_PRICE_CURRENCIES must list ISO 4217 currency codes")]
     InvalidPriceCurrencies,
+    #[error("GATEWAY_PRICE_FETCH_HOURS must be a whole number of hours from 1 to 168")]
+    InvalidPriceFetchHours,
 }
 
 const OIDC_CALLBACK_PATH: &str = "/api/admin/v1/oidc/callback";
@@ -1545,6 +1551,18 @@ impl AppConfig {
         {
             config.price_sheets = price_sheets_from_env(provider_env)?;
             config.public_prices = public_prices_from_env(provider_env)?;
+            if let Some(hours) = provider_env("GATEWAY_PRICE_FETCH_HOURS")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                let hours = hours
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|hours| (1..=168).contains(hours))
+                    .ok_or(ConfigError::InvalidPriceFetchHours)?;
+                config.price_fetch_interval = std::time::Duration::from_secs(hours * 60 * 60);
+            }
         }
         // The first owner must be provisioned under the issuer users sign in
         // with, which the command checks without the rest of the API's
@@ -1860,6 +1878,7 @@ impl AppConfig {
             model_card_hub_url: None,
             price_sheets: Vec::new(),
             public_prices: PublicPrices::default(),
+            price_fetch_interval: crate::jobs::pricing::FETCH_INTERVAL,
             onboarding: crate::domain::onboarding::OnboardingIdentities::default(),
             metrics_addr: None,
             listeners: crate::listeners::ListenerConfig::default(),
@@ -5386,6 +5405,31 @@ mod tests {
             load("worker").unwrap().listeners,
             crate::listeners::ListenerConfig::default()
         );
+    }
+
+    #[test]
+    fn the_worker_fetches_prices_every_six_hours_unless_configured() {
+        let load = |hours: Option<&'static str>| {
+            AppConfig::from_env_for_with(GatewayCommand::Run, &move |name: &str| match name {
+                "DATABASE_URL" => Ok("postgres://gateway_app:secret@localhost/gateway".to_owned()),
+                "GATEWAY_PROFILE" => Ok("worker".to_owned()),
+                "GATEWAY_PRICE_FETCH_HOURS" => {
+                    hours.map(str::to_owned).ok_or(env::VarError::NotPresent)
+                }
+                _ => Err(env::VarError::NotPresent),
+            })
+        };
+        let hours = |n: u64| std::time::Duration::from_secs(n * 60 * 60);
+        assert_eq!(load(None).unwrap().price_fetch_interval, hours(6));
+        assert_eq!(load(Some(" ")).unwrap().price_fetch_interval, hours(6));
+        assert_eq!(load(Some(" 1 ")).unwrap().price_fetch_interval, hours(1));
+        assert_eq!(load(Some("168")).unwrap().price_fetch_interval, hours(168));
+        for bad in ["0", "169", "1.5", "-2", "six"] {
+            assert!(
+                matches!(load(Some(bad)), Err(ConfigError::InvalidPriceFetchHours)),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

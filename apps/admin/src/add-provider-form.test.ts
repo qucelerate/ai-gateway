@@ -11,6 +11,7 @@ import {
   deploymentName,
   fromObservation,
   newChoice,
+  withListedCapabilities,
   perMillion,
   perTokenPrice,
   type ModelChoice,
@@ -110,6 +111,23 @@ describe('add provider form', () => {
     expect(defaultOperations('gemini', 'gemini-2.5-flash')).toEqual(['chat']);
     expect(deploymentName('bedrock-1234', 'anthropic.claude-3-haiku-20240307-v1:0')).toBe('bedrock-1234-anthropic.claude-3-haiku-20240307-v1:0');
     expect(deploymentName('gemini', 'publishers/google/models/x')).toBe('gemini-publishers-google-models-x');
+  });
+
+  it('starts a listed model doing what its listing says it supports', () => {
+    const listed = (fields: object) => ({ model: 'm', display_name: null, ...fields });
+    // A listing's image model makes images, whatever its name.
+    const image = withListedCapabilities(newChoice('bedrock', 'stability.sd3-5-large-v1:0'), 'bedrock', listed({ operations: ['image_generation'] }));
+    expect(image.operations).toEqual(['image_generation']);
+    // One that reads images reads them; Claude takes tools too.
+    const vision = withListedCapabilities(newChoice('bedrock', 'amazon.nova-pro-v1:0'), 'bedrock', listed({ images: true, tools: false }));
+    expect([vision.operations, vision.images, vision.tools]).toEqual([['chat'], true, false]);
+    const claude = withListedCapabilities(newChoice('bedrock', 'us.anthropic.claude-sonnet-4-6'), 'bedrock', listed({ images: true, tools: true }));
+    expect([claude.images, claude.tools]).toEqual([true, true]);
+    // Streamed chat is chat; what the family is not offered here, or a
+    // listing that says nothing, keeps the name's defaults.
+    expect(withListedCapabilities(newChoice('openai', 'gpt-x'), 'openai', listed({ operations: ['chat_stream', 'chat', 'chat_batch'] })).operations).toEqual(['chat']);
+    expect(withListedCapabilities(newChoice('anthropic', 'claude-x'), 'anthropic', listed({ operations: ['embeddings'] })).operations).toEqual(['chat']);
+    expect(withListedCapabilities(newChoice('bedrock', 'cohere.embed-v4:0'), 'bedrock', listed({})).operations).toEqual(['embeddings']);
   });
 
   it('says what a choice is missing', () => {
