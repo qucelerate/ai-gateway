@@ -219,6 +219,13 @@ pub struct OidcClaims {
     /// Display details only; never used to identify or authorize anyone.
     #[serde(default)]
     pub profile: OidcProfile,
+    /// The `email` claim, lowercased, only when the provider vouches for it
+    /// (`email_verified: true`, or Entra ID's `xms_edov: true`, "email domain
+    /// owner verified"); never `preferred_username`. Used for one thing:
+    /// linking a first sign-in through an organization's own provider to
+    /// its member's password account (D-054).
+    #[serde(default)]
+    pub verified_email: Option<String>,
 }
 
 /// Who the provider says the person is, for display: refreshed on every
@@ -547,6 +554,7 @@ mod tests {
     #[test]
     fn claims_fail_closed_and_roles_are_explicit() {
         let claims = OidcClaims {
+            verified_email: None,
             issuer: "https://issuer".into(),
             subject: "subject".into(),
             audience: vec!["gateway".into()],
@@ -576,6 +584,7 @@ mod tests {
     #[tokio::test]
     async fn test_backend_is_injectable_without_an_http_claim_header() {
         let claims = OidcClaims {
+            verified_email: None,
             issuer: "https://issuer".into(),
             subject: "subject".into(),
             audience: vec!["gateway".into()],

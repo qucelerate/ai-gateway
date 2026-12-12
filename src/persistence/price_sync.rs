@@ -29,7 +29,7 @@ use crate::domain::{
         PriceObservationView, PriceSnapshotView, PriceSourceView, SourceObservations, batch_item,
         compare,
     },
-    public_prices::AWS_PRICE_LIST_SOURCE,
+    public_prices::{AWS_PRICE_LIST_SOURCE, PriceListNames},
 };
 
 /// Consecutive failed fetches before a source waits for its next daily fetch.
@@ -602,6 +602,7 @@ impl PriceSyncStore {
         .bind(&bedrock_keys)
         .fetch_all(&mut *tx)
         .await?;
+        let price_list = Self::price_list_names(&mut tx).await?;
         let mut listings: HashMap<&str, Vec<ListedModel>> = HashMap::new();
         for (key, model, display_name) in &named {
             listings.entry(key.as_str()).or_default().push(ListedModel {
@@ -618,7 +619,7 @@ impl PriceSyncStore {
             .iter()
             .map(|price| {
                 let listed = listings.get(price.adapter_instance_key.as_str())?;
-                price_list_items(ProviderFamily::Bedrock, listed, &price.model)
+                price_list_items(ProviderFamily::Bedrock, listed, &price.model, &price_list)
             })
             .collect();
         let models: Vec<&str> = prices.iter().map(|price| price.model.as_str()).collect();
@@ -739,6 +740,24 @@ impl PriceSyncStore {
             prices: compare(&prices, &observed, &mappings),
             sources,
         }))
+    }
+
+    /// The AWS Price List's current item names, which a Bedrock model is
+    /// priced under by name (`PriceListNames`). Read on the caller's
+    /// connection.
+    pub async fn price_list_names(
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<PriceListNames, sqlx::Error> {
+        let items = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT o.item
+             FROM gateway.price_source p
+             JOIN gateway.price_observation o ON o.snapshot_id = p.current_snapshot_id
+             WHERE p.source = $1 AND p.retired_at IS NULL",
+        )
+        .bind(AWS_PRICE_LIST_SOURCE)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(PriceListNames::new(items))
     }
 
     /// The current snapshots of `family`'s sources, with their prices for

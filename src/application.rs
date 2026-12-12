@@ -679,6 +679,7 @@ impl AppState {
             .expect("non-empty test pepper");
         let crypto = AuthCrypto::new(b"opaque-test-session-hmac-key-32-bytes", &[7_u8; 32]).ok();
         let claims = crate::domain::auth::OidcClaims {
+            verified_email: None,
             issuer: "https://test.invalid".into(),
             subject: "test-subject".into(),
             audience: vec!["test".into()],

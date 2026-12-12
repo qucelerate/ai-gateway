@@ -546,6 +546,153 @@ fn aws_on_demand_item(segments: &[&str]) -> Option<String> {
     Some(kept.join("-")).filter(|item| !item.is_empty())
 }
 
+/// The AWS Price List's own spelling of global cross-region usage for some
+/// models (`Nova2.0Lite-cross-region-global`), beside [`AWS_GLOBAL_SUFFIX`].
+pub const AWS_CROSS_REGION_GLOBAL_SUFFIX: &str = "-cross-region-global";
+
+/// The AWS Price List's Bedrock item names, to find the one a listed model
+/// is priced under (see `auto_offer::price_list_items`).
+///
+/// The price list names a model in its own spelling: its Bedrock name
+/// (`Claude Sonnet 4.6`), a compact one (`NovaMicro`, `Llama3-1-70B`,
+/// `Gemma-3-12B-IT`), with the vendor in front (`OpenAI GPT-5.4`), or its
+/// model identifier (`zai.glm-4.7`). A model matches an item when, letters
+/// and digits only and lowercased, the item equals the model's identifier
+/// (without the vendor, or its `-v1:0` version), or its listing name, with
+/// the vendor's name or a trailing `Instruct` on either side as the only
+/// difference. An item spelled exactly as the listing names the model wins;
+/// otherwise only a match to exactly one item counts: an ambiguous one is no
+/// match, and nothing else is guessed.
+#[derive(Clone, Debug, Default)]
+pub struct PriceListNames {
+    /// Standard-tier items (no ` · ` tier, not a Mantle, latency-optimized
+    /// or cross-region variant), with their compared form.
+    base: Vec<(String, String)>,
+    items: std::collections::HashSet<String>,
+}
+
+impl PriceListNames {
+    pub fn new(items: impl IntoIterator<Item = String>) -> Self {
+        let items: std::collections::HashSet<String> = items.into_iter().collect();
+        let mut base: Vec<(String, String)> = items
+            .iter()
+            .filter(|item| {
+                !item.contains(" · ")
+                    && !item.ends_with("-mantle-standard")
+                    && !item.ends_with("-latency-optimized")
+                    && !item.ends_with(AWS_CROSS_REGION_GLOBAL_SUFFIX)
+            })
+            .map(|item| (compared(item), item.clone()))
+            .filter(|(key, _)| key.len() >= MIN_COMPARED)
+            .collect();
+        base.sort();
+        Self { base, items }
+    }
+
+    fn base_has(&self, item: &str) -> bool {
+        self.base.iter().any(|(_, base)| base == item)
+    }
+
+    pub fn contains(&self, item: &str) -> bool {
+        self.items.contains(item)
+    }
+
+    /// The one standard-tier item that prices `model` (a foundation model's
+    /// identifier) listed as `name`, or `None` when none or several do.
+    pub fn standard_item(&self, model: &str, name: Option<&str>) -> Option<&str> {
+        // The listing's own spelling, when the price list has it, is the one.
+        if let Some(name) = name.map(str::trim).filter(|name| self.base_has(name)) {
+            return self.items.get(name).map(String::as_str);
+        }
+        let (vendor, body) = model.split_once('.').unwrap_or(("", model));
+        let vendor = compared(vendor);
+        let mut keys: Vec<String> = Vec::new();
+        let mut add = |value: String| {
+            for key in [
+                value.clone(),
+                value
+                    .strip_prefix(vendor.as_str())
+                    .unwrap_or(&value)
+                    .to_owned(),
+            ] {
+                let trimmed = key.strip_suffix("instruct").unwrap_or(&key).to_owned();
+                for key in [key, trimmed] {
+                    if key.len() >= MIN_COMPARED && !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        };
+        add(compared(model));
+        add(compared(without_version(body)));
+        if let Some(name) = name {
+            add(compared(name));
+        }
+        let mut found = self.base.iter().filter(|(item_key, _)| {
+            let without_vendor = item_key
+                .strip_prefix(vendor.as_str())
+                .filter(|_| !vendor.is_empty());
+            let without_instruct = item_key.strip_suffix("instruct");
+            [Some(item_key.as_str()), without_vendor, without_instruct]
+                .into_iter()
+                .flatten()
+                .any(|candidate| keys.iter().any(|key| key == candidate))
+        });
+        let first = found.next()?;
+        // Several spellings of one name are one item only if they are the same.
+        found
+            .all(|(_, item)| *item == first.1)
+            .then_some(first.1.as_str())
+    }
+
+    /// The global cross-region item of standard-tier `item`, in whichever
+    /// spelling the price list uses for it.
+    pub fn global_item(&self, item: &str) -> String {
+        let cross_region = format!("{item}{AWS_CROSS_REGION_GLOBAL_SUFFIX}");
+        if self.items.contains(&cross_region) {
+            cross_region
+        } else {
+            format!("{item}{AWS_GLOBAL_SUFFIX}")
+        }
+    }
+}
+
+/// Shorter compared names (`v3`) are too generic to match on.
+const MIN_COMPARED: usize = 4;
+
+/// Letters and digits only, lowercased: `Llama3-1-70B` is `llama3170b`.
+fn compared(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// A Bedrock identifier without its version: `llama3-1-70b-instruct-v1:0`
+/// (and `...-v1:0:128k`) is `llama3-1-70b-instruct`, `gpt-oss-120b-1:0` is
+/// `gpt-oss-120b`. A date (`-2507`) is part of the model, not a version, and
+/// so is a bare numeric tail with no `:` after it: `claude-sonnet-4-6` is
+/// Sonnet 4.6, not Sonnet 4.
+fn without_version(id: &str) -> &str {
+    let (id, versioned) = match id.split_once(':') {
+        Some((head, _)) => (head, true),
+        None => (id, false),
+    };
+    match id.rsplit_once('-') {
+        Some((head, tail))
+            if !head.is_empty()
+                && ((versioned && tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_digit()))
+                    || (tail.len() > 1
+                        && tail.starts_with('v')
+                        && tail[1..].bytes().all(|b| b.is_ascii_digit()))) =>
+        {
+            head
+        }
+        _ => id,
+    }
+}
+
 /// The item a foundation model's usage type prices: the model's name, with
 /// [`AWS_GLOBAL_SUFFIX`] for global cross-region usage and
 /// [`AWS_LONG_CONTEXT_SUFFIX`] for its long-context tier, e.g.
@@ -626,6 +773,169 @@ fn is_currency(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item names as the AWS Price List publishes them (us-east-2, 2026-12).
+    fn price_list() -> PriceListNames {
+        PriceListNames::new(
+            [
+                "Claude Sonnet 4.6",
+                "Claude Sonnet 4.6 · global",
+                "Claude Sonnet 4.6 · long context",
+                "NovaMicro",
+                "NovaPro",
+                "NovaPro-latency-optimized",
+                "Nova2.0Lite",
+                "Nova2.0Lite-cross-region-global",
+                "Llama3-1-70B",
+                "Llama3-1-70B-latency-optimized",
+                "Gemma-3-12B-IT",
+                "google.gemma-3-12b-it-mantle-standard",
+                "OpenAI GPT-5.4",
+                "OpenAI GPT-6 Luna",
+                "OpenAI Daybreak Blue: GPT-6 Luna",
+                "zai.glm-4.7",
+                "zai.glm-4.7-flash",
+                "zai.glm5",
+                "gpt-oss-120b",
+                "Qwen3Coder-30B-A3B",
+                "Qwen3-235B-A22B",
+                "Mistral-Large-3-675b-Instruct",
+                "TwelveLabs Pegasus 1.5",
+                "Voxtral-Mini-3B-2507",
+            ]
+            .map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn listed_models_find_the_price_lists_spelling_of_their_name() {
+        let names = price_list();
+        let item = |model: &str, name: &str| names.standard_item(model, Some(name));
+        for (model, name, expected) in [
+            (
+                "anthropic.claude-sonnet-4-6",
+                "Claude Sonnet 4.6",
+                "Claude Sonnet 4.6",
+            ),
+            ("amazon.nova-micro-v1:0", "Nova Micro", "NovaMicro"),
+            ("amazon.nova-pro-v1:0", "Nova Pro", "NovaPro"),
+            (
+                "meta.llama3-1-70b-instruct-v1:0",
+                "Llama 3.1 70B Instruct",
+                "Llama3-1-70B",
+            ),
+            (
+                "meta.llama3-1-70b-instruct-v1:0:128k",
+                "Llama 3.1 70B Instruct",
+                "Llama3-1-70B",
+            ),
+            ("google.gemma-3-12b-it", "Gemma 3 12B IT", "Gemma-3-12B-IT"),
+            ("openai.gpt-5.4", "GPT 5.4", "OpenAI GPT-5.4"),
+            // The vendor's other product line is another model.
+            ("openai.gpt-6-luna", "GPT-6 Luna", "OpenAI GPT-6 Luna"),
+            ("zai.glm-4.7", "GLM 4.7", "zai.glm-4.7"),
+            ("zai.glm-5", "GLM 5", "zai.glm5"),
+            ("openai.gpt-oss-120b-1:0", "gpt-oss-120b", "gpt-oss-120b"),
+            (
+                "qwen.qwen3-coder-30b-a3b-v1:0",
+                "Qwen3-Coder-30B-A3B-Instruct",
+                "Qwen3Coder-30B-A3B",
+            ),
+            (
+                "mistral.mistral-large-3-675b-instruct",
+                "Mistral Large 3",
+                "Mistral-Large-3-675b-Instruct",
+            ),
+            (
+                "twelvelabs.pegasus-1-5-v1:0",
+                "Pegasus v1.5",
+                "TwelveLabs Pegasus 1.5",
+            ),
+            (
+                "mistral.voxtral-mini-3b-2507",
+                "Voxtral Mini 3B 2507",
+                "Voxtral-Mini-3B-2507",
+            ),
+        ] {
+            assert_eq!(item(model, name), Some(expected), "{model}");
+        }
+        // Never guessed: another version, another size, or a name the list
+        // does not use is no match.
+        for (model, name) in [
+            ("amazon.nova-2-lite-v1:0", "Nova 2 Lite"),
+            ("qwen.qwen3-235b-a22b-2507-v1:0", "Qwen3 235B A22B 2507"),
+            ("meta.llama3-1-8b-instruct-v1:0", "Llama 3.1 8B Instruct"),
+            ("xai.grok-4.7", "Grok 4.7"),
+            ("deepseek.v3-v1:0", "V3"),
+        ] {
+            assert_eq!(item(model, name), None, "{model}");
+        }
+        // Mantle, latency-optimized and cross-region items are not standard
+        // tiers.
+        assert_eq!(
+            names.standard_item("google.gemma-3-12b-it-mantle-standard", None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_that_fits_two_items_prices_neither() {
+        let names = PriceListNames::new(["Nova-Micro".to_owned(), "NovaMicro".to_owned()]);
+        assert_eq!(
+            names.standard_item("amazon.nova-micro-v1:0", Some("Nova Micro")),
+            None
+        );
+        // Unless one of them is the listing's own spelling.
+        let names =
+            PriceListNames::new(["ClaudeSonnet4.6".to_owned(), "Claude Sonnet 4.6".to_owned()]);
+        assert_eq!(
+            names.standard_item("anthropic.claude-sonnet-4-6", Some("Claude Sonnet 4.6")),
+            Some("Claude Sonnet 4.6")
+        );
+    }
+
+    #[test]
+    fn a_minor_version_is_part_of_the_model_not_its_version() {
+        let names = PriceListNames::new([
+            "Claude Sonnet 4".to_owned(),
+            "Claude Sonnet 4.6".to_owned(),
+            "Claude Opus 4".to_owned(),
+            "Claude Opus 4.1".to_owned(),
+        ]);
+        assert_eq!(
+            names.standard_item("anthropic.claude-sonnet-4-6", Some("Claude Sonnet 4.6")),
+            Some("Claude Sonnet 4.6")
+        );
+        assert_eq!(
+            names.standard_item(
+                "anthropic.claude-opus-4-1-20250805-v1:0",
+                Some("Claude Opus 4.1")
+            ),
+            Some("Claude Opus 4.1")
+        );
+        assert_eq!(
+            names.standard_item(
+                "anthropic.claude-sonnet-4-20250514-v1:0",
+                Some("Claude Sonnet 4")
+            ),
+            Some("Claude Sonnet 4")
+        );
+        assert_eq!(without_version("claude-sonnet-4-6"), "claude-sonnet-4-6");
+        assert_eq!(without_version("gpt-oss-120b-1:0"), "gpt-oss-120b");
+    }
+
+    #[test]
+    fn global_usage_takes_the_price_lists_spelling() {
+        let names = price_list();
+        assert_eq!(
+            names.global_item("Claude Sonnet 4.6"),
+            "Claude Sonnet 4.6 · global"
+        );
+        assert_eq!(
+            names.global_item("Nova2.0Lite"),
+            "Nova2.0Lite-cross-region-global"
+        );
+    }
 
     #[test]
     fn json_numbers_become_plain_decimals() {

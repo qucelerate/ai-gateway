@@ -12,7 +12,7 @@ import {
   type Organization,
 } from './api';
 import { logoutSession, OrganizationContextManager, type ContextSnapshot } from './context-state';
-import { recoverSignIn, signInRecoveryMessage } from './sign-in-recovery';
+import { recoverSignIn, signInRecoveryMessage, takeSignInError } from './sign-in-recovery';
 import { ChangePasswordDialog, linkPage } from './local-accounts';
 import { EmailSignIn } from './email-sign-in';
 import { CreateOwnOrganizationDialog, OrganizationsScreen } from './organizations-screen';
@@ -151,7 +151,12 @@ function App() {
   const [logoutState, setLogoutState] = useState<LogoutState>('idle');
   const [logoutError, setLogoutError] = useState('');
   const [signInPending, setSignInPending] = useState(false);
-  const [signInError, setSignInError] = useState('');
+  const [signInError, setSignInError] = useState(() => {
+    const failed = takeSignInError(window.location.href);
+    if (!failed) return '';
+    window.history.replaceState(window.history.state, '', failed.cleaned);
+    return signInRecoveryMessage(failed.code);
+  });
   const [signInOptions, setSignInOptions] = useState<SignInOptions | null>(null);
   /** Why the console signed out on its own, for the sign-in page. */
   const [endReason, setEndReason] = useState<TimeoutKind | 'ended' | null>(null);

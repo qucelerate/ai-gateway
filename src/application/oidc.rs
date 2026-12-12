@@ -504,6 +504,25 @@ struct Claims {
     name: Option<String>,
     email: Option<String>,
     preferred_username: Option<String>,
+    #[serde(default, deserialize_with = "claim_bool")]
+    email_verified: Option<bool>,
+    /// Entra ID's optional claim: the email's domain is verified by the
+    /// tenant that owns it.
+    #[serde(default, deserialize_with = "claim_bool")]
+    xms_edov: Option<bool>,
+}
+
+/// A boolean claim, which some providers send as `"true"`/`"false"`; any
+/// other value is `None`, never true.
+fn claim_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)? {
+            Some(serde_json::Value::Bool(value)) => Some(value),
+            Some(serde_json::Value::String(value)) if value == "true" => Some(true),
+            Some(serde_json::Value::String(value)) if value == "false" => Some(false),
+            _ => None,
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -594,7 +613,19 @@ fn check_claims(
     {
         return Err(OidcBackendError::InvalidResponse);
     }
+    let verified_email = (claims.email_verified == Some(true) || claims.xms_edov == Some(true))
+        .then(|| claims.email.clone())
+        .flatten()
+        .and_then(|value| display_text(Some(value), MAX_EMAIL_CHARS))
+        .filter(|value| {
+            value.split('@').count() == 2
+                && !value.starts_with('@')
+                && !value.ends_with('@')
+                && !value.contains(char::is_whitespace)
+        })
+        .map(|value| value.to_lowercase());
     Ok(OidcClaims {
+        verified_email,
         issuer: claims.iss,
         subject: claims.sub,
         audience: audiences,
@@ -643,6 +674,60 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn verified_email_of(extra: Value) -> Option<String> {
+        let mut claims = json!({
+            "iss": "https://idp.example", "sub": "s", "aud": "c", "nonce": "n", "exp": 1,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            claims[key] = value.clone();
+        }
+        let claims: Claims = serde_json::from_value(claims).unwrap();
+        check_claims(claims, "https://idp.example", "c", "c")
+            .unwrap()
+            .verified_email
+    }
+
+    #[test]
+    fn only_an_email_the_provider_vouches_for_is_verified() {
+        assert_eq!(
+            verified_email_of(json!({"email": "Ada@Example.com", "email_verified": true})),
+            Some("ada@example.com".to_owned())
+        );
+        assert_eq!(
+            verified_email_of(json!({"email": "ada@example.com", "email_verified": "true"})),
+            Some("ada@example.com".to_owned())
+        );
+        assert_eq!(
+            verified_email_of(json!({"email": "ada@example.com", "xms_edov": true})),
+            Some("ada@example.com".to_owned())
+        );
+        // Unvouched, refused, or an odd value: not verified.
+        assert_eq!(verified_email_of(json!({"email": "ada@example.com"})), None);
+        assert_eq!(
+            verified_email_of(json!({"email": "ada@example.com", "email_verified": false})),
+            None
+        );
+        assert_eq!(
+            verified_email_of(json!({"email": "ada@example.com", "email_verified": "yes"})),
+            None
+        );
+        // Never from preferred_username, and never a malformed address.
+        assert_eq!(
+            verified_email_of(
+                json!({"preferred_username": "ada@example.com", "email_verified": true})
+            ),
+            None
+        );
+        assert_eq!(
+            verified_email_of(json!({"email": "ada@x@example.com", "email_verified": true})),
+            None
+        );
+        assert_eq!(
+            verified_email_of(json!({"email": "@example.com", "xms_edov": true})),
+            None
+        );
+    }
 
     /// A throwaway 2048-bit RSA key generated for these tests only.
     const RSA_TEST_KEY: &[u8] = include_bytes!("testdata/oidc-test-rsa.pk8");

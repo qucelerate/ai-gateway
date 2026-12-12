@@ -94,9 +94,18 @@ pub fn router(state: AppState) -> Router {
             crate::transport::inference_identity::PATH,
             get(crate::transport::inference_identity::identity),
         )
-        .route("/api/admin/v1/oidc/start", get(oidc_start))
-        .route("/api/admin/v1/invitations/accept", get(invitation_accept))
-        .route("/api/admin/v1/oidc/callback", get(oidc_callback))
+        .route(
+            "/api/admin/v1/oidc/start",
+            get(oidc_start).layer(middleware::from_fn(sign_in_error_page)),
+        )
+        .route(
+            "/api/admin/v1/invitations/accept",
+            get(invitation_accept).layer(middleware::from_fn(sign_in_error_page)),
+        )
+        .route(
+            "/api/admin/v1/oidc/callback",
+            get(oidc_callback).layer(middleware::from_fn(sign_in_error_page)),
+        )
         .route("/api/admin/v1/logout", post(logout))
         .route("/api/admin/v1/me", get(me))
         .route(ME_PHOTO_PATH, get(me_photo))
@@ -1686,6 +1695,51 @@ async fn oidc_callback(
             .await;
         }
     };
+    // D-054: a first sign-in through the organization's own provider joins
+    // its member's password account when the provider vouches for the
+    // email and the organization has verified its domain.
+    let user_status = match (user_status, &organization, claims.verified_email.as_deref()) {
+        (None, Some(provider), Some(email)) => match state
+            .invitations()
+            .link_by_verified_email(
+                provider.binding.organization_id,
+                provider.binding.configuration_id,
+                &claims.issuer,
+                &claims.subject,
+                email,
+            )
+            .await
+        {
+            Ok(Some(user_id)) => Some((user_id, true, true)),
+            Ok(None) => None,
+            Err(crate::persistence::invitations::InvitationError::Provision(
+                crate::persistence::bootstrap::BootstrapError::UserDisabled,
+            )) => {
+                return finish_callback_failure(
+                    &state,
+                    transaction_id,
+                    claim_id,
+                    LoginFailure::Disabled,
+                    StatusCode::FORBIDDEN,
+                    "enabled_membership_required",
+                )
+                .await;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "linking a sign-in by verified email failed");
+                return finish_callback_failure(
+                    &state,
+                    transaction_id,
+                    claim_id,
+                    LoginFailure::IdentityUnavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_store_unavailable",
+                )
+                .await;
+            }
+        },
+        (status, _, _) => status,
+    };
     let Some((user_id, enabled, has_enabled_membership)) = user_status else {
         return finish_callback_failure(
             &state,
@@ -2165,6 +2219,52 @@ pub(crate) fn origins_match(sent: &str, expected: &str) -> bool {
     };
     matches!((origin(sent), origin(expected)), (Some(a), Some(b)) if a == b)
 }
+/// Where a browser is sent when a sign-in route fails: the admin UI's
+/// sign-in page, which explains the code in words.
+pub(crate) const SIGN_IN_ERROR_PAGE: &str = "/admin/?sign_in_error=";
+
+/// A sign-in route reached by navigation (the invitation link, the
+/// provider's redirect back) answers a failure with the admin UI's sign-in
+/// page instead of a JSON body: a person, not a program, is reading it. A
+/// request that asks for JSON (the admin UI's own fetch of `oidc/start`)
+/// keeps the JSON answer. Cookies the failure set or cleared are kept.
+async fn sign_in_error_page(request: Request, next: Next) -> Response {
+    let wants_page = request
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"));
+    let response = next.run(request).await;
+    let status = response.status();
+    if !wants_page || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024).await else {
+        return error(status, "internal_error");
+    };
+    let code = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        });
+    let Some(code) = code else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let mut page = see_other(&format!("{SIGN_IN_ERROR_PAGE}{code}"));
+    for cookie in parts.headers.get_all(SET_COOKIE) {
+        page.headers_mut().append(SET_COOKIE, cookie.clone());
+    }
+    page.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    page
+}
+
 pub(crate) fn error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(ErrorResponse { error: code })).into_response()
 }
@@ -2226,6 +2326,63 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use tokio::sync::Notify;
     use tower::ServiceExt;
+
+    fn failing_sign_in() -> Router {
+        let fail = || async {
+            let mut response = error(StatusCode::FORBIDDEN, "preprovisioned_membership_required");
+            response.headers_mut().append(
+                SET_COOKIE,
+                HeaderValue::from_static("gateway_oidc_tx=; Max-Age=0; Path=/"),
+            );
+            response
+        };
+        Router::new().route(
+            "/sign-in",
+            get(fail).layer(middleware::from_fn(sign_in_error_page)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_browser_is_shown_the_sign_in_page_not_json() {
+        let response = failing_sign_in()
+            .oneshot(
+                axum::http::Request::get("/sign-in")
+                    .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            "/admin/?sign_in_error=preprovisioned_membership_required"
+        );
+        assert_eq!(
+            response.headers()[SET_COOKIE],
+            "gateway_oidc_tx=; Max-Age=0; Path=/"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn a_program_asking_for_json_keeps_the_json_error() {
+        let response = failing_sign_in()
+            .oneshot(
+                axum::http::Request::get("/sign-in")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            &body[..],
+            br#"{"error":"preprovisioned_membership_required"}"#
+        );
+    }
 
     fn hardened() -> Router {
         let ok = || async { StatusCode::OK };
@@ -2458,6 +2615,7 @@ mod tests {
             entries: entries.clone(),
             release: release.clone(),
             claims: crate::domain::auth::OidcClaims {
+                verified_email: None,
                 issuer: "https://route-issuer.example".into(),
                 subject: format!("route-subject-{suffix}"),
                 audience: vec!["route-client".into()],
@@ -2697,6 +2855,7 @@ mod tests {
         // The provider vouches for a person the gateway has never seen.
         let subject = format!("invitee-{suffix}");
         *backend.claims.lock().unwrap() = Some(crate::domain::auth::OidcClaims {
+            verified_email: None,
             issuer: issuer.into(),
             subject: subject.clone(),
             audience: vec!["route-client".into()],

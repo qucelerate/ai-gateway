@@ -17,6 +17,33 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.17] - 2026-12-11
+
+### Added
+
+- Sign-in, D-054: a member who signs in with a password is linked by
+  email the first time they sign in through their organization's own
+  identity provider, when the provider vouches for the email
+  (`email_verified`, or Entra ID's `xms_edov`) and the organization has
+  verified its domain. No invitation is needed; the link is audited as
+  `membership.linked_by_email`.
+
+### Fixed
+
+- A failed sign-in in the browser (an invitation link, or the identity
+  provider sending the browser back) showed raw JSON such as
+  `{"error":"preprovisioned_membership_required"}`. The browser now goes
+  to the console's sign-in page, which says what went wrong and what to do.
+  Requests that ask for JSON still get JSON.
+- Bedrock models other than Anthropic's were not priced automatically
+  (verification, automatic offers, price adoption): the AWS Price List
+  spells their names its own way (`NovaMicro`, `Llama3-1-70B`,
+  `OpenAI GPT-5.4`, `zai.glm-4.7`). A model now takes the one item whose
+  name equals its identifier or listing name compared as letters and digits
+  only, the vendor's name or a trailing `Instruct` aside; a name that fits
+  several items prices none. On a us-east-2 account listing 104 models, 78
+  are now priced, up from 23; the rest have no item in the list.
+
 ## [2026.12.16] - 2026-12-11
 
 ### Fixed
@@ -833,7 +860,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...main
+[2026.12.17]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...v2026.12.17
 [2026.12.16]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...v2026.12.16
 [2026.12.15]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.14...v2026.12.15
 [2026.12.14]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.13...v2026.12.14

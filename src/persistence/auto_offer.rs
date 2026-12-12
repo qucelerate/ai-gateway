@@ -124,9 +124,10 @@ impl AutoOfferStore {
             .map(|m| deployment_name(adapter_instance_key, &m.model))
             .collect();
         let deployment_refs: Vec<&str> = deployments.iter().map(String::as_str).collect();
+        let price_list = PriceSyncStore::price_list_names(&mut conn).await?;
         let named: Vec<String> = listed
             .iter()
-            .filter_map(|m| price_list_items(family, listed, &m.model))
+            .filter_map(|m| price_list_items(family, listed, &m.model, &price_list))
             .flat_map(|(standard, long_context)| [standard, long_context])
             .collect();
         let named: Vec<(&str, &str)> = named
@@ -147,6 +148,7 @@ impl AutoOfferStore {
             listed,
             sources: &sources,
             mappings: &mappings,
+            price_list: &price_list,
         };
         Ok(listed
             .iter()
@@ -493,9 +495,10 @@ impl AutoOfferStore {
             .collect();
         let deployment_refs: Vec<&str> = deployments.iter().map(String::as_str).collect();
         // The price list items named after listed models.
+        let price_list = PriceSyncStore::price_list_names(&mut tx).await?;
         let named: Vec<String> = listed
             .iter()
-            .filter_map(|m| price_list_items(family, &listed, &m.model))
+            .filter_map(|m| price_list_items(family, &listed, &m.model, &price_list))
             .flat_map(|(standard, long_context)| [standard, long_context])
             .collect();
         let named: Vec<(&str, &str)> = named
@@ -521,6 +524,7 @@ impl AutoOfferStore {
             catalog_changed: applied_release_id != Some(active),
             sources: &sources,
             mappings: &mappings,
+            price_list: &price_list,
             now,
         }) {
             Ok(planned) => planned,

@@ -37,7 +37,7 @@ import (
 )
 
 // Version is this client's version.
-const Version = "2026.12.16"
+const Version = "2026.12.17"
 
 const (
 	chatPath          = "/api/inference/v1/chat/completions"

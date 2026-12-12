@@ -38,7 +38,7 @@ use super::{
         ObservedPrice, PriceDimension, PriceMappingRow, SourceObservations, minor_exponent,
         money_units_per_token, published_for,
     },
-    public_prices::{AWS_GLOBAL_SUFFIX, AWS_LONG_CONTEXT_SUFFIX, AWS_PRICE_LIST_SOURCE},
+    public_prices::{AWS_LONG_CONTEXT_SUFFIX, AWS_PRICE_LIST_SOURCE, PriceListNames},
 };
 
 /// The organization has no active release.
@@ -278,6 +278,8 @@ pub struct PlanInput<'a> {
     /// The current snapshots of the family's sources.
     pub sources: &'a [SourceObservations],
     pub mappings: &'a [PriceMappingRow],
+    /// The AWS Price List's item names, for Bedrock models priced by name.
+    pub price_list: &'a PriceListNames,
     pub now: DateTime<Utc>,
 }
 
@@ -683,16 +685,18 @@ fn operations(family: ProviderFamily, model: &ListedModel) -> Vec<CatalogOperati
 }
 
 /// The AWS Price List items that price a Bedrock model, found by the name
-/// the account's listing gives its foundation model: the standard tier, and
-/// the long-context tier where the model has one. A system inference profile
+/// the account's listing gives its foundation model, in the price list's
+/// spelling of it (see [`PriceListNames`]): the standard tier, and the
+/// long-context tier where the model has one. A system inference profile
 /// (`us.anthropic.…`, `global.anthropic.…`) names a listed foundation model
 /// after its geography; a `global.` profile takes the global price, any
 /// other the regional one. Both names come from the provider, so nothing is
-/// guessed: a model whose name the price list does not use stays unpriced.
+/// guessed: a model the price list does not name stays unpriced.
 pub fn price_list_items(
     family: ProviderFamily,
     listed: &[ListedModel],
     model: &str,
+    names: &PriceListNames,
 ) -> Option<(String, String)> {
     // An account's own resource (an application profile, provisioned
     // throughput, ...) is named by its ARN, and by whatever name the tenant
@@ -700,22 +704,18 @@ pub fn price_list_items(
     if family != ProviderFamily::Bedrock || model.starts_with("arn:") {
         return None;
     }
-    let named = |id: &str| {
-        listed
-            .iter()
-            .find(|m| m.model == id)
-            .and_then(|m| m.display_name.as_deref())
-    };
-    let (name, global) = match model.split_once('.') {
-        Some((geography, foundation)) if named(foundation).is_some() => {
-            (named(foundation)?, geography == "global")
+    let listed_as = |id: &str| listed.iter().find(|m| m.model == id);
+    let (foundation, global) = match model.split_once('.') {
+        Some((geography, foundation)) if listed_as(foundation).is_some() => {
+            (listed_as(foundation)?, geography == "global")
         }
-        _ => (named(model)?, false),
+        _ => (listed_as(model)?, false),
     };
+    let standard = names.standard_item(&foundation.model, foundation.display_name.as_deref())?;
     let item = if global {
-        format!("{name}{AWS_GLOBAL_SUFFIX}")
+        names.global_item(standard)
     } else {
-        name.to_owned()
+        standard.to_owned()
     };
     let long_context = format!("{item}{AWS_LONG_CONTEXT_SUFFIX}");
     Some((item, long_context))
@@ -738,6 +738,7 @@ fn price_for(
             listed: input.listed,
             sources: input.sources,
             mappings: input.mappings,
+            price_list: input.price_list,
         },
         deployment,
         model,
@@ -754,6 +755,7 @@ pub struct Pricing<'a> {
     pub listed: &'a [ListedModel],
     pub sources: &'a [SourceObservations],
     pub mappings: &'a [PriceMappingRow],
+    pub price_list: &'a PriceListNames,
 }
 
 /// A listed model's published price, found exactly as automatic offers find
@@ -842,7 +844,8 @@ fn priced_from(
             .find_map(|observed| per_token(input.family, &source.source, observed, embeddings_only))
     };
     let by_name = || {
-        let (standard, long_context) = price_list_items(input.family, input.listed, model)?;
+        let (standard, long_context) =
+            price_list_items(input.family, input.listed, model, input.price_list)?;
         let source = sources.iter().find(|source| {
             source.source == AWS_PRICE_LIST_SOURCE && mapping_for(source).is_none()
         })?;
@@ -1148,6 +1151,15 @@ mod tests {
         }]
     }
 
+    /// The price list's item names, as the source's observations name them.
+    fn names_of(sources: &[SourceObservations]) -> PriceListNames {
+        PriceListNames::new(
+            sources
+                .iter()
+                .flat_map(|source| source.observations.iter().map(|o| o.item.clone())),
+        )
+    }
+
     fn input<'a>(
         active: &'a CatalogManifest,
         listed: &'a [ListedModel],
@@ -1165,6 +1177,7 @@ mod tests {
             catalog_changed: false,
             sources,
             mappings,
+            price_list: Box::leak(Box::new(names_of(sources))),
             now: now(),
         }
     }
@@ -1410,7 +1423,12 @@ mod tests {
             .unwrap();
         assert_eq!(price.input_minor_per_token, 500);
         assert_eq!(
-            price_list_items(ProviderFamily::AzureOpenAi, &listed, SONNET),
+            price_list_items(
+                ProviderFamily::AzureOpenAi,
+                &listed,
+                SONNET,
+                &names_of(&mapped)
+            ),
             None
         );
         // An account's own resource is never priced by the name it was
@@ -1423,7 +1441,7 @@ mod tests {
         profile.display_name = Some("Claude Sonnet 4.6".to_owned());
         owned.push(profile);
         assert_eq!(
-            price_list_items(ProviderFamily::Bedrock, &owned, PROFILE),
+            price_list_items(ProviderFamily::Bedrock, &owned, PROFILE, &names_of(&mapped)),
             None
         );
     }
@@ -1445,11 +1463,13 @@ mod tests {
             at("Claude Sonnet 4.6", "3.3", "16.5"),
             at("Claude Sonnet 4.6 · global", "3", "15"),
         ]);
+        let names = names_of(&sources);
         let pricing = Pricing {
             family: ProviderFamily::Bedrock,
             listed: &listed,
             sources: &sources,
             mappings: &[],
+            price_list: &names,
         };
         let price = |model: &str| listed_price(&pricing, "bedrock-x", model, Some("us-east-1"));
         // Named after the listing's name, as automatic offers name it; a

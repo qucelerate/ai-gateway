@@ -449,6 +449,94 @@ impl InvitationStore {
     }
 }
 
+impl InvitationStore {
+    /// D-054: a first sign-in through `organization_id`'s own provider
+    /// (`configuration`, still its active one) with no user yet joins the
+    /// member whose password account has `email`: the provider's verified
+    /// `email` claim, in a domain the organization has verified. The
+    /// identity `(issuer, subject)` is provisioned with that member's
+    /// organization role (and its derived admin binding, as an invitation
+    /// in that role grants), never more, and the link is audited as
+    /// `membership.linked_by_email`. `None` when any condition fails: the
+    /// caller then refuses the sign-in as unprovisioned. Team roles are not
+    /// copied.
+    pub async fn link_by_verified_email(
+        &self,
+        organization_id: OrganizationId,
+        configuration: Uuid,
+        issuer: &str,
+        subject: &str,
+        email: &str,
+    ) -> Result<Option<UserAccountId>, InvitationError> {
+        let email = email.trim().to_lowercase();
+        let Some((_, domain)) = email.rsplit_once('@') else {
+            return Ok(None);
+        };
+        if domain.is_empty() {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        // The organization first, as an invitation's acceptance locks it.
+        let organization = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM gateway.organization
+             WHERE id = $1 AND suspended_at IS NULL FOR UPDATE",
+        )
+        .bind(organization_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(organization) = organization else {
+            return Ok(None);
+        };
+        let eligible = sqlx::query_scalar::<_, String>(
+            "SELECT m.role
+             FROM gateway.local_credential c
+             JOIN gateway.user_account u ON u.id = c.user_id AND u.enabled
+             JOIN gateway.organization_membership m
+               ON m.user_id = c.user_id AND m.organization_id = $1 AND m.enabled
+             WHERE c.email = $2
+               AND EXISTS (SELECT 1 FROM gateway.organization_identity_provider p
+                           WHERE p.organization_id = $1 AND p.enabled
+                             AND p.active_configuration_id = $3)
+               AND EXISTS (SELECT 1 FROM gateway.organization_domain d
+                           WHERE d.organization_id = $1 AND d.domain = $4
+                             AND d.verified_at IS NOT NULL AND d.deleted_at IS NULL)
+             FOR UPDATE OF m",
+        )
+        .bind(organization)
+        .bind(&email)
+        .bind(configuration)
+        .bind(domain)
+        .fetch_optional(&mut *tx)
+        .await?
+        .and_then(|role| role.parse::<MembershipRole>().ok());
+        let Some(role) = eligible else {
+            return Ok(None);
+        };
+        let (user_id, _) = ensure_user(&mut tx, issuer, subject, None).await?;
+        raise_to(&mut tx, organization, user_id, role).await?;
+        insert_audit_on(
+            &mut tx,
+            &AdminAuditEvent::new(
+                AuditActor::User(UserAccountId(user_id)),
+                organization_id,
+                None,
+                AuditTargetResource::Membership,
+                AuditAction::new("membership.linked_by_email")
+                    .expect("audit action constant is valid"),
+                user_id,
+                AuditOutcome::Succeeded,
+                Uuid::new_v4(),
+                None,
+                None,
+            ),
+        )
+        .await
+        .map_err(|error| InvitationError::Provision(error.into()))?;
+        tx.commit().await?;
+        Ok(Some(UserAccountId(user_id)))
+    }
+}
+
 /// Raises the person's access to at least the invited role, never lowering
 /// anything and never granting more than was invited.
 ///

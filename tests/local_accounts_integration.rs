@@ -1898,3 +1898,103 @@ async fn me_id(router: &Router, browser: &mut Browser) -> Uuid {
         .await;
     me["user_id"].as_str().unwrap().parse().unwrap()
 }
+
+/// D-054: a first sign-in through the organization's own provider joins the
+/// password member with the same, provider-verified email, only while every
+/// condition holds.
+#[tokio::test]
+async fn a_first_sso_sign_in_links_to_the_member_by_verified_email() {
+    let _guard = database_guard();
+    let Some(url) = env_url("GATEWAY_TEST_DATABASE_URL") else {
+        return;
+    };
+    let pool = connect(&url).await;
+    let router = router(&pool, local_on());
+    let invitations = InvitationStore::new(pool.clone());
+    let slug = slug("link");
+    let token = invitation(&pool, &slug, MembershipRole::Owner).await;
+    let org = organization_id(&pool, &slug).await;
+    let domain = format!("{}.example", &Uuid::new_v4().simple().to_string()[..12]);
+    let address = format!("ada@{domain}");
+    accept(&router, &mut Browser::at("198.51.100.40"), &token, &address).await;
+    let issuer = "https://login.acme.example";
+    let link = |configuration: Uuid, subject: &'static str, email: String| {
+        let invitations = invitations.clone();
+        async move {
+            invitations
+                .link_by_verified_email(
+                    gateway::domain::identity::OrganizationId(org),
+                    configuration,
+                    issuer,
+                    subject,
+                    &email,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // No provider yet.
+    assert_eq!(link(Uuid::new_v4(), "s-1", address.clone()).await, None);
+    enable_provider(&pool, org).await;
+    let configuration: Uuid = sqlx::query_scalar(
+        "SELECT active_configuration_id FROM gateway.organization_identity_provider
+         WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // The provider, but the domain is not verified.
+    assert_eq!(link(configuration, "s-1", address.clone()).await, None);
+    sqlx::query(
+        "INSERT INTO gateway.organization_domain
+             (id, organization_id, domain, verification_token, verified_at)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(&domain)
+    .bind(Uuid::new_v4().simple().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A configuration that is not the active one, and an email no member has.
+    assert_eq!(link(Uuid::new_v4(), "s-1", address.clone()).await, None);
+    assert_eq!(
+        link(configuration, "s-1", format!("grace@{domain}")).await,
+        None
+    );
+
+    // Every condition: linked, with the member's role, and audited.
+    let user = link(configuration, "s-1", address.to_uppercase())
+        .await
+        .expect("linked");
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM gateway.organization_membership
+         WHERE organization_id = $1 AND user_id = $2 AND enabled",
+    )
+    .bind(org)
+    .bind(user.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "owner");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM gateway.audit_event
+         WHERE organization_id = $1 AND action = 'membership.linked_by_email'",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    // A suspended organization links no one.
+    sqlx::query("UPDATE gateway.organization SET suspended_at = CURRENT_TIMESTAMP WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(link(configuration, "s-2", address.clone()).await, None);
+}
