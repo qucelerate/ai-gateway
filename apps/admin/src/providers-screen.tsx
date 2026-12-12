@@ -61,6 +61,7 @@ export const familyLabels: Record<ProviderFamily, string> = {
   anthropic: 'Anthropic',
   gemini: 'Google Gemini',
   bedrock: 'Amazon Bedrock',
+  'bedrock-mantle': 'Amazon Bedrock (OpenAI-compatible)',
   'azure-openai': 'Azure OpenAI',
   'azure-ai-foundry': 'Azure AI Foundry',
   'openai-compatible': 'OpenAI-compatible',

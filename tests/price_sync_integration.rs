@@ -1250,6 +1250,19 @@ fn aws_offer_priced(input: &str) -> Vec<u8> {
             "Input tokens",
             "0.0004000000",
         ),
+        // A model priced at Bedrock's OpenAI-compatible endpoint (#618).
+        (
+            "D",
+            "USE1-qwen.qwen3-32b-mantle-input-tokens-standard",
+            "Input tokens",
+            "0.0001500000",
+        ),
+        (
+            "E",
+            "USE1-qwen.qwen3-32b-mantle-output-tokens-standard",
+            "Output tokens",
+            "0.0012000000",
+        ),
     ] {
         let (product, term) = product(usage_type, inference, price);
         offer["products"][sku] = product;
@@ -1371,10 +1384,10 @@ async fn public_price_lists_are_listed_unmapped() {
         items[0]["snapshot"]["source_version"],
         "2026-09-01T00:00:00Z + 2026-10-12T00:00:00Z"
     );
-    // NovaPro on demand and in batches, and Claude Sonnet 4.6 in the region
-    // and globally.
-    assert_eq!(items[0]["snapshot"]["observations"], 4);
-    assert_eq!(items[0]["snapshot"]["unmapped"], 4);
+    // NovaPro on demand and in batches, Qwen3 32B at Mantle, and Claude
+    // Sonnet 4.6 in the region and globally.
+    assert_eq!(items[0]["snapshot"]["observations"], 5);
+    assert_eq!(items[0]["snapshot"]["unmapped"], 5);
     assert_eq!(items[1]["source"], "azure-retail:azure-openai");
     assert_eq!(items[1]["snapshot"]["observations"], 4);
     assert_eq!(items[1]["snapshot"]["unmapped"], 4);
@@ -1424,7 +1437,7 @@ async fn public_price_lists_are_listed_unmapped() {
         };
         next = format!("{path}?page_size=2&page_token={token}");
     }
-    assert_eq!(seen.len(), 8, "{seen:?}");
+    assert_eq!(seen.len(), 9, "{seen:?}");
     assert_eq!(
         seen[..3],
         [
@@ -1524,6 +1537,58 @@ async fn public_price_lists_are_listed_unmapped() {
         );
         assert!(state.current_snapshot_id.is_some());
     }
+}
+
+#[tokio::test]
+async fn a_mantle_deployment_is_compared_with_bedrocks_price_list() {
+    let _guard = database_guard();
+    let Some(url) = test_database_url() else {
+        return;
+    };
+    let harness = Harness::new(&url).await;
+    let server = SheetServer::start().await;
+    server.publish_public_lists();
+    harness
+        .runner(server.public_sources())
+        .run_once()
+        .await
+        .unwrap();
+    let org = harness.org("pricing-mantle").await;
+    let manifest: CatalogManifest = serde_json::from_value(json!({
+        "release": {"version": "mantle-1"},
+        "providers": [{"adapter_instance_key": "mantle-main", "family": "bedrock-mantle"}],
+        "deployments": [
+            {"name": "qwen", "model": "qwen.qwen3-32b", "location": "us-east-1",
+             "adapter_instance_key": "mantle-main", "capabilities": [capability("chat")]}
+        ],
+        "prices": [price("qwen", 15, 120, 0, 0)],
+        "routes": [{"alias": "qwen", "operation": "chat", "deployment": "qwen"}]
+    }))
+    .unwrap();
+    harness
+        .catalog
+        .apply(org, &manifest, manifest.digest().unwrap())
+        .await
+        .unwrap();
+    let reader = harness.user(org, "read_only_member").await;
+    let reader = harness.session(reader).await;
+    // Mantle is priced from Bedrock's sources, under its own item.
+    let (status, drift) = harness.get(&uri(org, "price-drift"), Some(&reader)).await;
+    assert_eq!(status, StatusCode::OK, "{drift}");
+    let comparisons = entry(&drift, "qwen")["comparisons"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let aws = comparisons
+        .iter()
+        .find(|c| c["source"] == "aws-price-list:bedrock")
+        .unwrap_or_else(|| panic!("compared with the AWS Price List: {comparisons:?}"));
+    assert_eq!(
+        aws["observed_item"], "qwen.qwen3-32b-mantle-standard",
+        "{aws}"
+    );
+    assert_eq!(dimension(aws, "input")["status"], "matches", "{aws}");
+    assert_eq!(dimension(aws, "output")["status"], "matches", "{aws}");
 }
 
 #[tokio::test]

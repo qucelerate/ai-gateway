@@ -226,8 +226,11 @@ impl ProviderSecret {
         family: ProviderFamily,
         input: ProviderSecretInput,
     ) -> Result<Self, CredentialError> {
-        if input.region.is_some() && (family != ProviderFamily::Bedrock || input.role_arn.is_none())
-        {
+        let aws = matches!(
+            family,
+            ProviderFamily::Bedrock | ProviderFamily::BedrockMantle
+        );
+        if input.region.is_some() && (!aws || input.role_arn.is_none()) {
             return Err(CredentialError::Invalid(
                 "region is only for bedrock, with role_arn",
             ));
@@ -368,7 +371,8 @@ impl ProviderSecret {
             ));
         }
         match family {
-            ProviderFamily::Bedrock => {
+            // Mantle (#618) signs with the same AWS identity as Converse.
+            ProviderFamily::Bedrock | ProviderFamily::BedrockMantle => {
                 if input.api_key.is_some() {
                     return Err(CredentialError::Invalid(
                         "bedrock credentials use access_key_id and secret_access_key, not api_key",

@@ -239,6 +239,17 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
             credential={awsCredential(accountId, awsRegion(region) ?? region)}
             subject={`role ${shown.role_arn}`}
           />
+          <Finish
+            {...signIn}
+            organizationId={organizationId}
+            number={4}
+            title="Also add Bedrock’s OpenAI-compatible models (optional)"
+            intro={<p className="muted">Bedrock serves some models only through its OpenAI-compatible endpoint, which AWS also prices on its own. The same role reaches it; add those models here as a second provider account. A model both endpoints serve is best added above.</p>}
+            family="bedrock-mantle"
+            defaultKey={`bedrock-mantle-${accountId}`}
+            credential={awsCredential(accountId, awsRegion(region) ?? region)}
+            subject={`role ${shown.role_arn}`}
+          />
         </>
       )}
     </>
@@ -580,9 +591,12 @@ export function Scripts({ scripts }: { scripts: [string, string, string][] }) {
 }
 
 /** Verify the connection, then store it for a provider account the catalog declares. */
-function Finish({ organizationId, number, family, defaultKey: named, uniqueDefault = false, credential, subject, ...signIn }: SignIn & {
+function Finish({ organizationId, number, family, defaultKey: named, uniqueDefault = false, credential, subject, title = 'Check the connection', intro, ...signIn }: SignIn & {
   organizationId: string;
   number: number;
+  /** The step's heading, and a note before its standard explanation. */
+  title?: string;
+  intro?: React.ReactNode;
   family: ProviderFamily;
   defaultKey: string;
   /** The default name says nothing about the account (an API key's
@@ -656,7 +670,8 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   const declared = accounts?.find(account => account.adapter_instance_key === key)
     ?? (added?.account.adapter_instance_key === key ? added.account : null);
   return (
-    <Step number={number} title="Check the connection">
+    <Step number={number} title={title}>
+      {intro}
       <p className="muted">The gateway signs in to your {subject} exactly as it will for requests, and lists what it can call. Nothing is saved or billed.</p>
       <FormField label="Provider account name" htmlFor="connect-key" hint="How the catalog refers to this connection." error={key && !accountKeyOk(key) ? 'Lowercase letters, digits, dots, dashes and underscores.' : undefined}>
         {accounts && accounts.length > 0

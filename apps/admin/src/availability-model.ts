@@ -1,4 +1,5 @@
 import type { CatalogDeployment, DeployableModel, DeployableModelFilters, DiscoveredModel, DiscoveredModelFilters, ModelEvidence, ProviderFamily } from './api';
+import { cloudOf } from './cloud-access';
 
 // What a provider account can call (Deployed) and what it could use once the
 // tenant acts (Deployable), per the architecture docs (https://gateway.qucelerate.com/architecture/), "API
@@ -124,7 +125,7 @@ export type Action = { means: string; action: string; link: ConsoleLink | null }
 
 export function actionFor(family: ProviderFamily, evidence: ModelEvidence | null, place: AccountPlace): Action | null {
   if (!evidence) return null;
-  const aws = family === 'bedrock';
+  const aws = cloudOf(family) === 'aws';
   const google = family === 'gemini';
   const azure = accountKind(family) === 'deployments';
   if (evidence.state === 'requires_action') {
@@ -135,7 +136,9 @@ export function actionFor(family: ProviderFamily, evidence: ModelEvidence | null
           action: azure
             ? 'On the resource, under Access control (IAM), grant the gateway’s identity Cognitive Services OpenAI User (OpenAI-format models) or Cognitive Services User.'
             : aws
-              ? 'Allow bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream in the role the gateway assumes.'
+              ? family === 'bedrock-mantle'
+                ? 'Allow bedrock-mantle:CreateInference in the role the gateway assumes.'
+                : 'Allow bedrock:InvokeModel and bedrock:InvokeModelWithResponseStream in the role the gateway assumes.'
               : google
                 ? 'Grant the gateway’s service account Vertex AI User (roles/aiplatform.user) on the project.'
                 : 'Give the gateway’s credential permission to call it.',

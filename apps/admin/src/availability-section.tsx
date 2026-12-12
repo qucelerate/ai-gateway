@@ -31,7 +31,7 @@ import { ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { everyPage, useCollection } from './use-collection';
 import { Button, DataCell, EmptyState, LoadMore, NoCatalog, formatDate, Select, FormField, Badge, Message } from './ui';
 import { DataGrid, TableBody, TableHead, TableHeader, TableRow } from './ui';
-import { needsAccessRequest } from './cloud-access';
+import { cloudOf, needsAccessRequest } from './cloud-access';
 import { AccessNote } from './cloud-access-note';
 
 type Props = SignIn & { organizationId: string; familyLabels: Record<string, string>; canChange?: boolean };
@@ -83,7 +83,7 @@ export function Availability({ organizationId, familyLabels, canChange = false, 
 
   const account = accounts.find(item => item.adapter_instance_key === key) ?? accounts[0];
   const kind = accountKind(account.family);
-  const place: AccountPlace = { region: account.family === 'bedrock' ? accountRegion(account.adapter_instance_key, deployments) : null };
+  const place: AccountPlace = { region: cloudOf(account.family) === 'aws' ? accountRegion(account.adapter_instance_key, deployments) : null };
   const family = familyLabels[account.family] ?? account.family;
   const views = viewsOf(account.family);
   const shownView: View = views.some(([name]) => name === view) ? view : 'deployed';

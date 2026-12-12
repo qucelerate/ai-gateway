@@ -370,6 +370,7 @@ mod tests {
             sts_endpoint: None,
             s3_base_url: None,
             polly_base_url: Some(polly.into()),
+            mantle_base_url: None,
             transcribe_base_url: Some(transcribe.into()),
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),

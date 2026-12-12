@@ -54,6 +54,9 @@ pub(crate) enum ProviderTemplate {
     Anthropic(AnthropicConfig),
     Gemini(GeminiConfig),
     Bedrock(BedrockConfig),
+    /// Bedrock's OpenAI-compatible endpoint (#618), with the same AWS
+    /// identity and region as a `bedrock` connection.
+    BedrockMantle(BedrockConfig),
     AzureOpenAi(AzureOpenAiConfig),
     AzureAiFoundry(AzureAiFoundryConfig),
     OpenAiCompatible(OpenAiCompatibleConfig),
@@ -66,6 +69,7 @@ impl ProviderTemplate {
             Self::Anthropic(_) => ProviderFamily::Anthropic,
             Self::Gemini(_) => ProviderFamily::Gemini,
             Self::Bedrock(_) => ProviderFamily::Bedrock,
+            Self::BedrockMantle(_) => ProviderFamily::BedrockMantle,
             Self::AzureOpenAi(_) => ProviderFamily::AzureOpenAi,
             Self::AzureAiFoundry(_) => ProviderFamily::AzureAiFoundry,
             Self::OpenAiCompatible(_) => ProviderFamily::OpenAiCompatible,
@@ -78,6 +82,9 @@ impl ProviderTemplate {
             Self::Anthropic(config) => Arc::new(AnthropicAdapter::new(config)?),
             Self::Gemini(config) => Arc::new(GeminiAdapter::new(config)?),
             Self::Bedrock(config) => Arc::new(BedrockAdapter::new(config)?),
+            Self::BedrockMantle(config) => {
+                Arc::new(crate::provider::bedrock_mantle::adapter(config)?)
+            }
             Self::AzureOpenAi(config) => Arc::new(AzureOpenAiAdapter::new(config)?),
             Self::AzureAiFoundry(config) => Arc::new(AzureAiFoundryAdapter::new(config)?),
             Self::OpenAiCompatible(config) => Arc::new(OpenAiCompatibleAdapter::new(config)?),
@@ -204,7 +211,7 @@ impl ProviderTemplate {
                 config.api_key = Some(api_key.to_string());
             }
             (
-                Self::Bedrock(config),
+                Self::Bedrock(config) | Self::BedrockMantle(config),
                 ProviderSecret::AwsSigV4 {
                     access_key_id,
                     secret_access_key,
@@ -219,7 +226,10 @@ impl ProviderTemplate {
                     },
                 );
             }
-            (Self::Bedrock(config), ProviderSecret::AwsAssumeRole { role_arn, region }) => {
+            (
+                Self::Bedrock(config) | Self::BedrockMantle(config),
+                ProviderSecret::AwsAssumeRole { role_arn, region },
+            ) => {
                 // Assumed through the gateway's own STS (its region and
                 // endpoint); the connection then calls the role's region.
                 config.credentials = config.credentials.assume_role(
@@ -282,6 +292,7 @@ impl ProviderTemplate {
                 .ok()
                 .map(Self::Gemini),
             ProviderFamily::Bedrock
+            | ProviderFamily::BedrockMantle
             | ProviderFamily::AzureOpenAi
             | ProviderFamily::AzureAiFoundry
             | ProviderFamily::OpenAiCompatible => None,
@@ -679,7 +690,9 @@ impl crate::domain::onboarding::CredentialProbe for ProviderResolver {
             return Ok(Probe::NotConfigured);
         };
         let region = match &template {
-            ProviderTemplate::Bedrock(config) => Some(config.region.clone()),
+            ProviderTemplate::Bedrock(config) | ProviderTemplate::BedrockMantle(config) => {
+                Some(config.region.clone())
+            }
             _ => None,
         };
         let adapter = template.adapter()?;
@@ -1187,6 +1200,7 @@ mod tests {
             sts_endpoint: Some(format!("{}/sts/", fake.base)),
             s3_base_url: None,
             polly_base_url: None,
+            mantle_base_url: None,
             transcribe_base_url: None,
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),
@@ -1252,6 +1266,7 @@ mod tests {
             sts_endpoint: None,
             s3_base_url: None,
             polly_base_url: None,
+            mantle_base_url: None,
             transcribe_base_url: None,
             request_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(1),

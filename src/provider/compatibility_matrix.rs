@@ -105,7 +105,28 @@ impl Provider {
             ProviderFamily::Bedrock => ProviderTemplate::Bedrock(BedrockConfig {
                 control_base_url: base_url.clone(),
                 polly_base_url: Some(base_url.clone()),
+                mantle_base_url: Some(base_url.clone()),
                 transcribe_base_url: Some(base_url.clone()),
+                base_url,
+                region: "us-east-1".into(),
+                credentials: crate::aws_credentials::AwsCredentialSource::fixed(
+                    crate::aws::AwsCredentials {
+                        access_key_id: "AKIDEXAMPLE".into(),
+                        secret_access_key: zeroize::Zeroizing::new("test-secret".into()),
+                        session_token: None,
+                    },
+                ),
+                sts_endpoint: None,
+                s3_base_url: None,
+                request_timeout,
+                connect_timeout,
+                max_response_bytes,
+            }),
+            ProviderFamily::BedrockMantle => ProviderTemplate::BedrockMantle(BedrockConfig {
+                control_base_url: base_url.clone(),
+                polly_base_url: None,
+                transcribe_base_url: None,
+                mantle_base_url: Some(base_url.clone()),
                 base_url,
                 region: "us-east-1".into(),
                 credentials: crate::aws_credentials::AwsCredentialSource::fixed(

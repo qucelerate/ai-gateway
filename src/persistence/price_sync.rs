@@ -617,10 +617,23 @@ impl PriceSyncStore {
         }
         let listing_items: Vec<Option<(String, String)>> = prices
             .iter()
-            .map(|price| {
-                let listed = listings.get(price.adapter_instance_key.as_str())?;
-                price_list_items(ProviderFamily::Bedrock, listed, &price.model, &price_list)
-            })
+            .map(
+                |price| match ProviderFamily::from_str(&price.family).ok()? {
+                    ProviderFamily::Bedrock => {
+                        let listed = listings.get(price.adapter_instance_key.as_str())?;
+                        price_list_items(ProviderFamily::Bedrock, listed, &price.model, &price_list)
+                    }
+                    // Mantle's item is named after the model itself, with no
+                    // listing name (#618).
+                    ProviderFamily::BedrockMantle => price_list_items(
+                        ProviderFamily::BedrockMantle,
+                        &[],
+                        &price.model,
+                        &price_list,
+                    ),
+                    _ => None,
+                },
+            )
             .collect();
         let models: Vec<&str> = prices.iter().map(|price| price.model.as_str()).collect();
         // Mapped and listing-name items, each with its batch item, which
@@ -777,7 +790,7 @@ impl PriceSyncStore {
              WHERE family = $1 AND retired_at IS NULL AND current_snapshot_id IS NOT NULL
              ORDER BY source",
         )
-        .bind(family.as_str())
+        .bind(family.price_family().as_str())
         .fetch_all(&mut *conn)
         .await?;
         let mappings = sqlx::query_as::<_, MappingRow>(
@@ -788,7 +801,7 @@ impl PriceSyncStore {
              ORDER BY m.deployment, m.source",
         )
         .bind(organization_id.0)
-        .bind(family.as_str())
+        .bind(family.price_family().as_str())
         .bind(deployments)
         .fetch_all(&mut *conn)
         .await?;
@@ -810,7 +823,7 @@ impl PriceSyncStore {
                     OR (p.source, o.item) IN (SELECT * FROM UNNEST($3::text[], $4::text[])))
              ORDER BY p.source, o.ordinal",
         )
-        .bind(family.as_str())
+        .bind(family.price_family().as_str())
         .bind(models)
         .bind(&mapped_sources)
         .bind(&mapped_items)
@@ -820,7 +833,9 @@ impl PriceSyncStore {
             .into_iter()
             .map(|(source, snapshot_id)| SourceObservations {
                 source,
-                family,
+                // The family the sources are published for (#618: Mantle
+                // is priced from Bedrock's), as `priced_from` checks.
+                family: family.price_family(),
                 snapshot_id,
                 observations: Vec::new(),
             })

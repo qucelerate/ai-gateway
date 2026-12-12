@@ -11,7 +11,7 @@ export const modelAccessDocs = docsLink('guide/providers#model-access-on-your-cl
 export type Cloud = 'aws' | 'azure' | 'google' | null;
 
 export function cloudOf(family: ProviderFamily | string): Cloud {
-  if (family === 'bedrock') return 'aws';
+  if (family === 'bedrock' || family === 'bedrock-mantle') return 'aws';
   if (family === 'azure-openai' || family === 'azure-ai-foundry') return 'azure';
   if (family === 'gemini') return 'google';
   return null;

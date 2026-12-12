@@ -41,6 +41,7 @@ pub(crate) mod azure_management;
 pub(crate) mod azure_openai;
 pub(crate) mod batch;
 pub(crate) mod bedrock;
+pub(crate) mod bedrock_mantle;
 #[cfg(test)]
 mod compatibility_matrix;
 pub(crate) mod gemini;

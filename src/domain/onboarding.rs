@@ -677,7 +677,7 @@ pub trait CredentialProbe: Send + Sync {
     ) -> Result<Probe, super::inference::ProviderError>;
 }
 
-pub const BEDROCK_ACTIONS: [&str; 12] = [
+pub const BEDROCK_ACTIONS: [&str; 14] = [
     // Also authorizes InvokeModelWithBidirectionalStream (Nova Sonic): AWS
     // has no separate action for it.
     "bedrock:InvokeModel",
@@ -698,6 +698,12 @@ pub const BEDROCK_ACTIONS: [&str; 12] = [
     // domain::aws_audio).
     "polly:SynthesizeSpeech",
     "transcribe:TranscribeAudio",
+    // Bedrock's OpenAI-compatible endpoint, Mantle (#618): listing its
+    // models and calling them, streamed or not (Service Authorization
+    // Reference, Amazon Bedrock Powered by AWS Mantle; the Bedrock user
+    // guide: "inference authorizes `bedrock-mantle:CreateInference`").
+    "bedrock-mantle:ListModels",
+    "bedrock-mantle:CreateInference",
 ];
 
 /// What the gateway's Bedrock batch jobs take (D-021; provider::bedrock::batch

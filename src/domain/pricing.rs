@@ -779,7 +779,9 @@ pub fn compare(
             comparisons: sources
                 .iter()
                 .filter(|source| {
-                    source.family == price.family
+                    // A Mantle deployment is compared with Bedrock's sources
+                    // (#618).
+                    source.family == price.family.price_family()
                         && ![
                             CatalogOperation::ImageGeneration,
                             CatalogOperation::Transcription,

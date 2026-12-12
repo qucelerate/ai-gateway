@@ -5,6 +5,7 @@ describe('credential form', () => {
   it('offers each family the ways it can authenticate, keyless first', () => {
     expect(credentialModes('openai').map(mode => mode.id)).toEqual(['api_key']);
     expect(credentialModes('bedrock').map(mode => mode.id)).toEqual(['role', 'keys']);
+    expect(credentialModes('bedrock-mantle').map(mode => mode.id)).toEqual(['role', 'keys']);
     expect(credentialModes('azure-ai-foundry').map(mode => mode.id)).toEqual(['entra', 'api_key']);
     expect(credentialModes('gemini').map(mode => mode.id)).toEqual(['service_account', 'api_key']);
   });

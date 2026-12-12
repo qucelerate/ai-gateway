@@ -25,6 +25,22 @@ use super::{
 };
 
 const PROVIDER: &str = "openai-compatible";
+
+/// Signs a request over the exact bytes sent, for a server that takes a
+/// signature instead of a bearer token (Bedrock's Mantle endpoint, SigV4).
+/// The headers returned are added to the request as they are.
+#[async_trait]
+pub(crate) trait RequestSigner: Send + Sync + fmt::Debug {
+    /// `content_type` is the request's, when it sends one: a signed header
+    /// must be sent with the value signed.
+    async fn sign(
+        &self,
+        method: &str,
+        url: &Url,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<Vec<(header::HeaderName, header::HeaderValue)>, ProviderError>;
+}
 const MAX_ERROR_BODY: usize = 16 * 1024;
 
 pub(crate) struct OpenAiCompatibleAdapter {
@@ -45,6 +61,12 @@ pub(crate) struct OpenAiCompatibleAdapter {
     /// Platform's (quota, permission, Model Garden terms), as a partner
     /// model's or an endpoint's call there is answered.
     google_errors: bool,
+    /// Signs each request instead of (or as well as) a bearer token.
+    signer: Option<std::sync::Arc<dyn RequestSigner>>,
+    /// Whether a stream may end without `data: [DONE]`, as Bedrock's Mantle
+    /// endpoint ends one: complete only once every choice has finished and
+    /// the final usage chunk has arrived.
+    ends_without_done: bool,
 }
 
 impl fmt::Debug for OpenAiCompatibleAdapter {
@@ -91,6 +113,8 @@ impl OpenAiCompatibleAdapter {
             chat_urls: None,
             send_model: true,
             google_errors: false,
+            signer: None,
+            ends_without_done: false,
         })
     }
 
@@ -112,6 +136,63 @@ impl OpenAiCompatibleAdapter {
     pub(crate) fn with_google_errors(mut self) -> Self {
         self.google_errors = true;
         self
+    }
+
+    /// Accepts a stream that ends without `[DONE]` once it is otherwise
+    /// complete (every choice finished, final usage received).
+    pub(crate) fn ending_without_done(mut self) -> Self {
+        self.ends_without_done = true;
+        self
+    }
+
+    /// Signs every request with `signer`.
+    pub(crate) fn with_signer(mut self, signer: std::sync::Arc<dyn RequestSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// `builder` with `body` as its JSON payload, serialized once and, with
+    /// a signer, signed over exactly those bytes.
+    async fn with_json(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: &impl Serialize,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let bytes = serde_json::to_vec(body).map_err(|_| protocol_error())?;
+        self.signed(builder, bytes).await
+    }
+
+    /// `builder` with `bytes` as its payload, signed when there is a signer.
+    async fn signed(
+        &self,
+        builder: reqwest::RequestBuilder,
+        bytes: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let Some(signer) = &self.signer else {
+            return Ok(builder.body(bytes));
+        };
+        let request = builder
+            .try_clone()
+            .ok_or_else(|| ProviderError::new(ProviderErrorCategory::Internal))?
+            .build()
+            .map_err(|_| ProviderError::new(ProviderErrorCategory::Internal))?;
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        let headers = signer
+            .sign(
+                request.method().as_str(),
+                request.url(),
+                content_type,
+                &bytes,
+            )
+            .await?;
+        let mut builder = builder.body(bytes);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        Ok(builder)
     }
 
     fn chat_request(
@@ -263,8 +344,8 @@ impl InferenceProviderAdapter for OpenAiCompatibleAdapter {
             body.model = None;
         }
         let response = self
-            .chat_request(false, &context)?
-            .json(&body)
+            .with_json(self.chat_request(false, &context)?, &body)
+            .await?
             .send()
             .await
             .map_err(request_error)?;
@@ -294,8 +375,8 @@ impl InferenceProviderAdapter for OpenAiCompatibleAdapter {
             body.model = None;
         }
         let response = self
-            .chat_request(true, &context)?
-            .json(&body)
+            .with_json(self.chat_request(true, &context)?, &body)
+            .await?
             .send()
             .await
             .map_err(request_error)?;
@@ -308,7 +389,12 @@ impl InferenceProviderAdapter for OpenAiCompatibleAdapter {
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
         let bytes = response.bytes_stream();
-        let stream = openai_compatible_sse_stream(bytes, request_id, self.max_response_bytes);
+        let stream = openai_compatible_sse_stream(
+            bytes,
+            request_id,
+            self.max_response_bytes,
+            self.ends_without_done,
+        );
         Ok(ValidatingChatEventStream::new(stream))
     }
 
@@ -322,8 +408,8 @@ impl InferenceProviderAdapter for OpenAiCompatibleAdapter {
             "input": request.input,
         });
         let response = self
-            .request("embeddings", &context)?
-            .json(&body)
+            .with_json(self.request("embeddings", &context)?, &body)
+            .await?
             .send()
             .await
             .map_err(request_error)?;
@@ -344,7 +430,12 @@ impl InferenceProviderAdapter for OpenAiCompatibleAdapter {
 
     /// `GET models` returns every model in one page.
     async fn list_models(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
-        let response = self.get("models")?.send().await.map_err(request_error)?;
+        let response = self
+            .signed(self.get("models")?, Vec::new())
+            .await?
+            .send()
+            .await
+            .map_err(request_error)?;
         if !response.status().is_success() {
             return Err(self.response_error(response).await);
         }
@@ -706,6 +797,7 @@ fn openai_compatible_sse_stream<S>(
     bytes: S,
     request_id: Option<String>,
     max_bytes: usize,
+    ends_without_done: bool,
 ) -> impl Stream<Item = Result<ChatStreamEvent, ProviderError>> + Send + 'static
 where
     S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
@@ -740,6 +832,11 @@ where
         }
         if !pending.is_empty() { yield Err(sse_error(protocol_error(), error_request_id.as_deref())); return; }
         if !data_lines.is_empty() { let data = data_lines.join("\n"); for event in process_sse_data(&data, &mut state) { match event { Ok(event) => yield Ok(event), Err(error) => { yield Err(sse_error(error, error_request_id.as_deref())); return; } } } }
+        if !state.done && ends_without_done && state.usage.is_some() {
+            // The end of the body stands for `[DONE]`, which checks that
+            // every choice finished.
+            for event in process_sse_data("[DONE]", &mut state) { match event { Ok(event) => yield Ok(event), Err(error) => { yield Err(sse_error(error, error_request_id.as_deref())); return; } } }
+        }
         if !state.done { yield Err(sse_error(protocol_error(), error_request_id.as_deref())); }
     }
 }
@@ -1198,6 +1295,64 @@ mod tests {
         assert!(wire.to_ascii_lowercase().contains("x-tenant-id: tenant-1"));
     }
 
+    /// Signs with a header holding the digest of what it was given.
+    #[derive(Debug)]
+    struct DigestSigner;
+
+    #[async_trait]
+    impl RequestSigner for DigestSigner {
+        async fn sign(
+            &self,
+            method: &str,
+            url: &Url,
+            content_type: Option<&str>,
+            body: &[u8],
+        ) -> Result<Vec<(header::HeaderName, header::HeaderValue)>, ProviderError> {
+            let signed = format!(
+                "{method} {} {} {}",
+                url.path(),
+                content_type.unwrap_or("-"),
+                crate::aws::sha256_hex(body)
+            );
+            Ok(vec![(
+                header::HeaderName::from_static("x-test-signature"),
+                header::HeaderValue::from_str(&signed).unwrap(),
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signer_signs_the_exact_body_sent() {
+        let body = r#"{"id":"id","model":"compat-test","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (adapter, receiver) = make_adapter_with_config(
+            TcpListener::bind("127.0.0.1:0").expect("listener"),
+            response,
+            |mut config| {
+                config.api_key = None;
+                config
+            },
+        );
+        let adapter = adapter.with_signer(std::sync::Arc::new(DigestSigner));
+        adapter.chat(context(), request()).await.expect("chat");
+        let wire = receiver.recv().expect("wire request");
+        let (head, sent) = wire.split_once("\r\n\r\n").expect("head and body");
+        let expected = format!(
+            "x-test-signature: POST /v1/chat/completions application/json {}",
+            crate::aws::sha256_hex(sent.as_bytes())
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&expected.to_ascii_lowercase()),
+            "{head}"
+        );
+        assert!(!head.to_ascii_lowercase().contains("authorization: bearer"));
+    }
+
     #[tokio::test]
     async fn chat_sends_stream_options_only_when_configured() {
         let body = concat!(
@@ -1259,6 +1414,47 @@ mod tests {
             events[4],
             Ok(ChatStreamEvent::ResponseCompleted(_))
         ));
+    }
+
+    /// The events of `body` read as a stream that may end without `[DONE]`.
+    async fn ended_without_done(body: &'static str) -> Vec<Result<ChatStreamEvent, ProviderError>> {
+        let bytes = futures::stream::iter([Ok(bytes::Bytes::from_static(body.as_bytes()))]);
+        openai_compatible_sse_stream(bytes, None, 1024 * 1024, true)
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_stream_may_end_without_done_once_complete() {
+        // As Bedrock's Mantle endpoint ends one.
+        let events = ended_without_done(concat!(
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ready\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":2,\"total_tokens\":17}}\n\n",
+        ))
+        .await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(Ok(ChatStreamEvent::ResponseCompleted(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stream_ending_without_done_or_usage_is_cut_short() {
+        // Every choice finished, but the final usage never came.
+        let events = ended_without_done(
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ready\"},\"finish_reason\":\"stop\"}]}\n\n"
+        )
+        .await;
+        assert!(matches!(events.last(), Some(Err(_))), "{events:?}");
+        // Usage came, but a choice never finished.
+        let events = ended_without_done(concat!(
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"rea\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":1,\"total_tokens\":16}}\n\n",
+        ))
+        .await;
+        assert!(matches!(events.last(), Some(Err(_))), "{events:?}");
     }
 
     #[tokio::test]

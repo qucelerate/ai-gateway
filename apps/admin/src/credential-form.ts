@@ -80,7 +80,8 @@ const googleServiceAccount: CredentialMode = {
 
 export function credentialModes(family: ProviderFamily): CredentialMode[] {
   switch (family) {
-    case 'bedrock': return [awsRole, awsKeys];
+    case 'bedrock':
+    case 'bedrock-mantle': return [awsRole, awsKeys];
     case 'azure-openai':
     case 'azure-ai-foundry': return [entra, apiKey];
     case 'gemini': return [googleServiceAccount, apiKey];

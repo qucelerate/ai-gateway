@@ -404,7 +404,22 @@ pub fn parse_aws_offer(
         serde_json::from_slice(body).map_err(|_| ObservationError::InvalidField)?;
     for (sku, product) in document.products {
         let attribute = |name: &str| product.attributes.get(name).and_then(Value::as_str);
-        let dimension = match attribute("inferenceType").map(str::to_lowercase).as_deref() {
+        // Some Mantle products name the dimension only in `tokenType`
+        // (`input_tokens_mantle`, `Cache Read Input Tokens`).
+        let inference_type = attribute("inferenceType").or_else(|| {
+            (offer == AwsOffer::Bedrock)
+                .then(|| attribute("tokenType"))
+                .flatten()
+                .and_then(
+                    |token_type| match token_type.to_ascii_lowercase().as_str() {
+                        "input_tokens_mantle" => Some("Input tokens"),
+                        "output_tokens_mantle" => Some("Output tokens"),
+                        "cache read input tokens" => Some("Prompt cache read input tokens"),
+                        _ => None,
+                    },
+                )
+        });
+        let dimension = match inference_type.map(str::to_lowercase).as_deref() {
             Some("input tokens") => PriceDimension::Input,
             Some("output tokens") => PriceDimension::Output,
             Some("prompt cache read input tokens") => PriceDimension::CachedInput,
@@ -421,7 +436,7 @@ pub fn parse_aws_offer(
         };
         if !matches!(
             attribute("service_tier"),
-            None | Some("standard") | Some("batch")
+            None | Some("standard") | Some("global-standard") | Some("batch")
         ) {
             continue;
         }
@@ -491,6 +506,7 @@ pub fn parse_aws_offer(
 const AWS_DIMENSIONS: &[&[&str]] = &[
     &["cache", "read", "input", "token", "count"],
     &["cache", "read", "input", "tokens"],
+    &["cache", "read", "tokens"],
     &["input", "tokens"],
     &["output", "tokens"],
     &["cache", "read", "input"],
@@ -560,7 +576,8 @@ pub const AWS_CROSS_REGION_GLOBAL_SUFFIX: &str = "-cross-region-global";
 /// and digits only and lowercased, the item equals the model's identifier
 /// (without the vendor, or its `-v1:0` version), or its listing name, with
 /// the vendor's name or a trailing `Instruct` on either side as the only
-/// difference. An item spelled exactly as the listing names the model wins;
+/// difference; failing that, an item with the listing name's words in
+/// another order (`TitanEmbeddingV2-Text`). An item spelled exactly as the listing names the model wins;
 /// otherwise only a match to exactly one item counts: an ambiguous one is no
 /// match, and nothing else is guessed.
 #[derive(Clone, Debug, Default)]
@@ -579,6 +596,7 @@ impl PriceListNames {
             .filter(|item| {
                 !item.contains(" · ")
                     && !item.ends_with(AWS_MANTLE_STANDARD_SUFFIX)
+                    && !item.ends_with(AWS_MANTLE_GLOBAL_STANDARD_SUFFIX)
                     && !item.ends_with("-latency-optimized")
                     && !item.ends_with(AWS_CROSS_REGION_GLOBAL_SUFFIX)
             })
@@ -643,7 +661,9 @@ impl PriceListNames {
                 .any(|candidate| keys.iter().any(|key| key == candidate))
         });
         let Some(first) = found.next() else {
-            return self.mantle_item(model);
+            return name
+                .and_then(|name| self.same_words_item(name))
+                .or_else(|| self.mantle_item(model));
         };
         // Several spellings of one name are one item only if they are the same.
         found
@@ -663,9 +683,29 @@ impl PriceListNames {
             .find_map(|item| self.items.get(&item).map(String::as_str))
     }
 
+    /// The one standard-tier item whose words are the listing name's, in
+    /// any order and case, a plural as its singular: `Titan Text Embeddings
+    /// V2` is `TitanEmbeddingV2-Text`. `None` when none or several are.
+    fn same_words_item(&self, name: &str) -> Option<&str> {
+        let wanted = words(name);
+        if wanted.len() < 2 {
+            return None;
+        }
+        let mut found = self
+            .base
+            .iter()
+            .map(|(_, item)| item.as_str())
+            .filter(|item| words(item) == wanted);
+        let first = found.next()?;
+        found.all(|item| item == first).then_some(first)
+    }
+
     /// The global cross-region item of standard-tier `item`, in whichever
     /// spelling the price list uses for it.
     pub fn global_item(&self, item: &str) -> String {
+        if let Some(model) = item.strip_suffix(AWS_MANTLE_STANDARD_SUFFIX) {
+            return format!("{model}{AWS_MANTLE_GLOBAL_STANDARD_SUFFIX}");
+        }
         let cross_region = format!("{item}{AWS_CROSS_REGION_GLOBAL_SUFFIX}");
         if self.items.contains(&cross_region) {
             cross_region
@@ -678,6 +718,40 @@ impl PriceListNames {
 /// The price list's item for a model's standard tier at Bedrock's
 /// OpenAI-compatible (Mantle) endpoint.
 pub const AWS_MANTLE_STANDARD_SUFFIX: &str = "-mantle-standard";
+
+/// The same at Mantle's global cross-region tier
+/// (`xai.grok-4.6-mantle-global-standard`).
+pub const AWS_MANTLE_GLOBAL_STANDARD_SUFFIX: &str = "-mantle-global-standard";
+
+/// A name's words, lowercased and sorted, split at separators and where a
+/// capital follows a lowercase letter (`TitanEmbeddingV2-Text` is `titan`,
+/// `embedding`, `v2`, `text`), each plural (`embeddings`) as its singular.
+fn words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut previous: Option<char> = None;
+    for c in name.chars() {
+        let split = !c.is_ascii_alphanumeric()
+            || (c.is_ascii_uppercase() && previous.is_some_and(|p| p.is_ascii_lowercase()));
+        if split && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        if c.is_ascii_alphanumeric() {
+            current.push(c.to_ascii_lowercase());
+        }
+        previous = Some(c);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    for word in &mut words {
+        if word.len() > 4 && word.ends_with('s') && !word.ends_with("ss") {
+            word.pop();
+        }
+    }
+    words.sort();
+    words
+}
 
 /// `2.0` written as `2`, as a listing name does: `Nova2.0Lite` is
 /// `Nova2Lite`. Other decimals are kept.
@@ -1021,6 +1095,46 @@ mod tests {
             names.global_item("Nova2.0Lite"),
             "Nova2.0Lite-cross-region-global"
         );
+        assert_eq!(
+            names.global_item("xai.grok-4.6-mantle-standard"),
+            "xai.grok-4.6-mantle-global-standard"
+        );
+    }
+
+    #[test]
+    fn a_listing_name_matches_its_words_in_any_order() {
+        let names = PriceListNames::new(
+            [
+                "TitanEmbeddingV2-Text",
+                "TitanEmbeddingV2-Image",
+                "Titan Text Express",
+                "Embed Text Turbo",
+                "Turbo-TextEmbed",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            names.standard_item(
+                "amazon.titan-embed-text-v2:0",
+                Some("Titan Text Embeddings V2")
+            ),
+            Some("TitanEmbeddingV2-Text")
+        );
+        // Words are compared whole: no item has exactly these.
+        assert_eq!(
+            names.standard_item("amazon.titan-embed-v2:0", Some("Titan Embeddings V2")),
+            None
+        );
+        // Two items with the same words are ambiguous.
+        assert_eq!(
+            names.standard_item("acme.turbo", Some("Text Embed Turbo")),
+            None
+        );
+        assert_eq!(
+            words("TitanEmbeddingV2-Text"),
+            ["embedding", "text", "titan", "v2"]
+        );
+        assert_eq!(words("Glass Class"), ["class", "glass"]);
     }
 
     #[test]
@@ -1267,7 +1381,7 @@ mod tests {
                 "Input tokens",
                 serde_json::json!({ "feature": "Provisioned Throughput" }),
             ),
-            ("H", "USE1-NovaPro-image", "Image", none),
+            ("H", "USE1-NovaPro-image", "Image", none.clone()),
         ];
         let mut document = serde_json::json!({ "products": {}, "terms": { "OnDemand": {} } });
         for (sku, usage_type, inference, extra) in products {
@@ -1302,6 +1416,98 @@ mod tests {
             "0.8"
         );
         assert_eq!(set.source_version.as_deref(), Some("2025-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn mantle_products_may_name_their_dimension_only_by_token_type() {
+        let mut document = serde_json::json!({ "products": {}, "terms": { "OnDemand": {} } });
+        for (sku, usage_type, token_type, tier) in [
+            (
+                "A",
+                "USE1-xai.grok-4.6-mantle-input-tokens-standard",
+                "input_tokens_mantle",
+                "standard",
+            ),
+            (
+                "B",
+                "USE1-xai.grok-4.6-mantle-output-tokens-standard",
+                "output_tokens_mantle",
+                "standard",
+            ),
+            (
+                "C",
+                "USE1-xai.grok-4.6-mantle-cache-read-tokens-standard",
+                "Cache Read Input Tokens",
+                "standard",
+            ),
+            (
+                "D",
+                "USE1-xai.grok-4.6-mantle-input-tokens-global-standard",
+                "input_tokens_mantle",
+                "global-standard",
+            ),
+            (
+                "E",
+                "USE1-xai.grok-4.6-mantle-output-tokens-global-standard",
+                "output_tokens_mantle",
+                "global-standard",
+            ),
+            // Flex and priority tiers are not billed.
+            (
+                "F",
+                "USE1-xai.grok-4.6-mantle-input-tokens-flex",
+                "input_tokens_mantle",
+                "flex",
+            ),
+            (
+                "G",
+                "USE1-xai.grok-4.6-mantle-input-tokens-global-priority",
+                "input_tokens_mantle",
+                "global-priority",
+            ),
+        ] {
+            let (mut product, term) = aws_product(
+                sku,
+                usage_type,
+                "",
+                serde_json::json!({
+                    "tokenType": token_type, "service_tier": tier,
+                }),
+            );
+            product["attributes"]
+                .as_object_mut()
+                .unwrap()
+                .remove("inferenceType");
+            document["products"][sku] = product;
+            document["terms"]["OnDemand"][sku] = term;
+        }
+        let mut collector = PriceCollector::default();
+        parse_aws_offer(
+            document.to_string().as_bytes(),
+            AwsOffer::Bedrock,
+            &mut collector,
+        )
+        .unwrap();
+        let set = collector.finish(None).unwrap();
+        let items: Vec<(&str, bool, bool, bool)> = set
+            .observations
+            .iter()
+            .map(|o| {
+                (
+                    o.item.as_str(),
+                    o.prices.input.is_some(),
+                    o.prices.output.is_some(),
+                    o.prices.cached_input.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("xai.grok-4.6-mantle-global-standard", true, true, false),
+                ("xai.grok-4.6-mantle-standard", true, true, true),
+            ]
+        );
     }
 
     #[test]

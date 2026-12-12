@@ -24,8 +24,10 @@ use gateway::{
     CatalogManifest, CatalogStore, OrganizationId, UserAccountId,
     domain::{
         auth::AuthCrypto,
+        auto_offer::{ListedModel, Pricing, listed_price},
         catalog::ProviderFamily,
         discovery::DiscoveredModel,
+        discovery::ModelAvailability,
         identity::MembershipRole,
         inference::{
             ChatRequest, ChatResponse, EmbeddingRequest, EmbeddingResponse, InferenceContext,
@@ -33,6 +35,7 @@ use gateway::{
         },
         keys::ApiKeyPepper,
         pricing::{ComparisonStatus, MatchedBy},
+        public_prices::PriceListNames,
     },
     jobs::discovery::{DiscoveryRunner, ProviderAccounts},
     persistence::{
@@ -441,6 +444,71 @@ fn uri(org: OrganizationId, path: &str) -> String {
 /// (Amazon's by usage type, partners' by the name Bedrock lists them
 /// under), and an operator price sheet that names models. Sources are
 /// gateway-wide, so each test seeds its own snapshot.
+#[tokio::test]
+async fn a_mantle_deployment_is_priced_from_the_stored_bedrock_price_list() {
+    let Some(database_url) = test_database_url() else {
+        return;
+    };
+    let _guard = database_guard();
+    let harness = Harness::new(&database_url).await;
+    let (org, _) = harness.org_with_release("auto-offer-mantle").await;
+    seed_prices(&harness.pool, "0.8").await;
+    const QWEN: &str = "qwen.qwen3-next-80b-a3b-instruct";
+    let item = format!("{QWEN}-mantle-standard");
+    sqlx::query(
+        "INSERT INTO gateway.price_observation
+             (snapshot_id, ordinal, item, model, region, currency, per_tokens, input, output)
+         SELECT current_snapshot_id, 99, $1, NULL, 'us-east-1', 'USD', 1000000, 0.15, 1.2
+         FROM gateway.price_source WHERE source = 'aws-price-list:bedrock'",
+    )
+    .bind(&item)
+    .execute(&harness.pool)
+    .await
+    .unwrap();
+    // Read as automatic offers read it, for the Mantle family: Bedrock's
+    // sources, which must be usable for a Mantle deployment (#618).
+    let mut conn = harness.pool.acquire().await.unwrap();
+    let (sources, mappings) = PriceSyncStore::published(
+        &mut conn,
+        org,
+        ProviderFamily::BedrockMantle,
+        &[QWEN],
+        &[],
+        &[("aws-price-list:bedrock", item.as_str())],
+    )
+    .await
+    .unwrap();
+    assert!(!sources.is_empty());
+    let listed = [ListedModel {
+        model: QWEN.into(),
+        display_name: None,
+        operations: None,
+        availability: ModelAvailability::Listed,
+        missing: false,
+        blocked: None,
+        unchecked: false,
+    }];
+    let names = PriceListNames::new([item.clone()]);
+    let pricing = Pricing {
+        family: ProviderFamily::BedrockMantle,
+        listed: &listed,
+        sources: &sources,
+        mappings: &mappings,
+        price_list: &names,
+    };
+    let price = listed_price(
+        &pricing,
+        &format!("mantle-x-{QWEN}"),
+        QWEN,
+        Some("us-east-1"),
+    )
+    .expect("priced from the stored Bedrock price list");
+    assert_eq!(price.item, item);
+    assert_eq!((price.input, price.output), (15, 120));
+    // No cached input price is seeded, so input's stands in: an estimate.
+    assert!(price.cached_input_assumed && !price.exact);
+}
+
 async fn seed_prices(pool: &PgPool, nova_input: &str) {
     for (source, kind) in [
         ("aws-price-list:bedrock", "aws-price-list"),

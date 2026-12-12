@@ -27,6 +27,11 @@
 //!   `amazon.titan-embed-text-v2:0,cohere.embed-v4:0`) and the gateway's own
 //!   AWS credentials as above.
 //!
+//! - Bedrock Mantle (#618): `GATEWAY_LIVE_AWS_REGION`,
+//!   `GATEWAY_LIVE_AWS_MANTLE_MODEL` (for example
+//!   `qwen.qwen3-next-80b-a3b-instruct`) and the gateway's own AWS
+//!   credentials as above.
+//!
 //! Prompts are a fixed test string; nothing tenant-related is logged.
 
 use std::time::Duration;
@@ -134,6 +139,7 @@ async fn live_aws_assumes_the_organization_role_and_no_other() {
         sts_endpoint: None,
         s3_base_url: None,
         polly_base_url: None,
+        mantle_base_url: None,
         transcribe_base_url: None,
         request_timeout: Duration::from_secs(60),
         connect_timeout: Duration::from_secs(10),
@@ -191,6 +197,7 @@ async fn live_aws_embeds_with_each_embedding_schema() {
         sts_endpoint: None,
         s3_base_url: None,
         polly_base_url: None,
+        mantle_base_url: None,
         transcribe_base_url: None,
         request_timeout: Duration::from_secs(60),
         connect_timeout: Duration::from_secs(10),
@@ -473,4 +480,54 @@ async fn live_google_embeds_on_agent_platform() {
     // Exact when Google reports token counts, which is what settles it.
     eprintln!("input tokens: {:?} ({:?})", input.value(), usage.quality());
     assert_ne!(usage.quality(), UsageQuality::Unknown);
+}
+
+#[tokio::test]
+async fn live_aws_mantle_lists_chats_and_streams() {
+    use futures::StreamExt;
+    let (Some(region), Some(model), Some(id), Some(key)) = (
+        var("GATEWAY_LIVE_AWS_REGION"),
+        var("GATEWAY_LIVE_AWS_MANTLE_MODEL"),
+        var("AWS_ACCESS_KEY_ID"),
+        var("AWS_SECRET_ACCESS_KEY"),
+    ) else {
+        return;
+    };
+    let template = ProviderTemplate::BedrockMantle(BedrockConfig {
+        base_url: format!("https://bedrock-runtime.{region}.amazonaws.com"),
+        control_base_url: format!("https://bedrock.{region}.amazonaws.com"),
+        region,
+        credentials: AwsCredentialSource::fixed(crate::aws::AwsCredentials {
+            access_key_id: id,
+            secret_access_key: zeroize::Zeroizing::new(key),
+            session_token: std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .map(zeroize::Zeroizing::new),
+        }),
+        sts_endpoint: None,
+        s3_base_url: None,
+        polly_base_url: None,
+        mantle_base_url: None,
+        transcribe_base_url: None,
+        request_timeout: Duration::from_secs(60),
+        connect_timeout: Duration::from_secs(10),
+        max_response_bytes: 1024 * 1024,
+    });
+    let adapter = template.adapter().unwrap();
+    let listed = adapter.list_models().await.unwrap();
+    assert!(
+        listed.iter().any(|listed| listed.model == model),
+        "{model} is not listed"
+    );
+    chat(&template, &model).await;
+    let mut events = adapter
+        .chat_stream(context(&model), request())
+        .await
+        .unwrap();
+    let mut count = 0;
+    while let Some(event) = events.next().await {
+        event.unwrap();
+        count += 1;
+    }
+    assert!(count > 1, "a stream of {count} events");
 }

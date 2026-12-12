@@ -17,6 +17,28 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.19] - 2026-12-12
+
+### Added
+
+- Amazon Bedrock's OpenAI-compatible endpoint (Mantle) as a provider
+  family, `bedrock-mantle` (D-055), for models Bedrock serves only there.
+  It uses the same AWS role or keys as Bedrock, with two more permissions
+  (`bedrock-mantle:ListModels`, `bedrock-mantle:CreateInference`); models
+  are discovered and priced from AWS's Mantle prices. Connecting AWS in
+  the console offers it as an optional step. `BEDROCK_MANTLE_BASE_URL`
+  overrides the endpoint.
+
+### Fixed
+
+- More Bedrock models still asked for a price: `global.` inference profiles
+  of models AWS gives no separate global price (`global.amazon.ergo-1.0`,
+  GPT-5.4 and 5.5, Embed v4) now take the standard price, marked
+  `conservative`; `amazon.titan-embed-text-v2:0` matches the price list's
+  `TitanEmbeddingV2-Text`; and Grok 4.6, whose prices AWS publishes in
+  another shape, is priced. Models AWS publishes no per-token price for
+  (image models, and new models not yet priced) still need one entered.
+
 ## [2026.12.18] - 2026-12-12
 
 ### Fixed
@@ -873,7 +895,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...main
+[2026.12.19]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...v2026.12.19
 [2026.12.18]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...v2026.12.18
 [2026.12.17]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.16...v2026.12.17
 [2026.12.16]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.15...v2026.12.16

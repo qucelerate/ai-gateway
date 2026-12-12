@@ -48,6 +48,7 @@ catalog_enum! {
         Anthropic => "anthropic",
         Gemini => "gemini",
         Bedrock => "bedrock",
+        BedrockMantle => "bedrock-mantle",
         AzureOpenAi => "azure-openai",
         AzureAiFoundry => "azure-ai-foundry",
         OpenAiCompatible => "openai-compatible",
@@ -163,6 +164,16 @@ impl ProviderFamily {
         }
     }
 
+    /// The family whose price sources price this one's models: Bedrock's
+    /// Mantle endpoint (#618) is priced by the AWS Price List's Bedrock
+    /// offer, as `{model}-mantle-standard`.
+    pub fn price_family(self) -> Self {
+        match self {
+            Self::BedrockMantle => Self::Bedrock,
+            other => other,
+        }
+    }
+
     /// Whether the family's adapter runs provider batch jobs.
     pub fn supports_batch(self) -> bool {
         matches!(
@@ -202,7 +213,8 @@ impl ProviderFamily {
             | Self::Gemini
             | Self::AzureOpenAi
             | Self::AzureAiFoundry
-            | Self::OpenAiCompatible => false,
+            | Self::OpenAiCompatible
+            | Self::BedrockMantle => false,
         }
     }
 }

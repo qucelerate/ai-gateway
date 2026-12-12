@@ -31,7 +31,7 @@ export async function provisionAwsTenant(page: Page, owner: Owner, accountName =
   await test.step('verify the connection', async () => {
     await expect(page.getByText(externalId, { exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Launch in AWS CloudFormation' })).toHaveAttribute('href', new RegExp(`param_ExternalId=${externalId}`));
-    await page.getByRole('button', { name: 'Verify connection' }).click();
+    await page.getByRole('button', { name: 'Verify connection' }).first().click();
     await expect(page.getByRole('status').filter({ hasText: 'Connected.' })).toBeVisible();
     // The gateway assumed the tenant's role, for this organization only.
     const sts = (await fakeRequests()).filter(item => item.path === '/sts/');

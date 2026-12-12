@@ -452,7 +452,7 @@ export type ReconciliationStatus = 'open' | 'resolved' | 'all';
 
 // Catalog (openapi/admin-catalog-v1.json). Prices are money units per token:
 // 10⁻⁶ of the currency's smallest unit.
-export type ProviderFamily = 'openai' | 'anthropic' | 'gemini' | 'bedrock' | 'azure-openai' | 'azure-ai-foundry' | 'openai-compatible';
+export type ProviderFamily = 'openai' | 'anthropic' | 'gemini' | 'bedrock' | 'bedrock-mantle' | 'azure-openai' | 'azure-ai-foundry' | 'openai-compatible';
 export type CatalogOperation = 'chat' | 'chat_stream' | 'embeddings' | 'chat_batch' | 'embeddings_batch' | 'image_generation' | 'transcription' | 'speech' | 'realtime';
 /** A realtime capability's session limits (D-039): the longest a session
  * lasts and the most input one response reads. */

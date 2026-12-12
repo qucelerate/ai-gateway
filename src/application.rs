@@ -1787,6 +1787,8 @@ fn tenant_templates(config: &AppConfig) -> Vec<ProviderTemplate> {
         )
         // Tenants' roles, assumed with the gateway's own AWS identity.
         .chain(config.bedrock.clone().map(ProviderTemplate::Bedrock))
+        // The same roles, at Bedrock's OpenAI-compatible endpoint (#618).
+        .chain(config.bedrock.clone().map(ProviderTemplate::BedrockMantle))
         .collect()
 }
 

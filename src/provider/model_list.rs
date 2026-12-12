@@ -386,6 +386,7 @@ mod tests {
             sts_endpoint: None,
             s3_base_url: None,
             polly_base_url: None,
+            mantle_base_url: None,
             transcribe_base_url: None,
             request_timeout: TIMEOUT,
             connect_timeout: TIMEOUT,

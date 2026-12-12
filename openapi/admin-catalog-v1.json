@@ -4859,6 +4859,7 @@
           "anthropic",
           "gemini",
           "bedrock",
+          "bedrock-mantle",
           "azure-openai",
           "azure-ai-foundry",
           "openai-compatible"

@@ -187,6 +187,24 @@ describe('connect a cloud', () => {
     expect(button('Save for')).toBeUndefined();
   });
 
+  it('verifies Bedrock’s OpenAI-compatible endpoint as a second account with the same role', async () => {
+    await render();
+    act(() => button('Amazon Web Services').click());
+    setInput('aws-account', '123456789012');
+    await submit(setInput('aws-region', 'us-east-2'));
+    expect(container.textContent).toContain('Also add Bedrock’s OpenAI-compatible models (optional)');
+    const verify = Array.from(container.querySelectorAll('button')).filter(node => node.textContent?.startsWith('Verify connection'));
+    expect(verify).toHaveLength(2);
+    act(() => verify[1].click());
+    await settle();
+    expect(verifyBodies()).toEqual([{
+      // The account's key, as the step names it.
+      adapter_instance_key: ['bedrock-mantle', '123456789012'].join('-'),
+      family: 'bedrock-mantle',
+      credential: { role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway' },
+    }]);
+  });
+
   it('lets the role accept model agreements only when asked', async () => {
     await render();
     act(() => button('Amazon Web Services').click());

@@ -38,7 +38,9 @@ use super::{
         ObservedPrice, PriceDimension, PriceMappingRow, SourceObservations, minor_exponent,
         money_units_per_token, published_for,
     },
-    public_prices::{AWS_LONG_CONTEXT_SUFFIX, AWS_PRICE_LIST_SOURCE, PriceListNames},
+    public_prices::{
+        AWS_LONG_CONTEXT_SUFFIX, AWS_MANTLE_STANDARD_SUFFIX, AWS_PRICE_LIST_SOURCE, PriceListNames,
+    },
 };
 
 /// The organization has no active release.
@@ -698,11 +700,40 @@ pub fn price_list_items(
     model: &str,
     names: &PriceListNames,
 ) -> Option<(String, String)> {
+    price_list_match(family, listed, model, names)
+        .map(|(item, long_context, _)| (item, long_context))
+}
+
+/// [`price_list_items`], and whether the item only stands in for one the
+/// price list lacks: a global profile's standard-tier price where AWS
+/// publishes no global one. A global price is at most the regional one, so
+/// the standard price is an upper bound.
+fn price_list_match(
+    family: ProviderFamily,
+    listed: &[ListedModel],
+    model: &str,
+    names: &PriceListNames,
+) -> Option<(String, String, bool)> {
     // An account's own resource (an application profile, provisioned
     // throughput, ...) is named by its ARN, and by whatever name the tenant
     // gave it: that name says nothing about what it calls.
-    if family != ProviderFamily::Bedrock || model.starts_with("arn:") {
+    if model.starts_with("arn:") {
         return None;
+    }
+    match family {
+        ProviderFamily::Bedrock => {}
+        // Mantle's own price, exactly as the price list names it (#618).
+        ProviderFamily::BedrockMantle => {
+            let item = format!("{model}{AWS_MANTLE_STANDARD_SUFFIX}");
+            return names.contains(&item).then(|| {
+                (
+                    item.clone(),
+                    format!("{item}{AWS_LONG_CONTEXT_SUFFIX}"),
+                    false,
+                )
+            });
+        }
+        _ => return None,
     }
     let listed_as = |id: &str| listed.iter().find(|m| m.model == id);
     let (foundation, global) = match model.split_once('.') {
@@ -712,13 +743,16 @@ pub fn price_list_items(
         _ => (listed_as(model)?, false),
     };
     let standard = names.standard_item(&foundation.model, foundation.display_name.as_deref())?;
-    let item = if global {
-        names.global_item(standard)
-    } else {
-        standard.to_owned()
+    let global_item = global.then(|| names.global_item(standard));
+    let stands_in = global_item
+        .as_ref()
+        .is_some_and(|item| !names.contains(item));
+    let item = match global_item {
+        Some(item) if !stands_in => item,
+        _ => standard.to_owned(),
     };
     let long_context = format!("{item}{AWS_LONG_CONTEXT_SUFFIX}");
-    Some((item, long_context))
+    Some((item, long_context, stands_in))
 }
 
 /// The price a source states for the deployment: a mapped item first, at
@@ -818,7 +852,7 @@ fn priced_from(
     let mut sources: Vec<&SourceObservations> = input
         .sources
         .iter()
-        .filter(|source| source.family == input.family)
+        .filter(|source| source.family == input.family.price_family())
         .collect();
     sources.sort_by(|a, b| a.source.cmp(&b.source));
     let mapping_for = |source: &SourceObservations| {
@@ -844,8 +878,8 @@ fn priced_from(
             .find_map(|observed| per_token(input.family, &source.source, observed, embeddings_only))
     };
     let by_name = || {
-        let (standard, long_context) =
-            price_list_items(input.family, input.listed, model, input.price_list)?;
+        let (standard, long_context, stands_in) =
+            price_list_match(input.family, input.listed, model, input.price_list)?;
         let source = sources.iter().find(|source| {
             source.source == AWS_PRICE_LIST_SOURCE && mapping_for(source).is_none()
         })?;
@@ -857,10 +891,12 @@ fn priced_from(
         };
         let price = priced(source, Some(&item(standard)))?;
         // A flat price must cover the long-context tier too.
-        Some(match priced(source, Some(&item(long_context))) {
+        let mut price = match priced(source, Some(&item(long_context))) {
             Some(long_context) => price.at_least(&long_context),
             None => price,
-        })
+        };
+        price.exact &= !stands_in;
+        Some(price)
     };
     mapped
         .chain(by_model)
@@ -960,9 +996,15 @@ fn per_token(
             && cached_exact
             && reasoning_exact
             && other_exact
-            && !observed
-                .item
-                .ends_with(crate::domain::public_prices::AWS_MANTLE_STANDARD_SUFFIX),
+            // A Mantle price stands in for Converse's: an estimate, unless
+            // this is the Mantle endpoint itself (#618).
+            && (family == ProviderFamily::BedrockMantle
+                || ![
+                    crate::domain::public_prices::AWS_MANTLE_STANDARD_SUFFIX,
+                    crate::domain::public_prices::AWS_MANTLE_GLOBAL_STANDARD_SUFFIX,
+                ]
+                .iter()
+                .any(|suffix| observed.item.ends_with(suffix))),
     })
 }
 
@@ -1245,6 +1287,92 @@ mod tests {
         let standard = price("anthropic.claude-sonnet-4-6");
         assert_eq!(standard.item, "Claude Sonnet 4.6");
         assert!(standard.exact, "the same amounts, published for this API");
+    }
+
+    #[test]
+    fn a_global_profile_without_a_global_price_takes_the_standard_one_as_an_estimate() {
+        let listed = [
+            named("openai.gpt-5.4", "GPT-5.4"),
+            named("xai.grok-4.6", "Grok 4.6"),
+            named("amazon.ergo-1.0", "Ergo 1.0"),
+        ];
+        let at = |item: &str, input: &str| ObservedPrice {
+            prices: DimensionPrices {
+                cached_input: PriceAmount::parse("0.25"),
+                ..observed(item, None, None, input, "10").prices
+            },
+            ..observed(item, None, Some("us-east-1"), input, "10")
+        };
+        let sources = sources(vec![
+            at("OpenAI GPT-5.4", "2.5"),
+            at("xai.grok-4.6-mantle-standard", "2.2"),
+            at("xai.grok-4.6-mantle-global-standard", "2"),
+            at("amazon.ergo-1.0-mantle-standard", "1"),
+        ]);
+        let names = names_of(&sources);
+        let pricing = Pricing {
+            family: ProviderFamily::Bedrock,
+            listed: &listed,
+            sources: &sources,
+            mappings: &[],
+            price_list: &names,
+        };
+        let price = |model: &str| {
+            listed_price(&pricing, "bedrock-x", model, Some("us-east-1")).expect("priced")
+        };
+        // No global price is published: the regional one, an upper bound.
+        let gpt = price("global.openai.gpt-5.4");
+        assert_eq!((gpt.item.as_str(), gpt.input), ("OpenAI GPT-5.4", 250));
+        assert!(!gpt.exact);
+        assert!(price("openai.gpt-5.4").exact);
+        // Mantle's global price where it publishes one, else its standard.
+        let grok = price("global.xai.grok-4.6");
+        assert_eq!(
+            (grok.item.as_str(), grok.input),
+            ("xai.grok-4.6-mantle-global-standard", 200)
+        );
+        assert!(!grok.exact, "a Mantle price stands in for Converse's");
+        let ergo = price("global.amazon.ergo-1.0");
+        assert_eq!(ergo.item, "amazon.ergo-1.0-mantle-standard");
+        assert!(!ergo.exact);
+    }
+
+    #[test]
+    fn a_mantle_deployment_takes_its_own_price_exactly() {
+        let listed = [listed("qwen.qwen3-next-80b-a3b-instruct")];
+        let at = |item: &str| ObservedPrice {
+            prices: DimensionPrices {
+                cached_input: PriceAmount::parse("0.15"),
+                ..observed(item, None, None, "0.15", "1.2").prices
+            },
+            ..observed(item, None, Some("us-east-2"), "0.15", "1.2")
+        };
+        let sources = sources(vec![at("qwen.qwen3-next-80b-a3b-instruct-mantle-standard")]);
+        let names = names_of(&sources);
+        let pricing = Pricing {
+            family: ProviderFamily::BedrockMantle,
+            listed: &listed,
+            sources: &sources,
+            mappings: &[],
+            price_list: &names,
+        };
+        let price = listed_price(
+            &pricing,
+            "mantle-x",
+            "qwen.qwen3-next-80b-a3b-instruct",
+            Some("us-east-2"),
+        )
+        .expect("priced");
+        assert_eq!(
+            price.item,
+            "qwen.qwen3-next-80b-a3b-instruct-mantle-standard"
+        );
+        assert!(price.exact, "Mantle's price, for Mantle");
+        // Never another item's: a model the list does not price at Mantle.
+        assert_eq!(
+            price_list_items(ProviderFamily::BedrockMantle, &listed, "qwen.other", &names),
+            None
+        );
     }
 
     #[test]

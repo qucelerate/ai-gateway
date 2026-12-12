@@ -21,14 +21,15 @@ export const env = (name: string, fallback?: string): string => {
 export type Prices = { input: string; output: string; cachedInput: string };
 
 /** Verifies the connection until it is connected, retrying while a new grant
- * propagates. `onAwaiting` runs once if the operator has yet to bind the
+ * propagates (the first step's button: on AWS the optional Mantle step has
+ * its own). `onAwaiting` runs once if the operator has yet to bind the
  * cloud principal. Returns the last result's text. */
 export async function verify(page: Page, onAwaiting?: () => Promise<void> | void): Promise<string> {
   const result = page.getByRole('status').filter({ hasText: /^(Connected|Not connected|Not available|Awaiting)/ });
   let approved = !onAwaiting;
   for (let attempt = 1; ; attempt++) {
-    await page.getByRole('button', { name: 'Verify connection' }).click();
-    await expect(page.getByRole('button', { name: 'Verify connection' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Verify connection' }).first().click();
+    await expect(page.getByRole('button', { name: 'Verify connection' }).first()).toBeEnabled();
     await expect(result).toBeVisible();
     const text = (await result.textContent()) ?? '';
     if (text.startsWith('Awaiting') && !approved) {

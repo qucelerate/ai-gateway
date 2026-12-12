@@ -144,6 +144,10 @@ pub(crate) struct BedrockConfig {
     /// `BEDROCK_POLLY_BASE_URL`: Amazon Polly, instead of the region's
     /// endpoint (for a VPC endpoint), for the connection's speech (D-038).
     pub(crate) polly_base_url: Option<String>,
+    /// `BEDROCK_MANTLE_BASE_URL`: Bedrock's OpenAI-compatible endpoint
+    /// (`.../v1`), instead of the region's (for a VPC endpoint), for
+    /// `bedrock-mantle` connections (#618).
+    pub(crate) mantle_base_url: Option<String>,
     /// `BEDROCK_TRANSCRIBE_BASE_URL`: Amazon Transcribe (`TranscribeAudio`), instead
     /// of the region's endpoint, for the connection's transcription.
     pub(crate) transcribe_base_url: Option<String>,
@@ -165,6 +169,7 @@ impl BedrockConfig {
         self.base_url = format!("https://bedrock-runtime.{region}.amazonaws.com");
         self.control_base_url = format!("https://bedrock.{region}.amazonaws.com");
         self.polly_base_url = None;
+        self.mantle_base_url = None;
         self.transcribe_base_url = None;
         self.region = region.to_owned();
         self
@@ -2882,6 +2887,10 @@ fn bedrock_from_env(
     if let Some(endpoint) = &polly_base_url {
         validate_bedrock_base_url(endpoint)?;
     }
+    let mantle_base_url = set("BEDROCK_MANTLE_BASE_URL");
+    if let Some(endpoint) = &mantle_base_url {
+        validate_bedrock_base_url(endpoint)?;
+    }
     let transcribe_base_url = set("BEDROCK_TRANSCRIBE_BASE_URL");
     if let Some(endpoint) = &transcribe_base_url {
         validate_bedrock_base_url(endpoint)?;
@@ -2922,6 +2931,7 @@ fn bedrock_from_env(
         sts_endpoint,
         s3_base_url: s3_base_url.map(|url| url.trim_end_matches('/').to_owned()),
         polly_base_url: polly_base_url.map(|url| url.trim_end_matches('/').to_owned()),
+        mantle_base_url: mantle_base_url.map(|url| url.trim_end_matches('/').to_owned()),
         transcribe_base_url: transcribe_base_url.map(|url| url.trim_end_matches('/').to_owned()),
         request_timeout: Duration::from_secs(request_timeout),
         connect_timeout: Duration::from_secs(connect_timeout),
