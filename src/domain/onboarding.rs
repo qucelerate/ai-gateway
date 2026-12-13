@@ -1132,7 +1132,7 @@ mod tests {
         // An existing stack is updated to the same template and parameters.
         let update = aws.update_cli.unwrap();
         shell_parses(&update);
-        for part in [
+        for (index, part) in [
             "aws cloudformation update-stack --region us-west-2 --stack-name qucelerate-gateway",
             "--template-url 'https://",
             "aws-bedrock-role-v2.yaml'",
@@ -1141,8 +1141,13 @@ mod tests {
             &format!("'ParameterKey=ExternalId,ParameterValue={external_id}'"),
             "'ParameterKey=AcceptModelAgreements,ParameterValue=false'",
             "wait stack-update-complete",
-        ] {
-            assert!(update.contains(part), "{part}: {update}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The command holds the account ID and external ID, so the
+            // message names the expected part by position only.
+            assert!(update.contains(part), "update command lacks expected part {index}");
         }
         assert!(!update.contains("BatchBucket"));
         shell_parses(&aws.cli);
@@ -1387,12 +1392,18 @@ mod tests {
         assert_eq!(params["param_BatchServiceRoleArn"], role);
         let update = opted.update_cli.unwrap();
         shell_parses(&update);
-        for part in [
+        for (index, part) in [
             "'ParameterKey=AcceptModelAgreements,ParameterValue=true'".to_owned(),
             "'ParameterKey=BatchBucket,ParameterValue=acme-gateway-batches'".to_owned(),
             format!("'ParameterKey=BatchServiceRoleArn,ParameterValue={role}'"),
-        ] {
-            assert!(update.contains(&part), "{part}: {update}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                update.contains(&part),
+                "update command lacks expected part {index}"
+            );
         }
         let policy = opted
             .cli

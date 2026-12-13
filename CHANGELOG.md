@@ -17,6 +17,14 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.21] - 2026-12-13
+
+### Security
+
+- Code scanning alerts 65 and 66 (`rust/cleartext-logging`): the onboarding
+  tests no longer print an AWS update command, which holds the account ID,
+  in assertion messages. Test code only; no runtime change.
+
 ## [2026.12.20] - 2026-12-12
 
 ### Added
@@ -927,7 +935,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...main
+[2026.12.21]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...v2026.12.21
 [2026.12.20]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...v2026.12.20
 [2026.12.19]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...v2026.12.19
 [2026.12.18]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.17...v2026.12.18
