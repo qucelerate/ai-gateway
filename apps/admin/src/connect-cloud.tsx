@@ -40,7 +40,8 @@ import {
   type Cloud,
   type DirectAccount,
 } from './connect-cloud-form';
-import { AddProvider } from './add-provider';
+import { AddProvider, type AddSource } from './add-provider';
+import { onlyOnMantle } from './add-provider-form';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { AppLink, Button, CheckOption, CopyButton, FormField, Select, TabPanel, Tabs, TextInput, buttonClass, Message } from './ui';
 import { AccessNote } from './cloud-access-note';
@@ -247,17 +248,13 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
             defaultKey={defaultAccountKey('aws', accountId)}
             credential={awsCredential(accountId, awsRegion(region) ?? region)}
             subject={`role ${shown.role_arn}`}
-          />
-          <Finish
-            {...signIn}
-            organizationId={organizationId}
-            number={4}
-            title="Also add Bedrock’s OpenAI-compatible models (optional)"
-            intro={<p className="muted">Bedrock serves some models only through its OpenAI-compatible endpoint, which AWS also prices on its own. The same role reaches it; add those models here as a second provider account. A model both endpoints serve is best added above.</p>}
-            family="bedrock-mantle"
-            defaultKey={`bedrock-mantle-${accountId}`}
-            credential={awsCredential(accountId, awsRegion(region) ?? region)}
-            subject={`role ${shown.role_arn}`}
+            companion={{
+              family: 'bedrock-mantle',
+              label: 'OpenAI-compatible endpoint',
+              // The default keeps the name this endpoint's account was given
+              // when it was connected on its own.
+              keyFor: key => (key === defaultAccountKey('aws', accountId) ? `bedrock-mantle-${accountId}` : `${key}-mantle`),
+            }}
           />
         </>
       )}
@@ -600,9 +597,14 @@ export function Scripts({ scripts }: { scripts: [string, string, string][] }) {
 }
 
 /** Verify the connection, then store it for a provider account the catalog declares. */
-function Finish({ organizationId, number, family, defaultKey: named, uniqueDefault = false, credential, subject, title = 'Check the connection', intro, ...signIn }: SignIn & {
+function Finish({ organizationId, number, family, defaultKey: named, uniqueDefault = false, credential, subject, title = 'Check the connection', intro, companion, ...signIn }: SignIn & {
   organizationId: string;
   number: number;
+  /** Another endpoint the same credential reaches, checked and added with
+   * this one as one connection: Bedrock's OpenAI-compatible endpoint, whose
+   * models Converse does not serve join the same list, under their own
+   * provider account (`keyFor` the account named here). */
+  companion?: { family: ProviderFamily; label: string; keyFor: (key: string) => string };
   /** The step's heading, and a note before its standard explanation. */
   title?: string;
   intro?: React.ReactNode;
@@ -626,10 +628,14 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [accounts, setAccounts] = useState<ProviderAccount[] | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [companionAccounts, setCompanionAccounts] = useState<ProviderAccount[]>([]);
+  // What checking the companion endpoint found; null until checked, or
+  // when the check itself failed.
+  const [companionVerification, setCompanionVerification] = useState<Verification | null>(null);
   // Bumped when Add provider activates a release declaring the account.
   const [reload, setReload] = useState(0);
-  const [added, setAdded] = useState<{ summary: string; account: ProviderAccount } | null>(null);
+  const [added, setAdded] = useState<{ summary: string; accounts: ProviderAccount[] } | null>(null);
+  const companionKey = companion?.keyFor(key) ?? null;
   const body = JSON.stringify([key, family, credential]);
   // What the form holds now, read when a check answers: a result is shown
   // only for the values it checked, never for values edited meanwhile.
@@ -643,7 +649,7 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   useEffect(() => {
     if (checked.current !== body) {
       setVerification(null);
-      setSaved(false);
+      setCompanionVerification(null);
       setAdded(null);
     }
   }, [body]);
@@ -654,19 +660,30 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
         if (!current) return;
         setTaken(before => before ?? new Set(items.map(account => account.adapter_instance_key)));
         setAccounts(items.filter(account => account.family === family));
+        setCompanionAccounts(companion ? items.filter(account => account.family === companion.family) : []);
       },
-      () => { if (current) { setTaken(before => before ?? new Set()); setAccounts([]); } },
+      () => { if (current) { setTaken(before => before ?? new Set()); setAccounts([]); setCompanionAccounts([]); } },
     );
     return () => { current = false; };
-  }, [organizationId, family, reload]);
+  }, [organizationId, family, companion?.family, reload]); // eslint-disable-line react-hooks/exhaustive-deps
   const verify = async () => {
     const requested = body;
     setProblem(null);
     setVerifying(true);
     try {
       checked.current = requested;
-      const result = await api.verifyCredential(organizationId, key, family, credential);
-      if (latest.current === requested) setVerification(result);
+      // The companion is checked alongside; its failure leaves its models
+      // out rather than failing the connection.
+      const [result, extra] = await Promise.all([
+        api.verifyCredential(organizationId, key, family, credential),
+        companion && companionKey
+          ? api.verifyCredential(organizationId, companionKey, companion.family, credential).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (latest.current === requested) {
+        setVerification(result);
+        setCompanionVerification(extra);
+      }
     } catch (caught) {
       checked.current = null;
       if (latest.current === requested) setProblem(problemOf(caught, 'The connection could not be checked.'));
@@ -676,8 +693,25 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   };
   // The account just added counts as declared even if reading the catalog
   // again fails, so its connection can still be saved.
-  const declared = accounts?.find(account => account.adapter_instance_key === key)
-    ?? (added?.account.adapter_instance_key === key ? added.account : null);
+  const declaredAs = (name: string | null, listed: ProviderAccount[] | null) => (name === null
+    ? null
+    : listed?.find(account => account.adapter_instance_key === name)
+      ?? added?.accounts.find(account => account.adapter_instance_key === name)
+      ?? null);
+  const declared = declaredAs(key, accounts);
+  const companionConnected = verification?.status === 'connected' && companionVerification?.status === 'connected';
+  const companionDeclared = companionConnected ? declaredAs(companionKey, companionAccounts) : null;
+  // Its models Converse does not also serve.
+  const companionModels = companionConnected
+    ? onlyOnMantle(companionVerification.models ?? [], verification.models ?? [])
+    : [];
+  const toAdd: AddSource[] = [
+    ...(verification && !declared ? [{ accountKey: key, family, verification }] : []),
+    ...(companion && companionKey && companionConnected && !companionDeclared && companionModels.length > 0
+      ? [{ accountKey: companionKey, family: companion.family, verification: { ...companionVerification, models: companionModels }, label: companion.label }]
+      : []),
+  ];
+  const toSave = [declared, companionDeclared].filter((account): account is ProviderAccount => account !== null);
   return (
     <Step number={number} title={title}>
       {intro}
@@ -695,11 +729,19 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
       <div className="dialog-actions"><Button onClick={() => void verify()} loading={verifying} disabled={!accountKeyOk(key) || (uniqueDefault && !taken)}>Verify connection</Button></div>
       <ActionError problem={problem} action="verify cloud connections" {...signIn} />
       {verification && <VerificationResult verification={verification} />}
+      {verification?.status === 'connected' && companion && (
+        companionConnected
+          ? companionModels.length > 0 && <p className="muted">Also {companionModels.length === 1 ? 'one model' : `${companionModels.length} models`} only Bedrock’s {companion.label} serves, listed with the others; they are added as <code>{companionKey}</code>.</p>
+          : <Message kind="warning" title={`Bedrock’s ${companion.label} is not reachable`}>
+              {companionVerification?.message ?? 'It could not be checked.'} Its models are left out. If the role was created before it could use that endpoint, update the stack (see <em>Already have the stack?</em> above), then verify again.
+            </Message>
+      )}
       {added && <Message kind="success">{added.summary}</Message>}
-      {verification?.status === 'connected' && (
-        declared
-          ? <SaveCredential {...signIn} organizationId={organizationId} account={declared} credential={credential} saved={saved} onSaved={() => setSaved(true)} />
-          : <AddProvider {...signIn} organizationId={organizationId} accountKey={key} family={family} verification={verification} onAdded={(summary, account) => { setAdded({ summary, account }); setReload(count => count + 1); }} />
+      {verification?.status === 'connected' && toSave.length > 0 && (
+        <SaveCredential key={toSave.map(account => account.adapter_instance_key).join(' ')} {...signIn} organizationId={organizationId} accounts={toSave} credential={credential} />
+      )}
+      {verification?.status === 'connected' && toAdd.length > 0 && (
+        <AddProvider key={toAdd.map(source => source.accountKey).join(' ')} {...signIn} organizationId={organizationId} sources={toAdd} onAdded={(summary, accounts) => { setAdded(before => ({ summary, accounts: [...(before?.accounts ?? []), ...accounts] })); setReload(count => count + 1); }} />
       )}
     </Step>
   );
@@ -725,54 +767,69 @@ export function VerificationResult({ verification }: { verification: Verificatio
   );
 }
 
-function SaveCredential({ organizationId, account, credential, saved, onSaved, ...signIn }: SignIn & {
+function SaveCredential({ organizationId, accounts, credential, ...signIn }: SignIn & {
   organizationId: string;
-  account: ProviderAccount;
+  /** Saved with the same credential: one connection's accounts. */
+  accounts: ProviderAccount[];
   credential: ProviderSecretInput;
-  saved: boolean;
-  onSaved: () => void;
 }) {
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const attempt = useRef<{ key: string; version: number | null } | null>(null);
+  // Per account: the request in flight, and whether it is saved, so a
+  // retry after a failure saves only what is left.
+  const attempts = useRef(new Map<string, { key: string; version: number | null }>());
+  const done = useRef(new Set<string>());
+  const [saved, setSaved] = useState(false);
   const [checking, setChecking] = useState(false);
+  const names = accounts.map(account => account.adapter_instance_key);
   const save = async () => {
     setProblem(null);
     setSubmitting(true);
     try {
-      if (!attempt.current) {
-        // Replacing a stored credential is guarded by its version.
-        const stored = await allPages<ProviderCredential, { items: ProviderCredential[]; next_page_token?: string | null }>(token => api.listCredentials(organizationId, { page_size: 100, page_token: token }));
-        const current = stored.items.find(item => item.adapter_instance_key === account.adapter_instance_key) ?? null;
-        attempt.current = { key: newIdempotencyKey(), version: current?.version ?? null };
+      for (const account of accounts) {
+        const name = account.adapter_instance_key;
+        if (done.current.has(name)) continue;
+        let attempt = attempts.current.get(name);
+        if (!attempt) {
+          // Replacing a stored credential is guarded by its version.
+          const stored = await allPages<ProviderCredential, { items: ProviderCredential[]; next_page_token?: string | null }>(token => api.listCredentials(organizationId, { page_size: 100, page_token: token }));
+          const current = stored.items.find(item => item.adapter_instance_key === name) ?? null;
+          attempt = { key: newIdempotencyKey(), version: current?.version ?? null };
+          attempts.current.set(name, attempt);
+        }
+        try {
+          await api.setCredential(organizationId, name, credential, attempt.version, attempt.key);
+        } catch (caught) {
+          // The server answered: the next save is a new request, against
+          // the version then stored. Only an unknown outcome keeps its key,
+          // so a retry replays a save whose response was lost.
+          if (problemOf(caught, '').status !== 0) attempts.current.delete(name);
+          throw caught;
+        }
+        done.current.add(name);
+        // Check what the account offers now that it can be reached;
+        // Discovery and Availability show the result. Best effort: Check
+        // now there starts one too.
+        api.startSyncJob(organizationId, name, newIdempotencyKey()).then(() => setChecking(true), () => undefined);
       }
-      await api.setCredential(organizationId, account.adapter_instance_key, credential, attempt.current.version, attempt.current.key);
-      // Check what the account offers now that it can be reached; Discovery
-      // and Availability show the result. Best effort: Check now there
-      // starts one too.
-      api.startSyncJob(organizationId, account.adapter_instance_key, newIdempotencyKey()).then(() => setChecking(true), () => undefined);
-      onSaved();
+      setSaved(true);
     } catch (caught) {
-      const failure = problemOf(caught, 'The connection could not be saved.');
-      // The server answered: the next save is a new request, against the
-      // version then stored. Only an unknown outcome keeps its key, so a
-      // retry replays a save whose response was lost.
-      if (failure.status !== 0) attempt.current = null;
-      setProblem(failure);
+      setProblem(problemOf(caught, 'The connection could not be saved.'));
     } finally {
       setSubmitting(false);
     }
   };
+  const list = (items: string[]) => items.map((name, index) => <React.Fragment key={name}>{index > 0 && ' and '}<strong>{name}</strong></React.Fragment>);
   if (saved) {
     return (
       <>
-        <Message kind="success">Saved for <strong>{account.adapter_instance_key}</strong>. Requests to its models now use this connection.</Message>
+        <Message kind="success">Saved for {list(names)}. Requests to {names.length === 1 ? 'its' : 'their'} models now use this connection.</Message>
         <div className="next-steps">
           <h4>Next</h4>
           <ol>
             <li><AppLink to="/admin/policies/budgets">Add a budget</AppLink>: every request is charged against one, and with none every request is refused.</li>
             <li><AppLink to="/admin/identities">Create an API key</AppLink> for the application that calls the model.</li>
-            <li>{checking ? 'The gateway is checking what this account offers; ' : ''}<AppLink to="/admin/models/availability">Availability</AppLink> shows which models it can call.</li>
+            <li>{checking ? `The gateway is checking what ${names.length === 1 ? 'this account offers' : 'these accounts offer'}; ` : ''}<AppLink to="/admin/models/availability">Availability</AppLink> shows which models it can call.</li>
           </ol>
         </div>
       </>
@@ -780,9 +837,9 @@ function SaveCredential({ organizationId, account, credential, saved, onSaved, .
   }
   return (
     <>
-      <div className="dialog-actions"><Button onClick={() => void save()} loading={submitting}>Save for {account.adapter_instance_key}</Button></div>
+      <div className="dialog-actions"><Button onClick={() => void save()} loading={submitting}>Save for {names.join(' and ')}</Button></div>
       {problem?.code === 'version_conflict'
-        ? <Message kind="error">Someone changed this account’s credential meanwhile. Save again to replace the current one with this connection.</Message>
+        ? <Message kind="error">Someone changed {names.length === 1 ? 'this account’s' : 'an account’s'} credential meanwhile. Save again to replace the current one with this connection.</Message>
         : <ActionError problem={problem} action="save provider credentials" {...signIn} />}
     </>
   );

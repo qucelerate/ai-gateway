@@ -7,6 +7,7 @@ import {
   type ProviderAccount,
   type ProviderFamily,
   type Verification,
+  type VerifiedModel,
 } from './api';
 import {
   addProvider,
@@ -36,28 +37,44 @@ import { REALTIME_OUTPUT_TOKENS, takesToolDefinitions } from './realtime-limits'
 const operationLabels: Record<CatalogOperation, string> = { chat: 'Chat', chat_stream: 'Streamed chat', embeddings: 'Embeddings', chat_batch: 'Chat batch', embeddings_batch: 'Embeddings batch', image_generation: 'Image generation', transcription: 'Transcription', speech: 'Speech', realtime: 'Realtime voice' };
 const SHOWN = 100;
 
+/** An account Add provider can add: its catalog name and family, what
+ * verifying its connection listed, and how its models are marked when
+ * listed with another account's. */
+export type AddSource = { accountKey: string; family: ProviderFamily; verification: Verification; label?: string };
+
 /**
  * Add provider: the verified connection's account joins the catalog with
  * the models chosen from what verification listed, their prices and their
  * aliases. The new release is the active one plus this account; it is
  * created and then activated, so requests can use it at once.
  */
-export function AddProvider({ organizationId, accountKey, family, verification, onAdded, ...signIn }: SignIn & {
+export function AddProvider({ organizationId, sources, onAdded, ...signIn }: SignIn & {
   organizationId: string;
-  accountKey: string;
-  family: ProviderFamily;
-  verification: Verification;
+  /** The accounts to add, each with what verifying it listed: usually one,
+   * or Bedrock with its OpenAI-compatible endpoint, added together as one
+   * connection (its models listed once, each under the account serving it). */
+  sources: AddSource[];
   /** Called once the release is active, with what was added and the
-   * account it declares, so the connection can be saved for it at once. */
-  onAdded: (summary: string, account: ProviderAccount) => void;
+   * accounts it declares, so the connection can be saved for them at once. */
+  onAdded: (summary: string, accounts: ProviderAccount[]) => void;
 }) {
-  const models = verification.models ?? [];
+  // Each listed model, with the source serving it; a model listed twice is
+  // offered by the first source that lists it.
+  const listed: { model: VerifiedModel; source: AddSource }[] = [];
+  for (const source of sources) {
+    for (const model of source.verification.models ?? []) {
+      if (!listed.some(entry => entry.model.model === model.model)) listed.push({ model, source });
+    }
+  }
+  const models = listed.map(entry => entry.model);
+  const sourceOf = (model: string) => listed.find(entry => entry.model.model === model)?.source ?? sources[0];
+  const accountKeys = sources.map(source => source.accountKey).join(' and ');
   const [filter, setFilter] = useState('');
   const [choices, setChoices] = useState<ModelChoice[]>([]);
   const [added, setAdded] = useState<CatalogRelease | null>(null);
   const change = useCatalogChange(organizationId);
   const { submitting, problem, invalid } = change;
-  const body = JSON.stringify([accountKey, family, choices]);
+  const body = JSON.stringify([sources.map(source => [source.accountKey, source.family]), choices]);
   // Changed choices are a new release.
   useEffect(() => change.reset(), [body]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -68,9 +85,10 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
   // and the price verification found published for it, so it needs no
   // editing unless no source prices it.
   const fresh = (model: string) => {
-    const listed = models.find(found => found.model === model);
-    const choice = listed ? withListedCapabilities(newChoice(family, model), family, listed) : newChoice(family, model);
-    return listed?.price ? withListedPrice(choice, listed.price) : choice;
+    const { family } = sourceOf(model);
+    const found = models.find(entry => entry.model === model);
+    const choice = found ? withListedCapabilities(newChoice(family, model), family, found) : newChoice(family, model);
+    return found?.price ? withListedPrice(choice, found.price) : choice;
   };
   const toggle = (model: string) => setChoices(current => (
     current.some(choice => choice.model === model)
@@ -93,17 +111,30 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
   ]);
   const clearShown = () => setChoices(current => current.filter(choice => !shown.some(model => model.model === choice.model)));
   const update = (next: ModelChoice) => setChoices(current => current.map(choice => (choice.model === next.model ? next : choice)));
+  // Only the accounts a chosen model is served by join the catalog.
+  const adding = sources
+    .map(source => ({ source, picked: choices.filter(choice => sourceOf(choice.model) === source) }))
+    .filter(({ picked }) => picked.length > 0);
 
   const submit = async () => {
     const release = await change.submit(base => {
-      const result = addProvider(base, { key: accountKey, family, location: verification.region ?? null, choices }, new Date());
-      return 'problem' in result ? result : result.manifest;
+      let manifest = base;
+      const now = new Date();
+      for (const { source, picked } of adding) {
+        const result = addProvider(manifest, { key: source.accountKey, family: source.family, location: source.verification.region ?? null, choices: picked }, now);
+        if ('problem' in result) return result;
+        manifest = result.manifest;
+      }
+      if (!manifest) return { problem: 'Choose at least one model.' };
+      manifest.release.version = `${now.toISOString().slice(0, 16)}Z + ${adding.map(({ source }) => source.accountKey).join(' + ')}`.slice(0, 128);
+      return manifest;
     });
     if (!release) return;
     setAdded(release);
+    const names = adding.map(({ source }) => source.accountKey).join(' and ');
     onAdded(
-      `Added ${accountKey} with ${choices.length === 1 ? 'one model' : `${choices.length} models`}; release ${release.version} is active.`,
-      { id: '', release_id: release.id, adapter_instance_key: accountKey, family, deployment_count: choices.length },
+      `Added ${names} with ${choices.length === 1 ? 'one model' : `${choices.length} models`}; release ${release.version} is active.`,
+      adding.map(({ source, picked }) => ({ id: '', release_id: release.id, adapter_instance_key: source.accountKey, family: source.family, deployment_count: picked.length })),
     );
   };
 
@@ -112,7 +143,7 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
   return (
     <section className="add-provider" aria-labelledby="add-provider-title">
       <h4 id="add-provider-title">Add it as a provider</h4>
-      <p className="muted">Choose the models to offer. Each starts with its own name as the alias requests use and its published price, which budgets and usage are charged at; open one to change them now, or change them later under Catalog. A model no price source covers needs a price entered. The catalog’s current release, plus <strong>{accountKey}</strong>, becomes the active one.</p>
+      <p className="muted">Choose the models to offer. Each starts with its own name as the alias requests use and its published price, which budgets and usage are charged at; open one to change them now, or change them later under Catalog. A model no price source covers needs a price entered. The catalog’s current release, plus <strong>{accountKeys}</strong>{sources.length > 1 ? ' (each with the models it serves)' : ''}, becomes the active one.</p>
       {models.length === 0
         ? <Message kind="info">The connection listed no models, so there is nothing to add yet.</Message>
         : (
@@ -144,13 +175,13 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
               <div className="checkbox-group" role="group" aria-label="Models">
                 {shown.slice(0, SHOWN).map(model => (
                   <CheckOption key={model.model} checked={chosen(model.model)} onChange={() => toggle(model.model)}>
-                    <code>{model.model}</code>{anyPriced && !model.price && <span className="muted"> · no published price</span>}
+                    <code>{model.model}</code>{sourceOf(model.model).label && <span className="muted"> · {sourceOf(model.model).label}</span>}{anyPriced && !model.price && <span className="muted"> · no published price</span>}
                   </CheckOption>
                 ))}
               </div>
               {shown.length > SHOWN && <p className="muted">{shown.length - SHOWN} more match; narrow the search.</p>}
               {choices.map(choice => (
-                <ChoiceForm key={choice.model} organizationId={organizationId} family={family} choice={choice} onChange={update} />
+                <ChoiceForm key={choice.model} organizationId={organizationId} family={sourceOf(choice.model).family} choice={choice} onChange={update} />
               ))}
             </fieldset>
             {invalid && <Message kind="error">{invalid}</Message>}
@@ -158,8 +189,8 @@ export function AddProvider({ organizationId, accountKey, family, verification, 
               ? <Message kind="error">{conflictMessage(problem)}</Message>
               : <ActionError problem={problem} action="change the catalog" {...signIn} />}
             <div className="dialog-actions">
-              <Button onClick={() => void submit()} loading={submitting} disabled={choices.length === 0 || choices.some(choice => choiceProblem(family, choice) !== null)}>
-                Add {accountKey} and activate
+              <Button onClick={() => void submit()} loading={submitting} disabled={choices.length === 0 || choices.some(choice => choiceProblem(sourceOf(choice.model).family, choice) !== null)}>
+                Add {adding.length > 0 ? adding.map(({ source }) => source.accountKey).join(' and ') : accountKeys} and activate
               </Button>
             </div>
           </>

@@ -17,6 +17,18 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.22] - 2026-12-13
+
+### Changed
+
+- Connecting AWS in the console is one connection instead of two steps:
+  one *Verify connection* checks the role at Bedrock's Converse and
+  OpenAI-compatible (Mantle) endpoints, one list holds both endpoints'
+  models (a model both serve once, through Converse), and one *Add* and
+  *Save* declare and store the role for both provider accounts (D-055). A
+  role that cannot reach Mantle still connects Converse, with a note to
+  update its stack.
+
 ## [2026.12.21] - 2026-12-13
 
 ### Security
@@ -935,7 +947,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...main
+[2026.12.22]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...v2026.12.22
 [2026.12.21]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...v2026.12.21
 [2026.12.20]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...v2026.12.20
 [2026.12.19]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.18...v2026.12.19

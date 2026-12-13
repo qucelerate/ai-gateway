@@ -11,6 +11,7 @@ import {
   deploymentName,
   fromObservation,
   newChoice,
+  onlyOnMantle,
   withListedCapabilities,
   perMillion,
   perTokenPrice,
@@ -128,6 +129,17 @@ describe('add provider form', () => {
     expect(withListedCapabilities(newChoice('openai', 'gpt-x'), 'openai', listed({ operations: ['chat_stream', 'chat', 'chat_batch'] })).operations).toEqual(['chat']);
     expect(withListedCapabilities(newChoice('anthropic', 'claude-x'), 'anthropic', listed({ operations: ['embeddings'] })).operations).toEqual(['chat']);
     expect(withListedCapabilities(newChoice('bedrock', 'cohere.embed-v4:0'), 'bedrock', listed({})).operations).toEqual(['embeddings']);
+  });
+
+  it('lists a model both Bedrock endpoints serve once, through Converse', () => {
+    const models = (...ids: string[]) => ids.map(model => ({ model }));
+    expect(onlyOnMantle(
+      models('qwen.qwen3-32b', 'openai.gpt-5.4', 'zai.glm-5', 'deepseek.v3.2', 'openai.gpt-oss-120b', 'anthropic.claude-haiku-4-5', 'openai.gpt-5.5-2026-04-23'),
+      // A versioned foundation model, a cross-region profile, the same name,
+      // a numbered version; and another model whose name ends in a number.
+      models('qwen.qwen3-32b-v1:0', 'us.openai.gpt-5.4', 'deepseek.v3.2', 'openai.gpt-oss-120b-1:0', 'zai.glm-4', 'us.anthropic.claude-haiku-4-5-20251001-v1:0', 'openai.gpt-5.5'),
+      // A dated OpenAI snapshot is a model of its own.
+    ).map(model => model.model)).toEqual(['zai.glm-5', 'openai.gpt-5.5-2026-04-23']);
   });
 
   it('says what a choice is missing', () => {

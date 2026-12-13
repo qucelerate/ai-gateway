@@ -191,24 +191,6 @@ describe('connect a cloud', () => {
     expect(button('Save for')).toBeUndefined();
   });
 
-  it('verifies Bedrock’s OpenAI-compatible endpoint as a second account with the same role', async () => {
-    await render();
-    act(() => button('Amazon Web Services').click());
-    setInput('aws-account', '123456789012');
-    await submit(setInput('aws-region', 'us-east-2'));
-    expect(container.textContent).toContain('Also add Bedrock’s OpenAI-compatible models (optional)');
-    const verify = Array.from(container.querySelectorAll('button')).filter(node => node.textContent?.startsWith('Verify connection'));
-    expect(verify).toHaveLength(2);
-    act(() => verify[1].click());
-    await settle();
-    expect(verifyBodies()).toEqual([{
-      // The account's key, as the step names it.
-      adapter_instance_key: ['bedrock-mantle', '123456789012'].join('-'),
-      family: 'bedrock-mantle',
-      credential: { role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway' },
-    }]);
-  });
-
   it('lets the role accept model agreements only when asked', async () => {
     await render();
     act(() => button('Amazon Web Services').click());
@@ -574,6 +556,79 @@ describe('connect a cloud', () => {
     expect(container.textContent).toContain('Added bedrock-123456789012 with one model');
     // Now declared, the connection can be saved for it.
     expect(button('Save for bedrock-123456789012')).toBeDefined();
+  });
+
+  // Converse and the OpenAI-compatible endpoint each answer for their family.
+  const answerByFamily = (mantle: unknown) => {
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/onboarding/verify') && JSON.parse(String(init?.body)).family === 'bedrock-mantle') return json(mantle);
+      return answer(url, init);
+    });
+  };
+
+  it('connects AWS as one connection: Converse and the OpenAI-compatible endpoint, added and saved together', async () => {
+    const price = { source: 'aws-price-list:bedrock', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: [{ model: 'anthropic.claude', display_name: null, price }, { model: 'qwen.qwen3-32b-v1:0', display_name: null, price }] };
+    answerByFamily({ status: 'connected', message: 'The gateway signed in and can see 2 models.', model_count: 2, models: [{ model: 'qwen.qwen3-32b', display_name: null, price }, { model: 'zai.glm-5', display_name: null, price }], region: 'us-east-2' });
+    await verifyAws();
+    // One check, of both endpoints, with the same role.
+    expect(Array.from(container.querySelectorAll('button')).filter(node => node.textContent?.startsWith('Verify connection'))).toHaveLength(1);
+    expect(verifyBodies()).toEqual([
+      { adapter_instance_key: 'bedrock-123456789012', family: 'bedrock', credential: { role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway' } },
+      { adapter_instance_key: ['bedrock-mantle', '123456789012'].join('-'), family: 'bedrock-mantle', credential: { role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway' } },
+    ]);
+    // One list: a model both serve once, through Converse; the endpoint's own marked.
+    const listed = Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent);
+    expect(listed).toEqual(['anthropic.claude', 'qwen.qwen3-32b-v1:0', 'zai.glm-5 · OpenAI-compatible endpoint']);
+    expect(container.textContent).toContain('Also one model only Bedrock’s OpenAI-compatible endpoint serves');
+
+    act(() => button('Select all 3').click());
+    const mantleKey = ['bedrock-mantle', '123456789012'].join('-');
+    act(() => button(`Add bedrock-123456789012 and ${mantleKey} and activate`).click());
+    await settle();
+    const [[, create]] = requests('POST', /\/catalog\/releases$/);
+    const manifest = JSON.parse(String((create as RequestInit).body));
+    expect(manifest.providers.slice(1)).toEqual([
+      { adapter_instance_key: 'bedrock-123456789012', family: 'bedrock' },
+      { adapter_instance_key: mantleKey, family: 'bedrock-mantle' },
+    ]);
+    expect(manifest.deployments.slice(1).map((deployment: { adapter_instance_key: string; model: string }) => [deployment.adapter_instance_key, deployment.model])).toEqual([
+      ['bedrock-123456789012', 'anthropic.claude'],
+      ['bedrock-123456789012', 'qwen.qwen3-32b-v1:0'],
+      [mantleKey, 'zai.glm-5'],
+    ]);
+    expect(requests('POST', /\/catalog\/releases$/)).toHaveLength(1);
+
+    // Both declared now: one save stores the role for both.
+    act(() => button(`Save for bedrock-123456789012 and ${mantleKey}`).click());
+    await settle();
+    const saves = requests('PUT', /\/catalog\/credentials\//).map(([url]) => String(url));
+    expect(saves).toEqual([
+      `/api/admin/v1/organizations/${ORG}/catalog/credentials/bedrock-123456789012`,
+      `/api/admin/v1/organizations/${ORG}/catalog/credentials/${mantleKey}`,
+    ]);
+    expect(container.textContent).toContain('Requests to their models now use this connection.');
+  });
+
+  it('adds the OpenAI-compatible endpoint to an AWS account already in the catalog', async () => {
+    accounts = [{ id: 'b', release_id: 'rel-1', adapter_instance_key: 'bedrock-123456789012', family: 'bedrock', deployment_count: 1 }];
+    answerByFamily({ status: 'connected', message: 'ok', model_count: 1, models: [{ model: 'zai.glm-5', display_name: null }], region: 'us-east-2' });
+    await verifyAws();
+    // The declared account can be saved, and the endpoint's models added.
+    expect(button('Save for bedrock-123456789012')).toBeDefined();
+    expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['zai.glm-5 · OpenAI-compatible endpoint']);
+    expect(button(`Add ${['bedrock-mantle', '123456789012'].join('-')} and activate`)).toBeDefined();
+  });
+
+  it('connects Converse alone when the role cannot reach the OpenAI-compatible endpoint', async () => {
+    answerByFamily({ status: 'failed', reason: 'access_denied', message: 'The role may not list these models.' });
+    await verifyAws();
+    expect(container.textContent).toContain('Bedrock’s OpenAI-compatible endpoint is not reachable');
+    expect(container.textContent).toContain('The role may not list these models.');
+    expect(container.textContent).toContain('update the stack');
+    expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['anthropic.claude', 'us.amazon.nova-micro-v1:0']);
+    expect(button('Add bedrock-123456789012 and activate')).toBeDefined();
   });
 
   it('chooses every priced model at once, and clears them', async () => {

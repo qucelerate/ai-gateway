@@ -235,6 +235,27 @@ export function withListedCapabilities(choice: ModelChoice, family: ProviderFami
   };
 }
 
+/** The model Bedrock's identifiers name, without a cross-region profile's
+ * prefix (`us.`, `global.`) or a version suffix (`-v1:0`, `-1:0`, `:0`):
+ * Converse calls `qwen.qwen3-32b-v1:0` what the OpenAI-compatible endpoint
+ * calls `qwen.qwen3-32b`, and Anthropic's dated identifiers are its
+ * undated ones. A bare `-5` is the model's own (`zai.glm-5`). */
+function bedrockModelName(model: string): string {
+  return model
+    .replace(/^(us|eu|apac|jp|au|ca|us-gov|global)\./, '')
+    .replace(/(-v\d+(:\d+)?|-\d+:\d+|:\d+)$/, '')
+    // Anthropic's snapshot date: Converse's `anthropic.claude-haiku-4-5-20251001-v1:0`.
+    .replace(/-\d{8}$/, '');
+}
+
+/** Of the models Bedrock's OpenAI-compatible endpoint lists, those Converse
+ * does not also list: one served by both is added through Converse, which
+ * the gateway calls with more of its features. */
+export function onlyOnMantle<T extends { model: string }>(mantle: T[], converse: { model: string }[]): T[] {
+  const served = new Set(converse.map(model => bedrockModelName(model.model)));
+  return mantle.filter(model => !served.has(bedrockModelName(model.model)));
+}
+
 /** A new choice priced at what verification found published for it. */
 export function withListedPrice(choice: ModelChoice, price: VerifiedPrice): ModelChoice {
   return {
