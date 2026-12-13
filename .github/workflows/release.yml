@@ -68,6 +68,13 @@ jobs:
       image_tags: ${{ steps.check.outputs.image_tags }}
       go_module_tag: ${{ steps.check.outputs.go_module_tag }}
       python_version: ${{ steps.check.outputs.python_version }}
+      # Each client carries the version of the release that last changed it;
+      # `<client>_changed` is true when this release is that one. The
+      # registry jobs publish a client's version only if it is not there yet,
+      # so a release publishes the clients it changed.
+      rust_version: ${{ steps.check.outputs.rust_version }}
+      java_version: ${{ steps.check.outputs.java_version }}
+      go_changed: ${{ steps.check.outputs.go_changed }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -517,6 +524,8 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       PYTHON_VERSION: ${{ needs.version.outputs.python_version }}
       MODULE_TAG: ${{ needs.version.outputs.go_module_tag }}
+      RUST_VERSION: ${{ needs.version.outputs.rust_version }}
+      JAVA_VERSION: ${{ needs.version.outputs.java_version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -542,12 +551,13 @@ jobs:
           name: compatibility-candidate
           path: ${{ runner.temp }}/compatibility/compatibility-candidate
 
-      # Every client, at this version, passed against the candidate images.
+      # Every client, at the version it carries, passed against the candidate
+      # images.
       - name: Check and attach the compatibility result
         run: |
           echo candidate > "$RUNNER_TEMP/gateways.txt"
           for client in rust python go java c; do
-            python3 -I clients/release/compatibility.py "$client" "$VERSION" \
+            python3 -I clients/release/compatibility.py "$client" "$(python3 -I clients/release/version.py "$client")" \
               "$RUNNER_TEMP/compatibility" "$RUNNER_TEMP/gateways.txt" dist
           done
           mv dist/compatibility-candidate.json "dist/compatibility-${VERSION}.json"
@@ -607,8 +617,8 @@ jobs:
             echo "**Helm chart:** [\`oci://ghcr.io/qucelerate/charts/ai-gateway --version ${VERSION}\`](${pkgs}/charts%2Fai-gateway)"
             echo
             echo "**Clients:** [PyPI](https://pypi.org/project/qucelerate-ai-gateway/${PYTHON_VERSION}/),"
-            echo "[crates.io](https://crates.io/crates/qucelerate-ai-gateway/${VERSION}),"
-            echo "[Maven Central](https://central.sonatype.com/artifact/com.qucelerate/qucelerate-ai-gateway/${VERSION}),"
+            echo "[crates.io](https://crates.io/crates/qucelerate-ai-gateway/${RUST_VERSION}),"
+            echo "[Maven Central](https://central.sonatype.com/artifact/com.qucelerate/qucelerate-ai-gateway/${JAVA_VERSION}),"
             echo "[Go](https://pkg.go.dev/github.com/qucelerate/ai-gateway/clients/go@${MODULE_TAG#clients/go/}); the C client is attached below."
             echo
             echo "**Documentation:** https://gateway.qucelerate.com"
@@ -672,7 +682,9 @@ jobs:
       contents: read
       id-token: write
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      # The Rust client's own version: this release's when it changed it, else
+      # an earlier release's, already on crates.io (the step below skips).
+      VERSION: ${{ needs.version.outputs.rust_version }}
       FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Look for the version on crates.io
@@ -778,10 +790,10 @@ jobs:
     if: github.repository == 'qucelerate/ai-gateway'
     runs-on: ubuntu-24.04
     # Central validates and publishes the bundle before the plugin returns;
-    # the plugin waits up to 50 minutes (`waitMaxTime` in the pom), which
+    # the plugin waits up to 100 minutes (`waitMaxTime` in the pom), which
     # fits under this timeout. A run that still times out after Central
     # published is rerun: the first step finds the version and skips.
-    timeout-minutes: 60
+    timeout-minutes: 110
     # The environment holds secrets and limits them to v* tags; no deployment
     # record (the release page and the registries say what was published).
     environment:
@@ -790,7 +802,9 @@ jobs:
     permissions:
       contents: read
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      # The Java client's own version: this release's when it changed it, else
+      # an earlier release's, already on Maven Central (the first step skips).
+      VERSION: ${{ needs.version.outputs.java_version }}
     defaults:
       run:
         working-directory: clients/java
@@ -866,6 +880,7 @@ jobs:
       contents: write
     env:
       MODULE_TAG: ${{ needs.version.outputs.go_module_tag }}
+      GO_CHANGED: ${{ needs.version.outputs.go_changed }}
       MODULE: github.com/qucelerate/ai-gateway/clients/go
     steps:
       - name: Tag the module version
@@ -882,6 +897,10 @@ jobs:
             echo "created ${MODULE_TAG} at ${GITHUB_SHA}"
           elif [ "$existing" = "$GITHUB_SHA" ]; then
             echo "${MODULE_TAG} already tags ${GITHUB_SHA}"
+          elif [ "$GO_CHANGED" = false ]; then
+            # The module carries an earlier release's version: this release
+            # did not change it, so that tag stays where it is.
+            echo "${MODULE_TAG} tags ${existing}, an earlier release: the Go client is unchanged"
           else
             echo "::error::${MODULE_TAG} exists and tags ${existing}, not ${GITHUB_SHA}"
             exit 1

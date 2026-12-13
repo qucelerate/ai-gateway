@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, newIdempotencyKey, type AgreementModel, type AgreementResults, type ApiProblem, type ModelAgreements, type ProviderAccount } from './api';
+import { api, newIdempotencyKey, type AgreementModel, type AgreementResult, type AgreementResults, type ApiProblem, type ModelAgreements, type ProviderAccount } from './api';
 import {
   acceptAllPairs,
   acceptPairs,
@@ -22,14 +22,29 @@ import { Badge, Button, CheckOption, DataCell, DataGrid, Dialog, EmptyState, Mes
 const problemOf = (caught: unknown, fallback: string): ApiProblem => (caught as { problem?: ApiProblem }).problem ?? loadFailed(fallback);
 /** How often the panel reloads while the gateway is still checking an agreement. */
 const CHECKING_RELOAD_MS = 20_000;
+/** How many reloads, `CHECKING_RELOAD_MS` apart, wait for the first check to list any of `only`'s models. */
+const ONLY_RELOADS = 6;
 
-type Props = SignIn & { organizationId: string; account: ProviderAccount; canChange: boolean };
+type Props = SignIn & {
+  organizationId: string;
+  account: ProviderAccount;
+  canChange: boolean;
+  /** Only the agreements these identifiers need, chosen to accept from the
+   * start: the models just added while connecting the account. */
+  only?: string[];
+  /** With `only`: why the account's first check recorded nothing, if it did
+   * not finish. An empty list then is not evidence that no agreement is needed. */
+  unfinished?: string;
+};
+
+/** Whether an agreement concerns one of `models`: its model, or one it unblocks. */
+const concerns = (model: AgreementModel, models: string[]) => models.includes(model.model) || model.unblocks.some(unblocked => models.includes(unblocked));
 /** What the dialog would send: exactly these pairs (there is no server-side "all"). */
 type Request = { all: boolean; models: { model: string; offer_id: string }[] };
 
 /** A Bedrock account's models that need an AWS Marketplace agreement, with
  * their offers, and accepting them (D-035). */
-export function Agreements({ organizationId, account, canChange, ...signIn }: Props) {
+export function Agreements({ organizationId, account, canChange, only, unfinished, ...signIn }: Props) {
   const key = account.adapter_instance_key;
   const [view, setView] = useState<ModelAgreements | null>(null);
   const [loadProblem, setLoadProblem] = useState<ApiProblem | null>(null);
@@ -46,6 +61,11 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
   const [autoOffers, setAutoOffers] = useState<'on' | 'off' | null>(null);
   // One key per request until the server answers or refuses: a retry replays.
   const idempotency = useRef<{ request: string; key: string } | null>(null);
+  // `only`'s models are chosen once, on the first load that lists any of
+  // them: a load before the account's first check has recorded them (its
+  // job failed to start, or the wait for it ran out) lists none.
+  const preselected = useRef(false);
+  const [onlyReloads, setOnlyReloads] = useState(0);
 
   // A failed reload keeps what was shown (and any results) with the error.
   useEffect(() => {
@@ -59,6 +79,10 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
         // is shown is what would be sent.
         setOffers(previous => pruneOffers(next.models, previous));
         setPicked(previous => new Set(next.models.filter(model => previous.has(model.model) && acceptable(model)).map(model => model.model)));
+        if (only && !preselected.current && next.models.some(model => concerns(model, only))) {
+          preselected.current = true;
+          setPicked(new Set(next.models.filter(model => concerns(model, only) && acceptable(model)).map(model => model.model)));
+        }
       },
       caught => { if (current) setLoadProblem(problemOf(caught, 'The model agreements could not be loaded.')); },
     );
@@ -75,12 +99,19 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
   }, [organizationId, key]);
 
   const checking = view?.models.some(model => model.agreement?.checking) ?? false;
+  // Where the first check did not finish, a few more reloads, until one
+  // lists any of `only`'s models, pick up what it records late. A finished
+  // check's list is final: models needing no agreement are never listed.
+  const awaitingOnly = Boolean(only) && Boolean(unfinished) && view !== null && !view.models.some(model => concerns(model, only ?? [])) && onlyReloads < ONLY_RELOADS;
   useEffect(() => {
-    if (!checking) return;
-    const timer = setTimeout(() => setAttempt(value => value + 1), CHECKING_RELOAD_MS);
+    if (!checking && !awaitingOnly) return;
+    const timer = setTimeout(() => {
+      if (!checking) setOnlyReloads(value => value + 1);
+      setAttempt(value => value + 1);
+    }, CHECKING_RELOAD_MS);
     return () => clearTimeout(timer);
     // A failed poll (a new problem) schedules the next one too.
-  }, [checking, view, loadProblem]);
+  }, [checking, awaitingOnly, view, loadProblem]);
 
   if (loadProblem?.code === 'agreements_need_tenant_credential') {
     return (
@@ -93,7 +124,7 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
   if (loadProblem && !view) return <ReportError problem={loadProblem} what="model agreements" onRetry={() => setAttempt(value => value + 1)} {...signIn} />;
   if (!view) return <Message kind="info">Loading model agreements…</Message>;
 
-  const models = view.models;
+  const models = only ? view.models.filter(model => concerns(model, only)) : view.models;
   const selected = acceptPairs(models, picked, offers);
   const everything = acceptAllPairs(models, offers);
   const toggle = (model: string) => setPicked(previous => {
@@ -162,7 +193,15 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
         </Message>
       )}
       {models.length === 0
-        ? <EmptyState title="No agreements needed" text="No model of this account has evidence that it needs an agreement. Run discovery to check again." />
+        ? (only
+          ? (unfinished
+              ? (
+                <Message kind="warning" title="Agreements not known yet">
+                  {unfinished} Until it runs, the gateway does not know which of the models just added need an AWS Marketplace agreement. Run <strong>Check now</strong> for this account under Models → Availability, then accept any it lists on its Agreements tab.
+                </Message>
+              )
+              : <EmptyState title="No agreements needed" text="None of the models just added needs an AWS Marketplace agreement, as far as the account’s first check found." />)
+          : <EmptyState title="No agreements needed" text="No model of this account has evidence that it needs an agreement. Run discovery to check again." />)
         : (
           <>
             {canChange && (
@@ -184,7 +223,7 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
                   {canChange && <TableHeader>Accept</TableHeader>}
                   <TableHeader>Model</TableHeader>
                   <TableHeader>Offer</TableHeader>
-                  <TableHeader>Agreement</TableHeader>
+                  <TableHeader>Status</TableHeader>
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -203,14 +242,15 @@ export function Agreements({ organizationId, account, canChange, ...signIn }: Pr
                       {model.deployments.length > 0 && <span className="muted cell-note">Deployments {model.deployments.join(', ')}</span>}
                     </DataCell>
                     <DataCell label="Offer" className="cell-wrap"><OfferCell model={model} chosen={offers[model.model]} onChoose={offer => setOffers(previous => ({ ...previous, [model.model]: offer }))} /></DataCell>
-                    <DataCell label="Agreement" className="cell-wrap"><AgreementCell model={model} /></DataCell>
+                    <DataCell label="Status" className="cell-wrap"><AgreementCell model={model} result={results?.results.find(result => result.model === model.model)} /></DataCell>
                   </TableRow>
                 ))}
               </TableBody>
             </DataGrid>
           </>
         )}
-      {results && <Results results={results} />}
+      {/* The table shows each model's result; one it no longer lists is named here. */}
+      {results && <Unlisted results={results.results.filter(result => !models.some(model => model.model === result.model))} />}
       <Dialog
         open={request !== null}
         onClose={() => { if (!submitting) setRequest(null); }}
@@ -287,11 +327,26 @@ function OfferCell({ model, chosen, onChoose }: { model: AgreementModel; chosen:
   );
 }
 
-function AgreementCell({ model }: { model: AgreementModel }) {
+/** A model's agreement as the gateway records it, led by the outcome of
+ * the acceptance just made, when there was one. */
+function AgreementCell({ model, result }: { model: AgreementModel; result?: AgreementResult }) {
   const agreement = model.agreement;
-  if (!agreement) return <span className="muted">{model.agreement_required ? 'Not accepted' : 'No agreement needed'}</span>;
+  const outcome = result && (
+    <>
+      <Badge tone={outcomeTone(result)}>{outcomeLabel[result.outcome]}</Badge>
+      {result.detail && result.detail !== agreement?.detail && <><br /><small>{result.detail}</small></>}
+      {result.provider_code && result.provider_code !== agreement?.provider_code && <><br /><small className="muted">AWS: {result.provider_code}</small></>}
+      <br />
+    </>
+  );
+  if (!agreement) {
+    // Not reloaded yet: the result's status stands in for the record.
+    if (result) return <>{outcome}<Badge tone={agreementStatusTone[result.status]}>{statusText(result)}</Badge></>;
+    return <span className="muted">{model.agreement_required ? 'Not accepted' : 'No agreement needed'}</span>;
+  }
   return (
     <>
+      {outcome}
       <Badge tone={agreementStatusTone[agreement.status]}>{statusText(agreement)}</Badge>
       {agreement.checking && <small className="muted"> checking…</small>}
       {agreement.detail && <><br /><small>{agreement.detail}</small></>}
@@ -302,35 +357,22 @@ function AgreementCell({ model }: { model: AgreementModel }) {
   );
 }
 
-function Results({ results }: { results: AgreementResults }) {
+const outcomeTone = (result: AgreementResult) => (result.outcome === 'failed' ? 'badge-danger' : result.outcome === 'unconfirmed' ? 'badge-warning' : 'badge-success');
+
+/** Results for models the table no longer lists (one with no agreement to
+ * accept, say). */
+function Unlisted({ results }: { results: AgreementResult[] }) {
+  if (results.length === 0) return null;
   return (
-    <section aria-label="Acceptance results">
-      <h3>Results</h3>
-      <DataGrid aria-label="Acceptance results">
-        <TableHead>
-          <TableRow className="data-row head">
-            <TableHeader>Model</TableHeader>
-            <TableHeader>Outcome</TableHeader>
-            <TableHeader>Detail</TableHeader>
-          </TableRow>
-        </TableHead>
-        <TableBody>
-          {results.results.map(result => (
-            <TableRow className="data-row" key={result.model}>
-              <DataCell label="Model" className="cell-primary"><code>{result.model}</code></DataCell>
-              <DataCell label="Outcome">
-                <Badge tone={result.outcome === 'failed' ? 'badge-danger' : result.outcome === 'unconfirmed' ? 'badge-warning' : 'badge-success'}>{outcomeLabel[result.outcome]}</Badge>{' '}
-                <Badge tone={agreementStatusTone[result.status]}>{statusText(result)}</Badge>
-              </DataCell>
-              <DataCell label="Detail" className="cell-wrap">
-                {result.detail ?? <span className="muted">—</span>}
-                {result.provider_code && <><br /><small className="muted">AWS: {result.provider_code}</small></>}
-              </DataCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </DataGrid>
-    </section>
+    <Message kind={results.some(result => result.outcome === 'failed') ? 'error' : 'info'} title="Also requested">
+      <ul>
+        {results.map(result => (
+          <li key={result.model}>
+            <code>{result.model}</code>: {outcomeLabel[result.outcome]}{result.detail ? `. ${result.detail}` : ''}{result.provider_code ? ` (AWS: ${result.provider_code})` : ''}
+          </li>
+        ))}
+      </ul>
+    </Message>
   );
 }
 

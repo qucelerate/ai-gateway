@@ -41,6 +41,7 @@ import {
   type DirectAccount,
 } from './connect-cloud-form';
 import { AddProvider, type AddSource } from './add-provider';
+import { Agreements } from './agreements-section';
 import { onlyOnMantle } from './add-provider-form';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { AppLink, Button, CheckOption, CopyButton, FormField, Select, TabPanel, Tabs, TextInput, buttonClass, Message } from './ui';
@@ -634,7 +635,7 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   const [companionVerification, setCompanionVerification] = useState<Verification | null>(null);
   // Bumped when Add provider activates a release declaring the account.
   const [reload, setReload] = useState(0);
-  const [added, setAdded] = useState<{ summary: string; accounts: ProviderAccount[] } | null>(null);
+  const [added, setAdded] = useState<{ summary: string; accounts: ProviderAccount[]; models: Record<string, string[]> } | null>(null);
   const companionKey = companion?.keyFor(key) ?? null;
   const body = JSON.stringify([key, family, credential]);
   // What the form holds now, read when a check answers: a result is shown
@@ -738,12 +739,69 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
       )}
       {added && <Message kind="success">{added.summary}</Message>}
       {verification?.status === 'connected' && toSave.length > 0 && (
-        <SaveCredential key={toSave.map(account => account.adapter_instance_key).join(' ')} {...signIn} organizationId={organizationId} accounts={toSave} credential={credential} />
+        <SaveCredential key={toSave.map(account => account.adapter_instance_key).join(' ')} {...signIn} organizationId={organizationId} accounts={toSave} credential={credential} added={added?.models ?? {}} />
       )}
       {verification?.status === 'connected' && toAdd.length > 0 && (
-        <AddProvider key={toAdd.map(source => source.accountKey).join(' ')} {...signIn} organizationId={organizationId} sources={toAdd} onAdded={(summary, accounts) => { setAdded(before => ({ summary, accounts: [...(before?.accounts ?? []), ...accounts] })); setReload(count => count + 1); }} />
+        <AddProvider key={toAdd.map(source => source.accountKey).join(' ')} {...signIn} organizationId={organizationId} sources={toAdd} onAdded={(summary, accounts, models) => { setAdded(before => ({ summary, accounts: [...(before?.accounts ?? []), ...accounts], models: { ...before?.models, ...models } })); setReload(count => count + 1); }} />
       )}
     </Step>
+  );
+}
+
+/** How often the connect flow looks at the account's first check. */
+const CHECK_POLL_MS = 3_000;
+/** How long it waits for that check before showing the agreements anyway. */
+const CHECK_WAIT_MS = 120_000;
+
+/** Accept the AWS Marketplace agreements the models just added need: once
+ * the account's first check has recorded which do (agreements are known
+ * from that evidence), the chosen ones are listed, ready to accept. */
+function AgreementsAfterCheck({ organizationId, account, job, models, ...signIn }: SignIn & {
+  organizationId: string;
+  account: ProviderAccount;
+  /** The check saving started; null when it could not start, undefined
+   * until it answers. */
+  job: string | null | undefined;
+  models: string[];
+}) {
+  const [ready, setReady] = useState(false);
+  // Why the check recorded nothing, if it did not finish: the panel then
+  // says so instead of that no model needs an agreement.
+  const [unfinished, setUnfinished] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (job === undefined) return undefined;
+    const give = (reason?: string) => { setUnfinished(reason); setReady(true); };
+    if (job === null) { give('The account’s first check could not be started.'); return undefined; }
+    let current = true;
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
+      api.getSyncJob(organizationId, job).then(
+        found => {
+          if (!current) return;
+          if (found.status === 'queued' || found.status === 'running') {
+            if (Date.now() - started < CHECK_WAIT_MS) { timer = setTimeout(poll, CHECK_POLL_MS); return; }
+            give('The account’s first check has not finished.');
+            return;
+          }
+          give(found.status === 'succeeded' ? undefined : 'The account’s first check failed.');
+        },
+        () => { if (current) give('The account’s first check could not be followed.'); },
+      );
+    };
+    poll();
+    return () => { current = false; if (timer) clearTimeout(timer); };
+  }, [organizationId, job]);
+  return (
+    <section className="connect-agreements" aria-label={`Model agreements for ${account.adapter_instance_key}`}>
+      <h4>Accept model agreements</h4>
+      <p className="muted">
+        Bedrock refuses calls to a model sold through AWS Marketplace (Anthropic’s, and other sellers’) until the account accepts its agreement. The models you just added that need one are chosen below: review each offer’s rates and terms, then accept them.
+      </p>
+      {ready
+        ? <Agreements {...signIn} organizationId={organizationId} account={account} canChange only={models} unfinished={unfinished} />
+        : <Message kind="info">The gateway is checking which of the models you added need an agreement…</Message>}
+    </section>
   );
 }
 
@@ -767,11 +825,14 @@ export function VerificationResult({ verification }: { verification: Verificatio
   );
 }
 
-function SaveCredential({ organizationId, accounts, credential, ...signIn }: SignIn & {
+function SaveCredential({ organizationId, accounts, credential, added, ...signIn }: SignIn & {
   organizationId: string;
   /** Saved with the same credential: one connection's accounts. */
   accounts: ProviderAccount[];
   credential: ProviderSecretInput;
+  /** The models just added, per account: once saved, those that need an
+   * AWS Marketplace agreement are offered to accept. */
+  added: Record<string, string[]>;
 }) {
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -781,6 +842,8 @@ function SaveCredential({ organizationId, accounts, credential, ...signIn }: Sig
   const done = useRef(new Set<string>());
   const [saved, setSaved] = useState(false);
   const [checking, setChecking] = useState(false);
+  // The check each saved account started, which agreements wait for.
+  const [jobs, setJobs] = useState<Record<string, string | null>>({});
   const names = accounts.map(account => account.adapter_instance_key);
   const save = async () => {
     setProblem(null);
@@ -810,7 +873,10 @@ function SaveCredential({ organizationId, accounts, credential, ...signIn }: Sig
         // Check what the account offers now that it can be reached;
         // Discovery and Availability show the result. Best effort: Check
         // now there starts one too.
-        api.startSyncJob(organizationId, name, newIdempotencyKey()).then(() => setChecking(true), () => undefined);
+        api.startSyncJob(organizationId, name, newIdempotencyKey()).then(
+          started => { setChecking(true); setJobs(before => ({ ...before, [name]: started.data.id })); },
+          () => setJobs(before => ({ ...before, [name]: null })),
+        );
       }
       setSaved(true);
     } catch (caught) {
@@ -824,6 +890,18 @@ function SaveCredential({ organizationId, accounts, credential, ...signIn }: Sig
     return (
       <>
         <Message kind="success">Saved for {list(names)}. Requests to {names.length === 1 ? 'its' : 'their'} models now use this connection.</Message>
+        {accounts
+          .filter(account => account.family === 'bedrock' && (added[account.adapter_instance_key]?.length ?? 0) > 0)
+          .map(account => (
+            <AgreementsAfterCheck
+              key={account.adapter_instance_key}
+              {...signIn}
+              organizationId={organizationId}
+              account={account}
+              job={jobs[account.adapter_instance_key]}
+              models={added[account.adapter_instance_key]}
+            />
+          ))}
         <div className="next-steps">
           <h4>Next</h4>
           <ol>

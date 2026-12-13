@@ -1,6 +1,6 @@
 {
   "name": "@gateway/docs",
-  "version": "2026.12.22",
+  "version": "2026.12.23",
   "private": true,
   "type": "module",
   "scripts": {

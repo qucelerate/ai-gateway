@@ -10,6 +10,7 @@ import datetime
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -132,11 +133,116 @@ class TreeTest(unittest.TestCase):
                              ("2031.12.4-rc.1", "2031.12.4-rc.1"))
         self.assertIn('name = "gateway"\nversion = "2031.12.4-rc.1"', self.read("Cargo.lock"))
         snippets = self.read("apps/admin/src/client-versions.ts")
-        self.assertIn("CLIENT_VERSION = '2031.12.4-rc.1';", snippets)
+        for name in ("PYTHON", "RUST", "JAVA"):
+            self.assertIn(f"{name}_CLIENT_VERSION = '2031.12.4-rc.1';", snippets)
         self.assertIn("GO_MODULE_VERSION = 'v0.203112.4-rc.1';", snippets)
         self.assertIn("clients/go@v0.203112.4-rc.1", self.read("apps/docs/clients/index.md"))
         self.assertIn('name = "qucelerate-ai-gateway"\nversion = "2031.12.4-rc.1"',
                       self.read("clients/rust/Cargo.lock"))
+
+    def test_bump_moves_only_the_clients_it_is_given(self):
+        changed = release.bump(scheme("2030.1.1"), self.root, clients={"python", "go"})
+        self.assertEqual(release.current(self.root), "2030.1.1")
+        carried = {client: v.text for client, v in release.client_versions(self.root).items()}
+        self.assertEqual(carried, {"python": "2030.1.1", "go": "2030.1.1", "rust": "2030.1.0",
+                                   "java": "2030.1.0", "c": "2030.1.0"})
+        self.assertNotIn("clients/rust/Cargo.toml", changed)
+        self.assertNotIn("clients/java/pom.xml", changed)
+        self.assertIn("Cargo.toml", changed)
+        # What the docs and the console install follows the client, not the release.
+        snippets = self.read("apps/admin/src/client-versions.ts")
+        self.assertIn("PYTHON_CLIENT_VERSION = '2030.1.1';", snippets)
+        self.assertIn("RUST_CLIENT_VERSION = '2030.1.0';", snippets)
+        self.assertIn("GO_MODULE_VERSION = 'v0.203001.1';", snippets)
+        page = self.read("apps/docs/clients/index.md")
+        self.assertIn("pip install qucelerate-ai-gateway==2030.1.1", page)
+        self.assertIn("cargo add qucelerate-ai-gateway@=2030.1.0", page)
+        self.assertIn('<version>2030.1.0</version>', self.read("clients/java/README.md"))
+
+    def test_bump_with_no_clients_moves_only_the_release(self):
+        release.bump(scheme("2030.1.1"), self.root, clients=set())
+        self.assertEqual(release.current(self.root), "2030.1.1")
+        self.assertEqual({v.text for v in release.client_versions(self.root).values()}, {"2030.1.0"})
+
+    def test_a_client_may_carry_an_older_version_with_its_notes(self):
+        release.bump(scheme("2030.1.1"), self.root, clients={"go"})
+        (self.root / "CHANGELOG.md").write_text("# C\n\n## [2030.1.1] - 2030-01-20\n\n- notes.\n")
+        (self.root / "clients/go/CHANGELOG.md").write_text("# C\n\n## 2030.1.1\n\n- go notes.\n")
+        self.assertEqual(release.problems(scheme("2030.1.1"), self.root), [])
+        # Its notes are the ones of the version it carries.
+        (self.root / "clients/rust/CHANGELOG.md").write_text("# C\n\n## 2030.1.1\n\n- misplaced.\n")
+        found = release.problems(scheme("2030.1.1"), self.root)
+        self.assertEqual(found, ["clients/rust/CHANGELOG.md has no notes for 2030.1.0 (a '## 2030.1.0' section)"])
+
+    def test_a_client_cannot_carry_a_later_version(self):
+        release.bump(scheme("2030.1.1"), self.root)
+        found = release.problems(scheme("2030.1.0"), self.root, )
+        self.assertTrue(any("later than the release 2030.1.0" in line for line in found), found)
+
+    def test_a_client_older_than_the_release_must_be_unchanged(self):
+        release.bump(scheme("2030.1.1"), self.root, clients={"go"})
+        (self.root / "CHANGELOG.md").write_text("# C\n\n## [2030.1.1] - 2030-01-20\n\n- notes.\n")
+        (self.root / "clients/go/CHANGELOG.md").write_text("# C\n\n## 2030.1.1\n\n- go notes.\n")
+        asked = []
+
+        def changed_since(client, tag):
+            asked.append((client, tag))
+            return client == "java"
+
+        found = release.problems(scheme("2030.1.1"), self.root, changed_since)
+        self.assertEqual(sorted(asked), [("c", "v2030.1.0"), ("java", "v2030.1.0"), ("python", "v2030.1.0"),
+                                         ("rust", "v2030.1.0")])
+        self.assertEqual(len(found), 1)
+        self.assertIn("clients/java changed since v2030.1.0", found[0])
+        # An unknown answer is a problem only when asked to be strict.
+        self.assertEqual(release.problems(scheme("2030.1.1"), self.root, lambda c, t: None), [])
+        strict = release.problems(scheme("2030.1.1"), self.root, lambda c, t: None, strict=True)
+        self.assertEqual(len(strict), 4)
+
+    def test_outputs_say_which_clients_the_release_changed(self):
+        release.bump(scheme("2030.1.1"), self.root, clients={"go", "python"})
+        out = release.outputs(scheme("2030.1.1"), release.client_versions(self.root))
+        self.assertEqual((out["go_changed"], out["python_changed"], out["rust_changed"], out["java_changed"]),
+                         ("true", "true", "false", "false"))
+        self.assertEqual((out["rust_version"], out["java_version"]), ("2030.1.0", "2030.1.0"))
+        self.assertEqual(out["go_module_tag"], "clients/go/v0.203001.1")
+        release.bump(scheme("2030.1.2"), self.root, clients={"python"})
+        out = release.outputs(scheme("2030.1.2"), release.client_versions(self.root))
+        self.assertEqual(out["go_module_tag"], "clients/go/v0.203001.1")
+        self.assertEqual(out["python_version"], "2030.1.2")
+
+    def test_notes_of_an_unchanged_client_point_to_its_version(self):
+        release.bump(scheme("2030.1.1"), self.root, clients={"go"})
+        (self.root / "CHANGELOG.md").write_text("# C\n\n## [2030.1.1] - 2030-01-20\n\n- gateway notes.\n")
+        (self.root / "clients/go/CHANGELOG.md").write_text("# C\n\n## 2030.1.1\n\n- go notes.\n")
+        text = release.notes(scheme("2030.1.1"), self.root)
+        self.assertIn("go notes.", text)
+        self.assertIn("## Rust client\n\nNo changes in this release; the latest version is 2030.1.0.", text)
+        self.assertNotIn("rust notes", text)
+
+    def test_move_notes_renames_only_the_clients_that_move(self):
+        release.bump(scheme("2030.2.0"), self.root, move_notes=True, today=datetime.date(2030, 2, 3),
+                     clients={"python"})
+        self.assertIn("## 2030.2.0\n", self.read("clients/python/CHANGELOG.md"))
+        self.assertIn("## 2030.1.0\n", self.read("clients/rust/CHANGELOG.md"))
+        self.assertIn("## [2030.2.0] - 2030-02-03", self.read("CHANGELOG.md"))
+
+    def test_move_notes_keeps_the_notes_of_a_client_that_carries_an_older_version(self):
+        # Rust carries the published 2030.1.0 while the gateway's release is
+        # being renumbered; a later change moves it, but its published
+        # section stays where it is.
+        release.bump(scheme("2030.1.5"), self.root, clients={"python"})
+        path = self.root / "CHANGELOG.md"
+        path.write_text(path.read_text().replace("## [2030.1.0]", "## [2030.1.5]"))
+        python = self.root / "clients/python/CHANGELOG.md"
+        python.write_text(python.read_text().replace("## 2030.1.0", "## 2030.1.5"))
+        release.bump(scheme("2030.2.0"), self.root, move_notes=True, today=datetime.date(2030, 2, 3),
+                     clients={"python", "rust"})
+        self.assertIn("## 2030.2.0\n", self.read("clients/python/CHANGELOG.md"))
+        rust = self.read("clients/rust/CHANGELOG.md")
+        self.assertIn("## 2030.1.0\n", rust)
+        self.assertNotIn("## 2030.2.0", rust)
+        self.assertIn("## [2030.2.0] - 2030-02-03", self.read("CHANGELOG.md"))
 
     def test_bump_leaves_dependency_versions_alone(self):
         before = json.loads(self.read("apps/admin/package-lock.json"))
@@ -173,7 +279,7 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("dates 2030.1.0 2030-02-01", found[0])
 
-    def test_check_wants_every_version_equal(self):
+    def test_check_wants_the_release_wide_versions_equal(self):
         found = release.problems(scheme("2030.1.1"), self.root)
         self.assertTrue(found)
         self.assertTrue(all("2030.1.1" in line or "v0.203001.1" in line for line in found))
@@ -230,12 +336,63 @@ class CommandLineTest(unittest.TestCase):
 
     def test_check_outputs_for_this_checkout(self):
         current = release.current()
-        code, out, err = self.run_main("check", f"v{current}")
-        self.assertEqual(code, 0, err)
-        values = dict(line.split("=", 1) for line in out.splitlines())
+        values = release.outputs(scheme(current), release.client_versions())
         self.assertEqual(values["version"], current)
-        self.assertEqual(values["go_module_tag"], f"clients/go/{scheme(current).go_module_version()}")
+        go = release.client_versions()["go"]
+        self.assertEqual(values["go_module_tag"], f"clients/go/{go.go_module_version()}")
         self.assertEqual(values["image_tags"].split(), scheme(current).image_tags())
+        self.assertEqual(release.problems(scheme(current)), [])
+
+
+class GitTest(unittest.TestCase):
+    """client_changed_since and changed_clients on a small repository."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for client in release.CLIENTS:
+            (self.root / "clients" / client).mkdir(parents=True)
+            (self.root / "clients" / client / "main.txt").write_text("one\n")
+            (self.root / "clients" / client / "CHANGELOG.md").write_text("notes\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first")
+        self.git("tag", "v2030.1.0")
+        self.git("tag", "v2030.2.0-rc.1")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+
+    def test_a_changelog_alone_is_not_a_change(self):
+        (self.root / "clients/go/CHANGELOG.md").write_text("more notes\n")
+        self.commit("notes")
+        self.assertIs(release.client_changed_since("go", "v2030.1.0", self.root), False)
+        self.assertEqual(release.changed_clients(self.root), set())
+
+    def test_a_changed_file_is_a_change_for_that_client_only(self):
+        (self.root / "clients/java/main.txt").write_text("two\n")
+        (self.root / "clients/rust/new.txt").write_text("new\n")
+        self.commit("code")
+        self.assertIs(release.client_changed_since("java", "v2030.1.0", self.root), True)
+        self.assertIs(release.client_changed_since("python", "v2030.1.0", self.root), False)
+        self.assertEqual(release.changed_clients(self.root), {"java", "rust"})
+
+    def test_the_newest_release_tag_skips_pre_releases(self):
+        self.assertEqual(release.newest_release_tag(self.root), "v2030.1.0")
+        self.git("tag", "v2030.1.1")
+        self.assertEqual(release.newest_release_tag(self.root), "v2030.1.1")
+
+    def test_an_unknown_tag_or_no_repository_is_unknown(self):
+        self.assertIsNone(release.client_changed_since("go", "v1999.1.0", self.root))
+        self.assertIsNone(release.client_changed_since("go", "v2030.1.0", Path(tempfile.gettempdir()) / "no-such-dir"))
+
+    def test_with_no_release_tag_every_client_counts_as_changed(self):
+        self.git("tag", "-d", "v2030.1.0")
+        self.assertEqual(release.changed_clients(self.root), set(release.CLIENTS))
 
 
 if __name__ == "__main__":

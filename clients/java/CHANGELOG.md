@@ -2,10 +2,20 @@
 
 All notable changes to this client. Each release has a `## <version>` section,
 which becomes its GitHub release notes (`clients/release/changelog.py`).
-Since 2026.11.0 the client is released with the gateway, under the same
-calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md); a
+Since 2026.11.0 the client is released with the gateway, under the
+calendar version (YYYY.M.PATCH, see the repository's CHANGELOG.md) of the
+release that last changed it: a release that doesn't change the client has
+no section here and doesn't publish it again; a
 `### Breaking` heading marks a change that needs code changes. The client
 implements the gateway's inference contract 1.0.0.
+
+## 2026.12.23
+
+### Changed
+
+- The Maven Central publish waits up to 100 minutes for Central to validate
+  and publish the bundle (`waitMaxTime` 6000 seconds), up from 50. The
+  client's code is unchanged.
 
 ## 2026.12.22
 
@@ -30,8 +40,6 @@ No changes to this client; it is released with the gateway under the same versio
 ## 2026.12.17
 
 No changes to this client; it is released with the gateway under the same version.
-
-## Unreleased
 
 ## 2026.12.16
 

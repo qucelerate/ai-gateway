@@ -122,10 +122,17 @@ describe('model agreements panel', () => {
     expect(url).toBe(`${AGREEMENTS}/accept`);
     expect(JSON.parse(String(init.body))).toEqual({ models: [{ model: 'anthropic.claude-haiku-5-5', offer_id: 'offer-haiku' }], verify: false });
     expect(new Headers(init.headers).get('Idempotency-Key')).toBeTruthy();
-    const results = container.querySelector('section[aria-label="Acceptance results"]')!;
-    expect(results.textContent).toContain('Accepted');
-    expect(results.textContent).toContain('Pending with AWS');
+    // The result shows in the model's own row, not in a second table.
+    expect(container.querySelector('section[aria-label="Acceptance results"]')).toBeNull();
+    expect(container.querySelectorAll('[aria-label^="Model agreements of"]')).toHaveLength(1);
+    expect(statusOf('anthropic.claude-haiku-5-5')).toContain('Accepted');
+    expect(statusOf('anthropic.claude-haiku-5-5')).toContain('Pending with AWS');
   });
+
+  /** The Status cell of a model's row in the agreements table. */
+  const statusOf = (model: string) => Array.from(container.querySelectorAll('[aria-label^="Model agreements of"] .data-row'))
+    .find(row => row.querySelector('code')?.textContent === model)
+    ?.querySelector('[data-label="Status"]')?.textContent ?? '';
 
   const choose = (model: string, value: string) => act(() => {
     const select = container.querySelector(`[aria-label="Offer for ${model}"]`) as HTMLSelectElement;
@@ -212,7 +219,7 @@ describe('model agreements panel', () => {
     const keys = posts().map(([, init]) => new Headers((init as RequestInit).headers).get('Idempotency-Key'));
     expect(keys).toHaveLength(3);
     expect(new Set(keys).size).toBe(1);
-    expect(container.querySelector('section[aria-label="Acceptance results"]')!.textContent).toContain('Accepted');
+    expect(statusOf('anthropic.claude-haiku-5-5')).toContain('Accepted');
     answers = [];
   });
 
@@ -237,14 +244,14 @@ describe('model agreements panel', () => {
       await settle();
       expect(gets()).toBe(before + 1);
       // The results and the table stay, with the error beside them.
-      expect(container.querySelector('section[aria-label="Acceptance results"]')).not.toBeNull();
+      expect(statusOf('anthropic.claude-haiku-5-5')).toContain('Accepted');
       expect(container.querySelector('[aria-label="Model agreements of bedrock-1"]')).not.toBeNull();
       fail = false;
       act(() => { vi.advanceTimersByTime(20_000); });
       await settle();
       expect(gets()).toBe(before + 2);
       expect(container.textContent).toContain('Available, not yet called');
-      expect(container.querySelector('section[aria-label="Acceptance results"]')).not.toBeNull();
+      expect(statusOf('anthropic.claude-haiku-5-5')).toContain('Accepted');
     } finally {
       vi.useRealTimers();
     }

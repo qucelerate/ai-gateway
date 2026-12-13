@@ -7,7 +7,7 @@
 // prompt for its language, so any text typed in the playground yields code
 // that compiles and sends exactly that text.
 
-import { CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
+import { PYTHON_CLIENT_VERSION, RUST_CLIENT_VERSION, JAVA_CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
 
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 /** A call the model made (D-032), as a response returns it. */
@@ -438,7 +438,7 @@ function pyKwargs(request: PlaygroundRequest): string {
 
 const python: Record<CodeStyle, Generator> = {
   client: (request, baseUrl, stream) => ({
-    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+${imageSetup(request)}`,
+    setup: `pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+${imageSetup(request)}`,
     code: [
       'import os',
       ...(hasMedia(request) ? ['from pathlib import Path'] : []),
@@ -704,7 +704,7 @@ const rust: Record<CodeStyle, Generator> = {
       setup: [
         '# Cargo.toml',
         '[dependencies]',
-        `qucelerate-ai-gateway = "=${CLIENT_VERSION}"`,
+        `qucelerate-ai-gateway = "=${RUST_CLIENT_VERSION}"`,
         'tokio = { version = "1", features = ["macros", "rt-multi-thread"] }',
         ...(stream ? ['futures-util = "0.3"'] : []),
         ...(request.tools?.some(tool => tool.function.parameters !== undefined) ? ['serde_json = "1"'] : []),
@@ -1205,7 +1205,7 @@ const java: Record<CodeStyle, Generator> = {
       ...(request.tool_choice !== undefined ? ['ToolChoice'] : []),
     ];
     return {
-      setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).${imageSetup(request)}`,
+      setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${JAVA_CLIENT_VERSION} (Maven Central).${imageSetup(request)}`,
       code: [
         'import com.qucelerate.aigateway.ChatRequest;',
         ...(stream ? ['import com.qucelerate.aigateway.ChatStream;'] : ['import com.qucelerate.aigateway.ChatResponse;']),

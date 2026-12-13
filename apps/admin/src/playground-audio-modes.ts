@@ -4,7 +4,7 @@
 // them.
 
 import type { CatalogDeployment, CatalogPrice, CatalogRoute, ProviderFamily } from './api';
-import { CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
+import { PYTHON_CLIENT_VERSION, RUST_CLIENT_VERSION, JAVA_CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
 import { InferenceError, type Usage } from './playground-api';
 import {
   cString, goRawString, javaString, jsonString, rustString, shellQuoted, syntaxOf,
@@ -320,9 +320,9 @@ const rustIdempotency = [
   '    let idempotency_key = format!("{:016x}{:x}", random, SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());',
 ];
 const rustRawSetup = '# Cargo.toml\n[dependencies]\nreqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }\nserde_json = "1"';
-const rustClientSetup = `# Cargo.toml\n[dependencies]\nqucelerate-ai-gateway = "=${CLIENT_VERSION}"\ntokio = { version = "1", features = ["macros", "rt-multi-thread"] }`;
+const rustClientSetup = `# Cargo.toml\n[dependencies]\nqucelerate-ai-gateway = "=${RUST_CLIENT_VERSION}"\ntokio = { version = "1", features = ["macros", "rt-multi-thread"] }`;
 const goClientSetup = `go get github.com/qucelerate/ai-gateway/clients/go@${GO_MODULE_VERSION}  # Go 1.22+`;
-const javaClientSetup = `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).`;
+const javaClientSetup = `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${JAVA_CLIENT_VERSION} (Maven Central).`;
 
 /** Go lines that make a random idempotency key and send `req`. */
 const goSend = [
@@ -375,7 +375,7 @@ const cKeyCheck = [
 
 const transcriptionClients: Partial<Record<Language, Generator<TranscriptionRequest>>> = {
   python: (request, _url, base) => ({
-    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+. ${clipSetup(request)}`,
+    setup: `pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+. ${clipSetup(request)}`,
     code: [
       'import os',
       '',
@@ -743,7 +743,7 @@ const rustFormats: Record<SpeechFormat, string> = { mp3: 'Mp3', opus: 'Opus', aa
 
 const speechClients: Partial<Record<Language, Generator<SpeechRequest>>> = {
   python: (request, _url, base) => ({
-    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+`,
+    setup: `pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+`,
     code: [
       'import os',
       '',

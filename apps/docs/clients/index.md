@@ -1,6 +1,6 @@
 # Client libraries
 
-**Status: experimental.** The clients are released with the gateway and carry its version (see [versions](#versions)). Their APIs may still change; a change that needs code changes is listed under **Breaking** in the release notes. The HTTP contract they call is [stable](/reference/compatibility.md).
+**Status: experimental.** The clients are released with the gateway: a release publishes the clients it changed, and each carries the version of the release that last changed it, so a client may be older than the gateway (see [versions](#versions)). Their APIs may still change; a change that needs code changes is listed under **Breaking** in the release notes. The HTTP contract they call is [stable](/reference/compatibility.md).
 
 The gateway is an HTTP API, so a client library is optional: anything that sends the documented requests works. The libraries save writing the idempotency, retry, error and SSE handling yourself. Each one is a transport wrapper; authorization, budgets, routing and settlement stay on the gateway.
 
@@ -24,13 +24,13 @@ cargo add qucelerate-ai-gateway@=2026.12.22                        # Rust
 go get github.com/qucelerate/ai-gateway/clients/go@v0.202612.22    # Go
 ```
 
-For Java, add the dependency `com.qucelerate:qucelerate-ai-gateway:2026.12.22` to your Maven or Gradle build:
+For Java, add the dependency `com.qucelerate:qucelerate-ai-gateway:2026.12.23` to your Maven or Gradle build:
 
 ```xml
 <dependency>
   <groupId>com.qucelerate</groupId>
   <artifactId>qucelerate-ai-gateway</artifactId>
-  <version>2026.12.22</version>
+  <version>2026.12.23</version>
 </dependency>
 ```
 

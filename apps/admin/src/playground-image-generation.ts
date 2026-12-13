@@ -4,7 +4,7 @@
 // admin session) and the code that makes it.
 
 import type { CatalogDeployment, CatalogPrice, CatalogRoute, ImageOption } from './api';
-import { CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
+import { PYTHON_CLIENT_VERSION, RUST_CLIENT_VERSION, JAVA_CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
 import { InferenceError, estimateCost, type Usage } from './playground-api';
 import {
   cString, goRawString, javaString, jsonString, languages, rustString, shellQuoted, syntaxOf,
@@ -234,7 +234,7 @@ const clientGenerators: Partial<Record<Language, ImageGenerator>> = {
       ...(request.output_format !== undefined ? [`output_format=${jsonString(request.output_format)}`] : []),
     ];
     return {
-      setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+`,
+      setup: `pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+`,
       code: [
         'import os',
         '',
@@ -261,7 +261,7 @@ const clientGenerators: Partial<Record<Language, ImageGenerator>> = {
       setup: [
         '# Cargo.toml',
         '[dependencies]',
-        `qucelerate-ai-gateway = "=${CLIENT_VERSION}"`,
+        `qucelerate-ai-gateway = "=${RUST_CLIENT_VERSION}"`,
         'tokio = { version = "1", features = ["macros", "rt-multi-thread"] }',
       ].join('\n'),
       code: [
@@ -344,7 +344,7 @@ const clientGenerators: Partial<Record<Language, ImageGenerator>> = {
     };
   },
   java: (request, _url, base) => ({
-    setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).`,
+    setup: `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${JAVA_CLIENT_VERSION} (Maven Central).`,
     code: [
       'import com.qucelerate.aigateway.GatewayClient;',
       'import com.qucelerate.aigateway.ImageGenerationRequest;',

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogDeployment, CatalogRoute } from './api';
-import { CLIENT_VERSION } from './client-versions';
+import { PYTHON_CLIENT_VERSION } from './client-versions';
 import { tokenize } from './code-highlight';
 import { cosine, embeddingInputs, embeddingLanguages, embeddingModels, embeddingSnippet, MAX_EMBEDDING_INPUTS } from './playground-embeddings';
 
@@ -56,6 +56,6 @@ describe('playground embeddings', () => {
 
   it('installs the Python client of this release', () => {
     expect(embeddingSnippet('python', 'client', 'embed', ['a'], 'https://gw.example').setup)
-      .toBe(`pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+`);
+      .toBe(`pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+`);
   });
 });

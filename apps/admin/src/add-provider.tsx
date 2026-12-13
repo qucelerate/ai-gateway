@@ -56,13 +56,17 @@ export function AddProvider({ organizationId, sources, onAdded, ...signIn }: Sig
   sources: AddSource[];
   /** Called once the release is active, with what was added and the
    * accounts it declares, so the connection can be saved for them at once. */
-  onAdded: (summary: string, accounts: ProviderAccount[]) => void;
+  onAdded: (summary: string, accounts: ProviderAccount[], models: Record<string, string[]>) => void;
 }) {
   // Each listed model, with the source serving it; a model listed twice is
   // offered by the first source that lists it.
   const listed: { model: VerifiedModel; source: AddSource }[] = [];
   for (const source of sources) {
     for (const model of source.verification.models ?? []) {
+      // A model only a profile calls is offered through its profiles (a
+      // call to its own identifier is refused), and an endpoint serving
+      // what the gateway does not call is not offered at all.
+      if (model.availability === 'profile_only' || model.availability === 'endpoint_only') continue;
       if (!listed.some(entry => entry.model.model === model.model)) listed.push({ model, source });
     }
   }
@@ -135,6 +139,7 @@ export function AddProvider({ organizationId, sources, onAdded, ...signIn }: Sig
     onAdded(
       `Added ${names} with ${choices.length === 1 ? 'one model' : `${choices.length} models`}; release ${release.version} is active.`,
       adding.map(({ source, picked }) => ({ id: '', release_id: release.id, adapter_instance_key: source.accountKey, family: source.family, deployment_count: picked.length })),
+      Object.fromEntries(adding.map(({ source, picked }) => [source.accountKey, picked.map(choice => choice.model)])),
     );
   };
 

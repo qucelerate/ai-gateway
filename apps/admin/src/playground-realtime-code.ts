@@ -3,7 +3,7 @@
 // it has one; and a minimal session, in browser JavaScript with the secret
 // and in Python (`websockets`) with the key.
 
-import { CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
+import { PYTHON_CLIENT_VERSION, RUST_CLIENT_VERSION, JAVA_CLIENT_VERSION, GO_MODULE_VERSION } from './client-versions';
 import {
   cString, goRawString, javaString, jsonString, rustString, shellQuoted, syntaxOf,
   type CodeStyle, type Language, type Snippet,
@@ -17,10 +17,10 @@ type Generator = (request: ClientSecretRequest, url: string, base: string) => { 
 const REPO = 'https://github.com/qucelerate/ai-gateway';
 const CPP_SETUP = `C++17. Build and install the C client from ${REPO} (clients/c: cmake -B build && cmake --build build && cmake --install build), then link qucelerate::ai-gateway or pkg-config qucelerate-ai-gateway.`;
 const KEY_NOTE = 'Run it on your server, never in the browser: it holds the key.';
-const rustClientSetup = `# Cargo.toml\n[dependencies]\nqucelerate-ai-gateway = "=${CLIENT_VERSION}"\ntokio = { version = "1", features = ["macros", "rt-multi-thread"] }`;
+const rustClientSetup = `# Cargo.toml\n[dependencies]\nqucelerate-ai-gateway = "=${RUST_CLIENT_VERSION}"\ntokio = { version = "1", features = ["macros", "rt-multi-thread"] }`;
 const rustRawSetup = '# Cargo.toml\n[dependencies]\nreqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }\nserde_json = "1"';
 const goClientSetup = `go get github.com/qucelerate/ai-gateway/clients/go@${GO_MODULE_VERSION}  # Go 1.22+`;
-const javaClientSetup = `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${CLIENT_VERSION} (Maven Central).`;
+const javaClientSetup = `Java 17+. Depend on com.qucelerate:qucelerate-ai-gateway:${JAVA_CLIENT_VERSION} (Maven Central).`;
 
 /** The request body as JSON, `indent` spaces deep, with U+2028 and U+2029
  * escaped for JavaScript. */
@@ -34,7 +34,7 @@ const goCheck = ['\tif err != nil {', '\t\tlog.Fatal(err)', '\t}'];
 
 const clients: Partial<Record<Language, Generator>> = {
   python: (request, _url, base) => ({
-    setup: `pip install qucelerate-ai-gateway==${CLIENT_VERSION}  # Python 3.10+. ${KEY_NOTE}`,
+    setup: `pip install qucelerate-ai-gateway==${PYTHON_CLIENT_VERSION}  # Python 3.10+. ${KEY_NOTE}`,
     code: [
       'import os',
       '',

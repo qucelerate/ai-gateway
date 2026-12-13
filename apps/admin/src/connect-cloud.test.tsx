@@ -631,6 +631,182 @@ describe('connect a cloud', () => {
     expect(button('Add bedrock-123456789012 and activate')).toBeDefined();
   });
 
+  it('offers a model only a profile calls through its profile', async () => {
+    verified = { ...connected, models: [{ model: 'amazon.nova-micro-v1:0', display_name: null, availability: 'profile_only' }, { model: 'us.amazon.nova-micro-v1:0', display_name: null, availability: 'listed' }] };
+    await verifyAws();
+    expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['us.amazon.nova-micro-v1:0']);
+  });
+
+  it('accepts the agreements the added models need once the account is saved and checked', async () => {
+    const price = { source: 'aws-price-list:bedrock', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: [{ model: 'us.anthropic.claude-sonnet-5', display_name: null, price }, { model: 'us.amazon.nova-micro-v1:0', display_name: null, price }] };
+    const key = 'bedrock-123456789012';
+    let job = 'running';
+    const sonnet = {
+      model: 'anthropic.claude-sonnet-5', unblocks: ['us.anthropic.claude-sonnet-5'], deployments: [], agreement_required: true, offers_error: null, agreement: null,
+      offers: [{ offer_id: 'offer-sonnet', rate_card: [], rate_card_region: null, rate_card_total: 0, legal_url: null, refund_policy: null, agreement_duration: null }],
+    };
+    // Another of the account's models needing one, not added now: not shown.
+    const other = { ...sonnet, model: 'xai.grok-9', unblocks: ['xai.grok-9'], offers: [{ ...sonnet.offers[0], offer_id: 'offer-grok' }] };
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/catalog/sync-jobs') && init?.method === 'POST') return json({ id: 'job-1', adapter_instance_key: key, status: 'queued' }, 201);
+      if (url.endsWith('/catalog/sync-jobs/job-1')) return json({ id: 'job-1', adapter_instance_key: key, status: job });
+      if (url.endsWith(`/catalog/agreements/${key}`)) return json({ adapter_instance_key: key, family: 'bedrock', permission: 'granted', models: [sonnet, other] });
+      if (url.endsWith(`/catalog/agreements/${key}/accept`)) return json({ adapter_instance_key: key, results: [{ model: 'anthropic.claude-sonnet-5', offer_id: 'offer-sonnet', outcome: 'accepted', status: 'pending', reason: null, detail: null, provider_code: null }] });
+      return answer(url, init);
+    });
+    await verifyAws();
+    act(() => button('Select all').click());
+    accounts = [{ id: 'b', release_id: 'rel-2', adapter_instance_key: key, family: 'bedrock', deployment_count: 2 }];
+    act(() => button(`Add ${key} and activate`).click());
+    await settle();
+    // The check is polled on a timer from here on.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      act(() => button(`Save for ${key}`).click());
+      await settle();
+      // Agreements are known from the account's first check: it is awaited.
+      expect(container.textContent).toContain('checking which of the models you added need an agreement');
+      job = 'succeeded';
+      act(() => { vi.advanceTimersByTime(3_000); });
+      await settle();
+      const panel = container.querySelector(`[aria-label="Model agreements for ${key}"]`)!;
+      expect(Array.from(panel.querySelectorAll('.data-row code')).map(node => node.textContent)).toContain('anthropic.claude-sonnet-5');
+      expect(panel.textContent).not.toContain('xai.grok-9');
+      expect((panel.querySelector('[aria-label="Accept anthropic.claude-sonnet-5"]') as HTMLInputElement).checked).toBe(true);
+      act(() => button('Accept selected').click());
+      act(() => button('Accept and subscribe').click());
+      await settle();
+      const [[, accept]] = requests('POST', /\/accept$/);
+      expect(JSON.parse(String((accept as RequestInit).body))).toEqual({ models: [{ model: 'anthropic.claude-sonnet-5', offer_id: 'offer-sonnet' }], verify: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('chooses the added models once a later load lists them, when the first check did not start', async () => {
+    const price = { source: 'aws-price-list:bedrock', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: [{ model: 'us.anthropic.claude-sonnet-5', display_name: null, price }] };
+    const key = 'bedrock-123456789012';
+    const sonnet = {
+      model: 'anthropic.claude-sonnet-5', unblocks: ['us.anthropic.claude-sonnet-5'], deployments: [], agreement_required: true, offers_error: null, agreement: null,
+      offers: [{ offer_id: 'offer-sonnet', rate_card: [], rate_card_region: null, rate_card_total: 0, legal_url: null, refund_policy: null, agreement_duration: null }],
+    };
+    // Nothing recorded yet: the check that would record it did not start.
+    let listed: unknown[] = [];
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/catalog/sync-jobs') && init?.method === 'POST') {
+        return json({ type: 'x', code: 'sync_job_running', title: 'Conflict', status: 409, detail: 'running', instance: '', request_id: 'r' }, 409);
+      }
+      if (url.endsWith(`/catalog/agreements/${key}`)) return json({ adapter_instance_key: key, family: 'bedrock', permission: 'granted', models: listed });
+      return answer(url, init);
+    });
+    await verifyAws();
+    act(() => button('Select all').click());
+    accounts = [{ id: 'b', release_id: 'rel-2', adapter_instance_key: key, family: 'bedrock', deployment_count: 1 }];
+    act(() => button(`Add ${key} and activate`).click());
+    await settle();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      act(() => button(`Save for ${key}`).click());
+      await settle();
+      const panel = () => container.querySelector(`[aria-label="Model agreements for ${key}"]`)!;
+      // Not "no agreements needed": the first load is before the check.
+      expect(panel().textContent).toContain('Agreements not known yet');
+      expect(panel().textContent).not.toContain('No agreements needed');
+      listed = [sonnet];
+      act(() => { vi.advanceTimersByTime(20_000); });
+      await settle();
+      expect((panel().querySelector('[aria-label="Accept anthropic.claude-sonnet-5"]') as HTMLInputElement).checked).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says at once that no agreement is needed when the finished check lists none', async () => {
+    const price = { source: 'aws-price-list:bedrock', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: [{ model: 'us.amazon.nova-micro-v1:0', display_name: null, price }] };
+    const key = 'bedrock-123456789012';
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/catalog/sync-jobs') && init?.method === 'POST') return json({ id: 'job-1', adapter_instance_key: key, status: 'queued' }, 201);
+      if (url.endsWith('/catalog/sync-jobs/job-1')) return json({ id: 'job-1', adapter_instance_key: key, status: 'succeeded' });
+      if (url.endsWith(`/catalog/agreements/${key}`)) return json({ adapter_instance_key: key, family: 'bedrock', permission: 'granted', models: [] });
+      return answer(url, init);
+    });
+    await verifyAws();
+    act(() => button('Select all').click());
+    accounts = [{ id: 'b', release_id: 'rel-2', adapter_instance_key: key, family: 'bedrock', deployment_count: 1 }];
+    act(() => button(`Add ${key} and activate`).click());
+    await settle();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      act(() => button(`Save for ${key}`).click());
+      await settle();
+      const panel = container.querySelector(`[aria-label="Model agreements for ${key}"]`)!;
+      expect(panel.textContent).toContain('No agreements needed');
+      // And it stays settled: no reloads wait for models never listed.
+      const loads = () => requests('GET', new RegExp(`/catalog/agreements/${key}$`)).length;
+      const before = loads();
+      act(() => { vi.advanceTimersByTime(120_000); });
+      await settle();
+      expect(loads()).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['could not be started', 'not-started'],
+    ['failed', 'failed'],
+    ['has not finished', 'running'],
+    ['could not be followed', 'unreachable'],
+  ])('warns instead of saying no agreement is needed when the first check %s', async (said, how) => {
+    const price = { source: 'aws-price-list:bedrock', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+    verified = { ...connected, models: [{ model: 'us.anthropic.claude-sonnet-5', display_name: null, price }] };
+    const key = 'bedrock-123456789012';
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/catalog/sync-jobs') && init?.method === 'POST') {
+        return how === 'not-started'
+          ? json({ type: 'x', code: 'sync_job_running', title: 'Conflict', status: 409, detail: 'running', instance: '', request_id: 'r' }, 409)
+          : json({ id: 'job-1', adapter_instance_key: key, status: 'queued' }, 201);
+      }
+      if (url.endsWith('/catalog/sync-jobs/job-1')) {
+        return how === 'unreachable'
+          ? json({ type: 'x', code: 'internal', title: 'Error', status: 500, detail: 'down', instance: '', request_id: 'r' }, 500)
+          : json({ id: 'job-1', adapter_instance_key: key, status: how });
+      }
+      if (url.endsWith(`/catalog/agreements/${key}`)) return json({ adapter_instance_key: key, family: 'bedrock', permission: 'granted', models: [] });
+      return answer(url, init);
+    });
+    await verifyAws();
+    act(() => button('Select all').click());
+    accounts = [{ id: 'b', release_id: 'rel-2', adapter_instance_key: key, family: 'bedrock', deployment_count: 1 }];
+    act(() => button(`Add ${key} and activate`).click());
+    await settle();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      act(() => button(`Save for ${key}`).click());
+      await settle();
+      // A check still running is polled for its two minutes; the warning
+      // shows as soon as the panel gives up on it.
+      for (let tick = 0; tick < 45; tick += 1) {
+        act(() => { vi.advanceTimersByTime(3_000); });
+        await settle();
+      }
+      const panel = container.querySelector(`[aria-label="Model agreements for ${key}"]`)!;
+      expect(panel.textContent).toContain('Agreements not known yet');
+      expect(panel.textContent).toContain(said);
+      expect(panel.textContent).toContain('Check now');
+      expect(panel.textContent).not.toContain('No agreements needed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('chooses every priced model at once, and clears them', async () => {
     const price = { source: 'aws-price-list:bedrock', item: 'Claude 3 Haiku', currency: 'USD', input: '0.25', output: '1.25', cached_input: '0.25', cached_input_assumed: true, exact: false };
     verified = { ...connected, models: connected.models.map(model => ({ ...model, price })) };

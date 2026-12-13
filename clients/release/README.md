@@ -34,11 +34,14 @@ publishes everything (*Releasing*, below).
 
 ## Versions
 
-Every client carries the gateway's version: a calendar version
-`YYYY.M.PATCH` (`2026.11.0`; PATCH counts the releases of the month), with
-`-rc.N` for a pre-release. `release.py` is the one place that knows the
-scheme, and `release.py bump <version>` writes it everywhere. Each client's
-`CHANGELOG.md` has a `## <version>` section for every release, with a
+Every client's version is the gateway's version of the release that last
+changed it: a calendar version `YYYY.M.PATCH` (`2026.11.0`; PATCH counts the
+releases of the month), with `-rc.N` for a pre-release. `release.py` is the
+one place that knows the scheme. `release.py bump <version>` writes it to the
+release-wide components and to the clients that changed since the newest
+release tag (`--all-clients` moves every client); the others keep their
+version, which is already on their registry. Each client's `CHANGELOG.md`
+has a `## <version>` section for every version it carries, with a
 `### Breaking` heading for changes that need code changes.
 
 The Go module cannot use a major version of 2 or more without a `/v2`
@@ -62,14 +65,17 @@ artifact. A release calls it with the release's candidate images instead
 ## Releasing
 
 Clients are no longer released on their own: one tag, `v<version>`, releases
-the gateway and every client (`docs/release-process.md` in the private
+the gateway and the clients that changed (`docs/release-process.md` in the private
 repository has the whole procedure). In the public repository,
 `.github/workflows/release.yml` checks the tag (`release.py check`) and that
 the commit is on main, runs the release gate for every client and the
 compatibility run against the candidate images, and then makes one GitHub
-release, `v<version>`, holding every client's artifacts,
+release, `v<version>`, holding every client's artifacts (an unchanged
+client's are rebuilt at the version it carries, so their checksums can
+differ from the release that published that version),
 `compatibility-<version>.json` and `SHA256SUMS`, with every component's
-changelog section as its notes. A pre-release (`-rc.N`) becomes a GitHub
+changelog section as its notes (an unchanged client's say which version is
+the latest). A pre-release (`-rc.N`) becomes a GitHub
 pre-release; a full release becomes the repository's latest.
 
 ### Signatures and provenance
@@ -101,16 +107,17 @@ public key with the releases it signed.
 ## Registries
 
 After the GitHub release (which verifies the signatures) succeeds,
-`release.yml` publishes each client; each step first checks whether the
-version is already there and skips it, so a re-run completes a partial
-release:
+`release.yml` publishes each client at the version it carries; each step
+first checks whether that version is already there and skips it, so a re-run
+completes a partial release, and a client the release did not change, whose
+version is already out, is not published again:
 
 | Client | How | Environment | Credentials | Skipped when |
 | --- | --- | --- | --- | --- |
 | rust | `cargo publish --locked` | `crates-io` | crates.io trusted publishing (`rust-lang/crates-io-auth-action`, OIDC); the secret `CARGO_REGISTRY_TOKEN` instead, if set | the crates.io API has the version |
 | python | the gate's wheel and sdist, `pypa/gh-action-pypi-publish` (`skip-existing`) | `pypi` | PyPI trusted publishing (OIDC), no token | the PyPI JSON API lists both files |
 | java | `mvn -P release deploy` (javadoc jar, GPG signatures, `central-publishing-maven-plugin`) | `maven-central` | secrets `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` (a Central Portal user token), `MAVEN_GPG_PRIVATE_KEY` (armored), `MAVEN_GPG_PASSPHRASE` | the pom is on repo1.maven.org, or the Central Portal reports it published |
-| go | creates the tag `clients/go/v0.<YYYY><MM>.<PATCH>` on the tagged commit, then fetches `https://proxy.golang.org/github.com/qucelerate/ai-gateway/clients/go/@v/<module version>.info` so the proxy records it | none | the workflow's token (`contents: write`) | the tag exists on the same commit |
+| go | creates the tag `clients/go/v0.<YYYY><MM>.<PATCH>` on the tagged commit, then fetches `https://proxy.golang.org/github.com/qucelerate/ai-gateway/clients/go/@v/<module version>.info` so the proxy records it | none | the workflow's token (`contents: write`) | the tag exists on the same commit, or on an earlier release's when the release did not change the client |
 | c | the GitHub release only | `client-release` | the cosign key, as above | the release has the asset |
 
 Registry publishing cannot be undone (a crates.io, PyPI or Maven Central

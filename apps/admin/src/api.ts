@@ -1537,6 +1537,9 @@ export type VerifiedModel = {
   operations?: string[];
   images?: boolean;
   tools?: boolean;
+  /** `profile_only`: only an inference profile calls it; `endpoint_only`:
+   * an endpoint serving what the gateway does not call. */
+  availability?: 'listed' | 'unknown' | 'profile_only' | 'endpoint_only';
 };
 
 export type ApiProblem = {

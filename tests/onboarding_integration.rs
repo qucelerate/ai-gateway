@@ -248,6 +248,11 @@ impl gateway::domain::onboarding::CredentialProbe for FakeProbe {
             ProviderSecret::AwsAssumeRole { .. } => Ok(Probe::Listed {
                 models: vec![
                     DiscoveredModel::new("us.amazon.nova-micro-v1:0", Some("Nova Micro")).unwrap(),
+                    DiscoveredModel::new("amazon.nova-micro-v1:0", Some("Nova Micro"))
+                        .unwrap()
+                        .with_availability(
+                            gateway::domain::discovery::ModelAvailability::ProfileOnly,
+                        ),
                     DiscoveredModel::new("anthropic.claude-sonnet", None).unwrap(),
                     DiscoveredModel::new("amazon.nova-pro-v1:0", None)
                         .unwrap()
@@ -443,8 +448,13 @@ async fn verification_signs_in_only_for_owners_and_approved_principals() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers["cache-control"], "no-store");
     assert_eq!(body["status"], "connected");
-    assert_eq!(body["model_count"], 4);
-    let models: Vec<_> = body["models"].as_array().unwrap().iter().collect();
+    assert_eq!(body["model_count"], 5);
+    let mut models: Vec<_> = body["models"].as_array().unwrap().iter().collect();
+    // A foundation model only its profile calls says so.
+    assert_eq!(models[0]["model"], "amazon.nova-micro-v1:0");
+    assert_eq!(models[0]["availability"], "profile_only");
+    assert_eq!(models[4]["availability"], "listed");
+    models.remove(0);
     assert_eq!(models[0]["model"], "amazon.nova-pro-v1:0");
     // What each model certainly does: the listing's operations and image
     // input, and Claude's tools and images, which the gateway knows.

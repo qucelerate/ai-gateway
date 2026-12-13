@@ -5,7 +5,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 One tag, `v<version>`, releases everything: the gateway and admin console
 images, the Helm chart, the documentation site and the five client
-libraries, all carrying the same version. Versions are calendar versions,
+libraries. A client carries the version of the release that last changed it,
+and a release publishes only the clients it changed. Versions are calendar versions,
 `YYYY.M.PATCH`: the year, the month without a leading zero (`2026.11.0`,
 `2027.1.0`), then the number of the release within that month, from 0; a
 pre-release appends `-rc.N`. The version says when a
@@ -16,6 +17,38 @@ API's own compatibility promise is in the documentation's
 page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
+
+## [2026.12.23] - 2026-12-13
+
+### Added
+
+- Connecting AWS ends with accepting the AWS Marketplace agreements the
+  models just added need: once the account's first check records which do,
+  they are listed with their offers, chosen, ready to accept.
+
+### Changed
+
+- The agreements table shows each acceptance's result in the model's own
+  row, instead of in a second results table.
+- A release publishes to PyPI, crates.io, Maven Central and the Go module
+  proxy only the clients that changed since the previous release. A client
+  carries the version of the release that last changed it (`release.py bump`
+  moves the changed ones), the documentation and the console's code snippets
+  install that version, and the release notes say which version an unchanged
+  client is at. `release.py check` refuses a release whose older client has
+  changed since its version's tag.
+
+### Fixed
+
+- Connecting a Bedrock account no longer offers a foundation model only an
+  inference profile can call (such as `amazon.nova-micro-v1:0` in
+  us-east-2): its calls were refused with a validation error. Its
+  `us.`/`global.` profiles are offered instead. Verification's models gain
+  `availability`.
+- The Java client's Maven Central publish waits up to 100 minutes for Central
+  to validate and publish (`waitMaxTime` 6000 seconds), up from 50: Central
+  took 52 minutes to publish 2026.12.21, so the job gave up on a bundle that
+  was about to go out.
 
 ## [2026.12.22] - 2026-12-13
 
@@ -947,7 +980,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...main
+[2026.12.23]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...v2026.12.23
 [2026.12.22]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...v2026.12.22
 [2026.12.21]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...v2026.12.21
 [2026.12.20]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.19...v2026.12.20

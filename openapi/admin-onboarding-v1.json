@@ -428,7 +428,8 @@
                 "model",
                 "display_name",
                 "images",
-                "tools"
+                "tools",
+                "availability"
               ],
               "properties": {
                 "model": {
@@ -455,6 +456,16 @@
                 "tools": {
                   "type": "boolean",
                   "description": "Its chat certainly takes tool definitions (D-032)."
+                },
+                "availability": {
+                  "type": "string",
+                  "enum": [
+                    "listed",
+                    "unknown",
+                    "profile_only",
+                    "endpoint_only"
+                  ],
+                  "description": "Whether the model's own identifier can be called: `profile_only` for a Bedrock foundation model only an inference profile calls (the console offers its profiles instead), `endpoint_only` for an endpoint serving what the gateway does not call."
                 },
                 "price": {
                   "type": "object",

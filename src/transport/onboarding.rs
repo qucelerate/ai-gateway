@@ -296,6 +296,10 @@ struct VerifiedModel {
     images: bool,
     /// Its chat certainly takes tool definitions (D-032).
     tools: bool,
+    /// Whether its own identifier can be called: `profile_only` for a
+    /// Bedrock foundation model only an inference profile calls, which the
+    /// console offers through its profiles instead.
+    availability: crate::domain::discovery::ModelAvailability,
     /// Its published price, found as automatic offers find it; absent when
     /// no source prices it (never guessed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -510,6 +514,7 @@ async fn verify(
                             images: reads_images
                                 || crate::domain::catalog::takes_images(family, &model.model),
                             tools: crate::domain::catalog::takes_tools(family, &model.model),
+                            availability: model.availability,
                             model: model.model,
                             display_name: model.display_name,
                             price: price.and_then(VerifiedPrice::from_listed),
