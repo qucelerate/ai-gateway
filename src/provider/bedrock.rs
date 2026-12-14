@@ -289,6 +289,7 @@ impl BedrockAdapter {
         if messages.is_empty() {
             return Err(invalid_request());
         }
+        let messages = converse_turns(messages);
         let mut body = json!({ "messages": messages });
         if let Some(tool_config) = tool_config(request)? {
             body["toolConfig"] = tool_config;
@@ -1882,6 +1883,40 @@ fn reasoning_fields(model: &str, request: &ChatRequest) -> Result<Option<Value>,
     Err(unsupported())
 }
 
+/// What opens a conversation whose first turn is the assistant's: Converse
+/// refuses one that does not open with a user turn, which OpenAI-compatible
+/// clients send (an assistant's greeting first).
+const OPENING_USER_TURN: &str = ".";
+
+/// `messages` as Converse takes them: opening with a user turn (a minimal
+/// one is put before a leading assistant turn) and alternating, consecutive
+/// turns of one role joined into one, their blocks in order. Converse
+/// refuses a conversation that does either otherwise, which the Chat
+/// Completions contract accepts.
+fn converse_turns(messages: Vec<Value>) -> Vec<Value> {
+    let mut turns: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+    if messages
+        .first()
+        .is_some_and(|first| first["role"] == "assistant")
+    {
+        turns.push(json!({"role": "user", "content": [{"text": OPENING_USER_TURN}]}));
+    }
+    for message in messages {
+        match turns.last_mut() {
+            Some(last) if last["role"] == message["role"] => {
+                if let (Some(into), Some(blocks)) = (
+                    last["content"].as_array_mut(),
+                    message["content"].as_array(),
+                ) {
+                    into.extend(blocks.iter().cloned());
+                }
+            }
+            _ => turns.push(message),
+        }
+    }
+    turns
+}
+
 fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
     let mut system_seen = false;
     for (index, message) in request.messages.iter().enumerate() {
@@ -2651,6 +2686,51 @@ mod tests {
             connect_timeout: Duration::from_secs(1),
             max_response_bytes: 1024 * 1024,
         }
+    }
+
+    #[test]
+    fn a_conversation_opening_with_the_assistant_gets_a_user_turn_first() {
+        let request = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Be helpful."),
+                ChatMessage::text(ChatRole::Assistant, "Hi, how can I help?"),
+                ChatMessage::text(ChatRole::User, "Plan my week."),
+            ],
+            ..Default::default()
+        };
+        let body = adapter().request_body(&request).unwrap();
+        assert_eq!(body["system"], json!([{"text": "Be helpful."}]));
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "."}]},
+                {"role": "assistant", "content": [{"text": "Hi, how can I help?"}]},
+                {"role": "user", "content": [{"text": "Plan my week."}]},
+            ])
+        );
+    }
+
+    #[test]
+    fn consecutive_turns_of_one_role_are_joined() {
+        let request = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::User, "First."),
+                ChatMessage::text(ChatRole::User, "Second."),
+                ChatMessage::text(ChatRole::Assistant, "One."),
+                ChatMessage::text(ChatRole::Assistant, "Two."),
+                ChatMessage::text(ChatRole::User, "Third."),
+            ],
+            ..Default::default()
+        };
+        let body = adapter().request_body(&request).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"text": "First."}, {"text": "Second."}]},
+                {"role": "assistant", "content": [{"text": "One."}, {"text": "Two."}]},
+                {"role": "user", "content": [{"text": "Third."}]},
+            ])
+        );
     }
 
     #[test]

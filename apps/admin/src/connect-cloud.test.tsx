@@ -103,19 +103,94 @@ describe('connect a cloud', () => {
     .filter(([url]) => String(url).includes('/onboarding/verify'))
     .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
 
-  it('offers only the clouds the gateway can be trusted in', async () => {
+  const choices = () => Array.from(container.querySelectorAll('.cloud-choice')).map(node => node.querySelector('strong')?.textContent);
+  const renderAs = async (deploymentAdmin: boolean) => {
+    act(() => root.render(<ConnectCloud organizationId={ORG} deploymentAdmin={deploymentAdmin} />));
+    await settle();
+  };
+  const guide = () => container.querySelector('.cloud-setup-guide')?.textContent ?? '';
+
+  it('lists every cloud, marking the ones the gateway has no identity in', async () => {
     fetchMock.mockImplementation(async () => json({ aws: null, azure: null, google: summary.google }));
     await render();
-    expect(Array.from(container.querySelectorAll('.cloud-choice')).map(node => node.querySelector('strong')?.textContent)).toEqual(['Anthropic', 'OpenAI', 'Google Cloud']);
+    expect(choices()).toEqual(['Anthropic', 'OpenAI', 'Amazon Web Services', 'Microsoft Azure', 'Google Cloud']);
+    expect(button('Amazon Web Services').textContent).toContain('Needs setup by the gateway’s operator');
+    expect(button('Microsoft Azure').textContent).toContain('Needs setup by the gateway’s operator');
+    expect(button('Google Cloud').textContent).not.toContain('Needs setup');
+    // A configured cloud opens its wizard, unchanged.
+    act(() => button('Google Cloud').click());
+    expect(container.querySelector('.cloud-setup-guide')).toBeNull();
+    expect(document.getElementById('google-project')).not.toBeNull();
   });
 
   it('always offers Anthropic and OpenAI, which need no cloud identity', async () => {
     fetchMock.mockImplementation(async () => json({ aws: null, azure: null, google: null }));
     await render();
-    expect(Array.from(container.querySelectorAll('.cloud-choice')).map(node => node.querySelector('strong')?.textContent)).toEqual(['Anthropic', 'OpenAI']);
+    expect(choices()).toEqual(['Anthropic', 'OpenAI', 'Amazon Web Services', 'Microsoft Azure', 'Google Cloud']);
     expect(container.querySelector('h2')?.textContent).toBe('Connect a provider');
     expect(container.textContent).not.toContain('No cloud onboarding');
-    expect(container.textContent).toContain('Cloud accounts (AWS, Azure, Google Cloud) are offered once this gateway’s operator configures');
+    expect(container.textContent).not.toContain('GATEWAY_ONBOARDING');
+  });
+
+  it('tells a tenant admin the operator enables an unconfigured cloud first, without settings', async () => {
+    fetchMock.mockImplementation(async () => json({ aws: null, azure: null, google: null }));
+    await renderAs(false);
+    for (const cloud of ['Amazon Web Services', 'Microsoft Azure', 'Google Cloud']) {
+      act(() => button(cloud).click());
+      expect(guide()).toContain('The gateway’s operator has to enable this first');
+      expect(guide()).not.toMatch(/GATEWAY_|AZURE_|GOOGLE_|BEDROCK_/);
+      expect(container.querySelector('.cloud-setup-guide pre')).toBeNull();
+    }
+    expect(guide()).toContain('Google Cloud is not set up on this gateway yet');
+    // No wizard: nothing is asked of the gateway for it.
+    expect(document.getElementById('google-project')).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/onboarding/'))).toBe(false);
+  });
+
+  it('shows a deployment admin the operator’s AWS steps', async () => {
+    fetchMock.mockImplementation(async () => json({ aws: null, azure: summary.azure, google: summary.google }));
+    await renderAs(true);
+    act(() => button('Amazon Web Services').click());
+    expect(guide()).toContain('AWS is not set up on this gateway yet');
+    expect(guide()).not.toContain('has to enable this first');
+    expect(guide()).toContain('aws sts get-caller-identity');
+    expect(guide()).toContain('"Action": "sts:AssumeRole"');
+    expect(guide()).toContain('aws-bedrock-role-v3.yaml');
+    expect(guide()).toContain('GATEWAY_ONBOARDING_AWS_PRINCIPAL_ARN=arn:aws:iam::123456789012:role/example-gateway');
+    expect(guide()).toContain('GATEWAY_ONBOARDING_AWS_TEMPLATE_URL=');
+    expect(guide()).toContain('restart or redeploy the gateway');
+    expect(document.getElementById('aws-account')).toBeNull();
+    // Configured clouds still open their wizard.
+    act(() => button('Microsoft Azure').click());
+    expect(container.querySelector('.cloud-setup-guide')).toBeNull();
+  });
+
+  it('shows a deployment admin the Azure app commands, with this gateway’s consent redirect', async () => {
+    fetchMock.mockImplementation(async () => json({ aws: summary.aws, azure: null, google: summary.google }));
+    await renderAs(true);
+    act(() => button('Microsoft Azure').click());
+    const redirect = `${window.location.origin}/api/admin/v1/onboarding/azure/consent`;
+    const commands = container.querySelector('pre[aria-label="Azure CLI commands"]')?.textContent ?? '';
+    expect(commands).toContain('az ad app create');
+    expect(commands).toContain('--sign-in-audience AzureADMultipleOrgs');
+    expect(commands).toContain(`--web-redirect-uris "${redirect}"`);
+    expect(commands).toContain('az ad app credential reset');
+    const settings = container.querySelector('pre[aria-label="Azure settings"]')?.textContent ?? '';
+    expect(settings).toContain('AZURE_CLIENT_SECRET=');
+    expect(settings).toContain('GATEWAY_ONBOARDING_AZURE_CLIENT_ID=');
+    expect(settings).toContain(`GATEWAY_ORIGIN=${window.location.origin}`);
+    expect(guide()).toContain('secret store');
+  });
+
+  it('shows a deployment admin the Google service account and how the gateway signs in as it', async () => {
+    fetchMock.mockImplementation(async () => json({ aws: summary.aws, azure: summary.azure, google: null }));
+    await renderAs(true);
+    act(() => button('Google Cloud').click());
+    expect(guide()).toContain('gcloud iam service-accounts create gateway');
+    expect(guide()).toContain('GOOGLE_APPLICATION_CREDENTIALS');
+    expect(guide()).toContain('Workload Identity');
+    expect(guide()).toContain('GATEWAY_ONBOARDING_GOOGLE_SERVICE_ACCOUNT=gateway@example-project-123456.iam.gserviceaccount.com');
+    expect(document.getElementById('google-project')).toBeNull();
   });
 
   it('connects an OpenAI-compatible endpoint, with the operator\'s private origins offered', async () => {
@@ -127,7 +202,7 @@ describe('connect a cloud', () => {
       return json({}, init?.method ? 500 : 404);
     });
     await render();
-    expect(Array.from(container.querySelectorAll('.cloud-choice')).map(node => node.querySelector('strong')?.textContent)).toEqual(['Anthropic', 'OpenAI', 'OpenAI-compatible endpoint']);
+    expect(Array.from(container.querySelectorAll('.cloud-choice')).map(node => node.querySelector('strong')?.textContent)).toEqual(['Anthropic', 'OpenAI', 'Amazon Web Services', 'Microsoft Azure', 'Google Cloud', 'OpenAI-compatible endpoint']);
     act(() => button('OpenAI-compatible endpoint').click());
     expect(Array.from(container.querySelectorAll('#compatible-allowed option')).map(node => node.getAttribute('value'))).toEqual([`${origin}/v1`]);
     // Not a URL: no check is offered.

@@ -641,6 +641,7 @@ function Shell({
                 onSignIn={onSignIn}
                 signInError={signInError}
                 signInPending={signInPending}
+                deploymentAdmin={Boolean(me?.deployment_admin)}
             />
            </div>
           )}
@@ -719,10 +720,13 @@ function PageContent({
   onSignIn,
   signInError,
   signInPending,
+  deploymentAdmin,
 }: {
   page: Page;
   organizationId: string;
   userId: string;
+  /** Administers the deployment: shown the operator's side of cloud setup. */
+  deploymentAdmin: boolean;
   context: ContextSnapshot['confirmedContext'];
   onNavigate: (page: Page, tab?: string) => void;
   onSignIn: () => void;
@@ -753,7 +757,7 @@ function PageContent({
   }
   if (page === 'overview') return <OverviewScreen key={organizationId} organizationId={organizationId} onNavigate={onNavigate} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'policies') return <PoliciesScreen key={organizationId} organizationId={organizationId} role={context?.role} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
-  if (page === 'models' || page === 'connections') return <ProvidersScreen key={`${organizationId}-${page}`} section={page} organizationId={organizationId} role={context?.role} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
+  if (page === 'models' || page === 'connections') return <ProvidersScreen key={`${organizationId}-${page}`} section={page} organizationId={organizationId} role={context?.role} deploymentAdmin={deploymentAdmin} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'playground') return <PlaygroundScreen key={organizationId} organizationId={organizationId} userId={userId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'notifications') return <NotificationsScreen key={organizationId} organizationId={organizationId} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;
   if (page === 'usage') return <UsageScreen key={organizationId} organizationId={organizationId} role={context?.role} onSignIn={onSignIn} signInError={signInError} signInPending={signInPending} />;

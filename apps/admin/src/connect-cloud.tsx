@@ -46,8 +46,12 @@ import { onlyOnMantle } from './add-provider-form';
 import { ActionError, ReportError, loadFailed, type SignIn } from './screen-feedback';
 import { AppLink, Button, CheckOption, CopyButton, FormField, Select, TabPanel, Tabs, TextInput, buttonClass, Message } from './ui';
 import { AccessNote } from './cloud-access-note';
+import { CloudSetupGuide } from './cloud-setup-guide';
 
 type Props = SignIn & { organizationId: string };
+/** `deploymentAdmin`: the signed-in person administers the deployment, so a
+ * cloud the gateway has no identity in shows the operator's steps. */
+type ConnectProps = Props & { deploymentAdmin?: boolean };
 
 const cloudLabels: Record<Cloud, string> = { anthropic: 'Anthropic', openai: 'OpenAI', aws: 'Amazon Web Services', azure: 'Microsoft Azure', google: 'Google Cloud', 'openai-compatible': 'OpenAI-compatible endpoint' };
 const cloudModels: Record<Cloud, string> = {
@@ -78,7 +82,7 @@ export function problemOf(caught: unknown, detail: string): ApiProblem {
  * signing in as it will, and the credential is stored for a provider
  * account.
  */
-export function ConnectCloud({ organizationId, ...signIn }: Props) {
+export function ConnectCloud({ organizationId, deploymentAdmin = false, ...signIn }: ConnectProps) {
   const returned = useRef(consentReturn(window.location.search)).current;
   // A return for another organization waits, unread and in the address,
   // until that organization is selected (switching remounts this screen).
@@ -103,16 +107,17 @@ export function ConnectCloud({ organizationId, ...signIn }: Props) {
   }, [organizationId, attempt]);
   // API keys need no gateway cloud identity: Anthropic and OpenAI are
   // always offered, even while the onboarding summary loads or if it
-  // fails; each cloud only once its operator names one.
-  const clouds = summary ? (['aws', 'azure', 'google'] as const).filter(item => summary[item]) : [];
+  // fails. Once it loads, every cloud is listed; one the operator has named
+  // no identity for opens what that takes instead of the wizard.
+  const clouds = summary ? (['aws', 'azure', 'google'] as const) : [];
   const offered: Cloud[] = ['anthropic', 'openai', ...clouds, ...(summary?.openai_compatible !== undefined ? ['openai-compatible' as const] : [])];
+  const unset = (item: Cloud) => Boolean(summary) && (item === 'aws' || item === 'azure' || item === 'google') && !summary?.[item];
   return (
     <div className="connect-cloud">
       <div className="section-header">
         <div>
           <h2>Connect a provider</h2>
           <p className="muted">Let the gateway call models in your own accounts. Connect an Anthropic or OpenAI account with an API key, or a cloud account without a long-lived key: you create a role or grant in your cloud. Or connect any endpoint that speaks the OpenAI API, such as a model server you run. The gateway checks the connection before anything is saved.</p>
-          {summary && clouds.length === 0 && <p className="muted">Cloud accounts (AWS, Azure, Google Cloud) are offered once this gateway’s operator configures a cloud identity for tenants to trust (GATEWAY_ONBOARDING_*; see the operations guide).</p>}
         </div>
       </div>
       <div className="cloud-choices" role="radiogroup" aria-label="Provider">
@@ -120,6 +125,7 @@ export function ConnectCloud({ organizationId, ...signIn }: Props) {
           <button key={item} type="button" role="radio" aria-checked={cloud === item} className={cloud === item ? 'cloud-choice active' : 'cloud-choice'} onClick={() => setCloud(item)}>
             <strong>{cloudLabels[item]}</strong>
             <span className="muted">{cloudModels[item]}</span>
+            {unset(item) && <span className="cloud-choice-note">Needs setup by the gateway’s operator</span>}
           </button>
         ))}
       </div>
@@ -128,6 +134,7 @@ export function ConnectCloud({ organizationId, ...signIn }: Props) {
       {!problem && !summary && <Message kind="info">Loading cloud onboarding…</Message>}
       {(cloud === 'anthropic' || cloud === 'openai') && <ConnectDirect key={cloud} account={cloud} organizationId={organizationId} {...signIn} />}
       {cloud === 'aws' && summary?.aws && <ConnectAws organizationId={organizationId} {...signIn} />}
+      {(cloud === 'aws' || cloud === 'azure' || cloud === 'google') && unset(cloud) && <CloudSetupGuide key={cloud} cloud={cloud} deploymentAdmin={deploymentAdmin} />}
       {elsewhere && (
         <Message kind="info">Microsoft returned consent for another of your organizations. Switch to it to continue connecting Azure there.</Message>
       )}

@@ -18,6 +18,30 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.25] - 2026-12-13
+
+### Changed
+
+- Connect a provider always lists Amazon Web Services, Microsoft Azure and
+  Google Cloud. A cloud the gateway's operator has not set up yet is marked
+  *Needs setup by the gateway's operator* and opens a page instead of
+  disappearing: deployment admins see the operator's steps (the AWS
+  identity to trust and the template to publish, the `az` commands for the
+  multi-tenant Entra app with this gateway's consent redirect URI, the
+  Google service account and how the gateway authenticates as it, the
+  settings to set and that a restart applies them); other administrators
+  are told the operator has to enable the cloud first. A configured cloud
+  opens the same wizard as before (#608).
+
+### Fixed
+
+- Bedrock chat accepts a conversation that opens with an assistant turn,
+  such as an assistant's greeting, and one with consecutive turns of one
+  role: Converse refuses both, so they failed as an opaque
+  `422 provider_invalid_request`. A minimal user turn now goes before a
+  leading assistant turn, and consecutive turns of one role are joined
+  (#609).
+
 ## [2026.12.24] - 2026-12-13
 
 ### Added
@@ -1000,7 +1024,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.25...main
+[2026.12.25]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...v2026.12.25
 [2026.12.24]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...v2026.12.24
 [2026.12.23]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...v2026.12.23
 [2026.12.22]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...v2026.12.22

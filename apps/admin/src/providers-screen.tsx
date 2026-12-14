@@ -54,7 +54,7 @@ const sectionKeys: Record<CatalogSection, Tab[]> = {
 export const catalogSectionOf = (tab: string): CatalogSection => (sectionKeys.connections.includes(tab as Tab) ? 'connections' : 'models');
 type Props = SignIn & { organizationId: string };
 /** `role` is the confirmed context's; it only decides which controls show. */
-type ScreenProps = Props & { role?: string | null };
+type ScreenProps = Props & { role?: string | null; deploymentAdmin?: boolean };
 
 export const familyLabels: Record<ProviderFamily, string> = {
   openai: 'OpenAI',
@@ -80,7 +80,7 @@ export function perMillion(perToken: number, currency: string): string {
   return formatMoney(perToken * 1_000_000, currency);
 }
 
-export function ProvidersScreen({ role, section = 'models', ...props }: ScreenProps & { section?: CatalogSection }) {
+export function ProvidersScreen({ role, deploymentAdmin, section = 'models', ...props }: ScreenProps & { section?: CatalogSection }) {
   const tabs = catalogTabs[section];
   const [tab, setTab] = useRouteTab(sectionKeys[section], tabs[0][0]);
   // `/admin/models/card/<model>` opens that model's card.
@@ -102,7 +102,7 @@ export function ProvidersScreen({ role, section = 'models', ...props }: ScreenPr
       {tab === 'discovery' && <Discovery {...props} canChange={offersChanges(role)} onOpenTab={openTab} familyLabels={familyLabels} />}
       {tab === 'availability' && <Availability {...props} familyLabels={familyLabels} canChange={offersChanges(role)} />}
       {tab === 'evaluations' && <EvaluationsSection {...props} canChange={offersChanges(role)} />}
-      {tab === 'connect' && <ConnectCloud {...props} />}
+      {tab === 'connect' && <ConnectCloud {...props} deploymentAdmin={deploymentAdmin} />}
       {tab === 'credentials' && <Credentials {...props} />}
       {tab === 'releases' && <Releases {...props} />}
       {tab === 'trust' && <Trust {...props} />}
