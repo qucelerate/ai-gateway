@@ -33,6 +33,8 @@ import {
 } from './ui';
 import { OrganizationScreen } from './organization-screen';
 import { EndUsersSection } from './end-users-section';
+import { ModelAccessEditor } from './model-access-editor';
+import { offersBudgetChanges } from './write-access';
 
 const apiKeyScopes: ApiKeyScope[] = ['Inference', 'Embeddings', 'CatalogRead', 'AdminRead', 'Mcp'];
 
@@ -52,7 +54,7 @@ export function IdentitiesScreen({ organizationId, userId, context }: { organiza
       {/* The kind is chosen in the side navigation. */}
       <div className="page-section">
         {tab === 'service-accounts'
-          ? <ServiceAccountsPanel organizationId={organizationId} />
+          ? <ServiceAccountsPanel organizationId={organizationId} canChangeAccess={offersBudgetChanges(context.role)} />
           : tab === 'end-users'
           ? <EndUsersByApp organizationId={organizationId} />
           : <OrganizationScreen section="agents" organizationId={organizationId} userId={userId} context={context} />}
@@ -147,7 +149,8 @@ function useOpenAccount(): [string, (id: string) => void] {
 
 /** Service accounts as a table (disabled ones hidden unless asked for), each
  * opening its own page with its keys and end users. */
-function ServiceAccountsPanel({ organizationId }: { organizationId: string }) {
+/** `canChangeAccess`: whether the role may change model access (`budget_write`). */
+function ServiceAccountsPanel({ organizationId, canChangeAccess }: { organizationId: string; canChangeAccess: boolean }) {
   const [openId, openAccount] = useOpenAccount();
   const [showDisabled, setShowDisabled] = useState(false);
   const accounts = useCollection(
@@ -193,6 +196,7 @@ function ServiceAccountsPanel({ organizationId }: { organizationId: string }) {
           key={`${organizationId}-${openId}`}
           organizationId={organizationId}
           accountId={openId}
+          canChangeAccess={canChangeAccess}
           mutation={mutation}
           onBack={() => { mutation.clearResult(); openAccount(''); }}
           onChanged={() => accounts.load(true)}
@@ -357,6 +361,7 @@ function ServiceAccountList({
 function ServiceAccountPage({
   organizationId,
   accountId,
+  canChangeAccess,
   mutation,
   onBack,
   onChanged,
@@ -366,6 +371,7 @@ function ServiceAccountPage({
 }: {
   organizationId: string;
   accountId: string;
+  canChangeAccess: boolean;
   mutation: ReturnType<typeof useMutationState<unknown>>;
   onBack: () => void;
   onChanged: () => void;
@@ -409,6 +415,7 @@ function ServiceAccountPage({
       <ServiceAccountDetail
         account={account}
         organizationId={organizationId}
+        canChangeAccess={canChangeAccess}
         mutation={mutation}
         onSuccess={() => { setAttempt(count => count + 1); onChanged(); }}
         onReveal={onReveal}
@@ -422,6 +429,7 @@ function ServiceAccountPage({
 function ServiceAccountDetail({
   account,
   organizationId,
+  canChangeAccess,
   mutation,
   onSuccess,
   onReveal,
@@ -430,6 +438,7 @@ function ServiceAccountDetail({
 }: {
   account: ServiceAccount;
   organizationId: string;
+  canChangeAccess: boolean;
   mutation: ReturnType<typeof useMutationState<unknown>>;
   onSuccess: () => void;
   onReveal: (secret: string, label: string, requestId: string | undefined, account: ServiceAccount) => void;
@@ -624,6 +633,8 @@ function ServiceAccountDetail({
         </Message>
       )}
 
+      <ModelAccessEditor organizationId={organizationId} scope="service-account" scopeId={account.id} canChange={canChangeAccess} />
+
       <Tabs id="account-sections" label="Service account sections" tabs={accountSections} value={section} onChange={setSection} />
       {section === 'end-users' ? (
         <TabPanel id="account-sections" value={section}>
@@ -654,7 +665,7 @@ function ServiceAccountDetail({
           columns={keyColumns}
           rows={keys.items}
           rowKey={key => key.id}
-          detail={key => <KeyDetail apiKey={key} budgets={keyBudgets} limits={keyLimits} />}
+          detail={key => <KeyDetail organizationId={organizationId} apiKey={key} budgets={keyBudgets} limits={keyLimits} canChangeAccess={canChangeAccess} />}
           actions={key => (
             <>
               <Button variant="ghost" onClick={() => setRotatingKey(key)}>
@@ -901,9 +912,16 @@ function idempotencyLabel(key: ApiKey) {
 }
 
 /** A key's identifiers and lifecycle, in full. */
-function KeyDetail({ apiKey, budgets, limits }: { apiKey: ApiKey; budgets: Map<string, BudgetPolicy> | null; limits: Map<string, RateLimitPolicy> | null }) {
+function KeyDetail({ organizationId, apiKey, budgets, limits, canChangeAccess }: {
+  organizationId: string;
+  apiKey: ApiKey;
+  budgets: Map<string, BudgetPolicy> | null;
+  limits: Map<string, RateLimitPolicy> | null;
+  canChangeAccess: boolean;
+}) {
   const when = (value: string | null) => (value ? <span title={value}>{new Date(value).toLocaleString()}</span> : <span className="muted">—</span>);
   return (
+    <>
     <dl className="detail-list">
       <dt>Key ID</dt><dd><code>{apiKey.id}</code></dd>
       <dt>Replaces</dt><dd>{apiKey.successor_of ? <code>{apiKey.successor_of}</code> : <span className="muted">—</span>}</dd>
@@ -933,6 +951,9 @@ function KeyDetail({ apiKey, budgets, limits }: { apiKey: ApiKey; budgets: Map<s
         </>
       )}
     </dl>
+    {/* A revoked key serves no request, so its list is moot. */}
+    {apiKey.status !== 'revoked' && <ModelAccessEditor organizationId={organizationId} scope="api-key" scopeId={apiKey.id} canChange={canChangeAccess} />}
+    </>
   );
 }
 

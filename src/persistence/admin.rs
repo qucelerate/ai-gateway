@@ -996,6 +996,7 @@ async fn validate_target_scope(
             | AuditTargetResource::PriceOverride
             | AuditTargetResource::RateLimitPolicy
             | AuditTargetResource::BudgetPolicy
+            | AuditTargetResource::ModelAccess
             | AuditTargetResource::WebhookEndpoint
             | AuditTargetResource::WebhookDelivery
             | AuditTargetResource::CatalogSyncJob
@@ -1148,6 +1149,17 @@ async fn validate_target_scope(
         (AuditTargetResource::BudgetPolicy, None) => (
             sqlx::query_scalar::<_, Uuid>(
                 "SELECT id FROM gateway.budget_policy
+                 WHERE organization_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(request.organization_id.0)
+            .bind(request.target_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+            false,
+        ),
+        (AuditTargetResource::ModelAccess, None) => (
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM gateway.model_access
                  WHERE organization_id = $1 AND id = $2 FOR UPDATE",
             )
             .bind(request.organization_id.0)
@@ -1816,6 +1828,9 @@ fn permission_can_create(
         AuditTargetResource::BudgetPolicy => {
             matches!(permission, AdminPermission::BudgetWrite) && operation == "budget_policy.set"
         }
+        AuditTargetResource::ModelAccess => {
+            matches!(permission, AdminPermission::BudgetWrite) && operation == "model_access.set"
+        }
         AuditTargetResource::WebhookEndpoint => {
             matches!(permission, AdminPermission::WebhookWrite)
                 && operation == "webhook_endpoint.create"
@@ -1873,6 +1888,7 @@ async fn validate_create_parent(
         | (AuditTargetResource::PriceOverride, None)
         | (AuditTargetResource::RateLimitPolicy, None)
         | (AuditTargetResource::BudgetPolicy, None)
+        | (AuditTargetResource::ModelAccess, None)
         | (AuditTargetResource::WebhookEndpoint, None)
         | (AuditTargetResource::CatalogSyncJob, None)
         | (AuditTargetResource::PriceSourceFetch, None)
@@ -1912,6 +1928,7 @@ async fn validate_create_parent(
             | AuditTargetResource::PriceOverride
             | AuditTargetResource::RateLimitPolicy
             | AuditTargetResource::BudgetPolicy
+            | AuditTargetResource::ModelAccess
             | AuditTargetResource::WebhookEndpoint
             | AuditTargetResource::WebhookDelivery
             | AuditTargetResource::CatalogSyncJob
@@ -2129,6 +2146,7 @@ fn target_name(target: AuditTargetResource) -> &'static str {
         AuditTargetResource::PriceOverride => "price_override",
         AuditTargetResource::RateLimitPolicy => "rate_limit_policy",
         AuditTargetResource::BudgetPolicy => "budget_policy",
+        AuditTargetResource::ModelAccess => "model_access",
         AuditTargetResource::WebhookEndpoint => "webhook_endpoint",
         AuditTargetResource::WebhookDelivery => "webhook_delivery",
         AuditTargetResource::CatalogSyncJob => "catalog_sync_job",

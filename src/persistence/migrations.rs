@@ -48,6 +48,9 @@ pub(crate) const DATA_PLANE_READS: &[&str] = &[
     "user_account",
     "organization_membership",
     "budget_policy",
+    // Which aliases each team, service account, key and user may call
+    // (D-056), read as a key is verified.
+    "model_access",
     "provider_credential",
     "credential_data_key",
     "cloud_principal_binding",

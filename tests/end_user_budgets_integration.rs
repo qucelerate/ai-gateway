@@ -1852,6 +1852,7 @@ async fn app_on(pool: PgPool, data_plane: Option<PgPool>, budget: i64) -> App {
         ),
         identity: VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: org.id,
             service_account_id: account.id,
             team_id: None,

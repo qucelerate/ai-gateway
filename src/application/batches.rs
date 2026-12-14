@@ -270,6 +270,7 @@ impl BatchService {
                     Err(InferenceFacadeError::InsufficientScope) => Err("insufficient_scope"),
                     Err(InferenceFacadeError::RoutingPolicyDenied) => Err("routing_policy_denied"),
                     Err(InferenceFacadeError::ModelRestricted) => Err("model_restricted"),
+                    Err(InferenceFacadeError::ModelNotPermitted(_)) => Err("model_not_permitted"),
                     Err(other) => return Err(other.into()),
                 };
                 native_routes.insert(line.alias.clone(), route);
@@ -438,6 +439,7 @@ impl BatchService {
                     Err(InferenceFacadeError::InsufficientScope) => Err("insufficient_scope"),
                     Err(InferenceFacadeError::RoutingPolicyDenied) => Err("routing_policy_denied"),
                     Err(InferenceFacadeError::ModelRestricted) => Err("model_restricted"),
+                    Err(InferenceFacadeError::ModelNotPermitted(_)) => Err("model_not_permitted"),
                     Err(other) => return Err(other.into()),
                 };
                 unary.insert(line.alias.clone(), route);
@@ -619,6 +621,9 @@ fn route_message(code: &str, alias: &str) -> String {
         }
         "model_restricted" => {
             format!("the organization restricted the model behind model {alias}")
+        }
+        "model_not_permitted" => {
+            format!("this credential's model access does not permit model {alias}")
         }
         "insufficient_scope" => format!("the API key may not call model {alias}"),
         _ => format!("model {alias} has no batch route"),

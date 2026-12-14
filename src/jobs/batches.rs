@@ -38,7 +38,7 @@ use crate::{
         AccountingStore, AccountingStoreError, Settlement,
         batches::{
             BatchFileRow, BatchFinal, BatchRow, BatchStore, BatchStoreError, JobChange, JobLine,
-            LeasedJob, MODEL_RESTRICTED, ROUTING_POLICY_DENIED,
+            LeasedJob, MODEL_NOT_PERMITTED, MODEL_RESTRICTED, ROUTING_POLICY_DENIED,
         },
     },
     provider::batch::{
@@ -205,6 +205,7 @@ fn error_message(code: &str) -> &'static str {
         "batch_staging_missing" => "the provider connection has no batch staging bucket",
         "routing_policy_denied" => "the organization's routing policy forbids the deployment",
         "model_restricted" => "the organization restricted the deployment's model",
+        "model_not_permitted" => "the batch's credential may no longer call the line's model alias",
         "provider_permission_denied" => {
             "the provider connection is not permitted to create the batch job; check its batch permissions"
         }
@@ -742,6 +743,7 @@ impl BatchRunner {
         Ok(match job.provider_status.as_deref() {
             Some(ROUTING_POLICY_DENIED) => Some(ROUTING_POLICY_DENIED),
             Some(MODEL_RESTRICTED) => Some(MODEL_RESTRICTED),
+            Some(MODEL_NOT_PERMITTED) => Some(MODEL_NOT_PERMITTED),
             _ => self.store.job_denial(job).await?,
         })
     }
@@ -1060,7 +1062,10 @@ impl BatchRunner {
             let provider_error = end.error_code.as_ref().and_then(|code| {
                 // A line the routing policy refused, or whose model was
                 // restricted, never reached a provider.
-                (end.state == "failed" && code != ROUTING_POLICY_DENIED && code != MODEL_RESTRICTED)
+                (end.state == "failed"
+                    && code != ROUTING_POLICY_DENIED
+                    && code != MODEL_RESTRICTED
+                    && code != MODEL_NOT_PERMITTED)
                     .then(|| {
                         ProviderError::from_parts(
                             ProviderErrorCategory::InvalidRequest,

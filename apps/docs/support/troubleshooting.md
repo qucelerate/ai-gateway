@@ -315,11 +315,11 @@ The same request answers `200`.
 
 **Symptom**
 
-`403` with [`insufficient_scope`](./errors.md#insufficient_scope), [`routing_policy_denied`](./errors.md#routing_policy_denied), [`model_restricted`](./errors.md#model_restricted) or [`end_user_not_registered`](./errors.md#end_user_not_registered).
+`403` with [`insufficient_scope`](./errors.md#insufficient_scope), [`routing_policy_denied`](./errors.md#routing_policy_denied), [`model_restricted`](./errors.md#model_restricted), [`model_not_permitted`](./errors.md#model_not_permitted) or [`end_user_not_registered`](./errors.md#end_user_not_registered).
 
 **Diagnose**
 
-Read `code` and `detail` in the problem body. `insufficient_scope` means the key was issued without the scope for this endpoint (for example, embeddings or batches). `routing_policy_denied` means the organization's routing policy excludes every deployment behind the alias. `model_restricted` means an admin restricted the model behind every deployment the alias could use: an admin approves it again on its model card. `end_user_not_registered` means the app's end user has no plan.
+Read `code` and `detail` in the problem body. `insufficient_scope` means the key was issued without the scope for this endpoint (for example, embeddings or batches). `routing_policy_denied` means the organization's routing policy excludes every deployment behind the alias. `model_restricted` means an admin restricted the model behind every deployment the alias could use: an admin approves it again on its model card. `model_not_permitted` means a model access list on the key, its service account, the service account's team or its owner leaves the alias out (its `detail` names the alias, never the lists): `GET /api/inference/v1/models` shows the aliases the key may call, and an admin widens or removes the list. `end_user_not_registered` means the app's end user has no plan.
 
 ```bash
 curl -s "$GATEWAY_BASE_URL/api/admin/v1/organizations/$ORG_ID/catalog/routing-policy" \

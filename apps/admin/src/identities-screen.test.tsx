@@ -42,6 +42,8 @@ describe('identities screen', () => {
     accounts = [account, { ...account, id: 'sa-9', name: 'retired', enabled: false }];
     history.replaceState(null, '', '/admin/identities/service-accounts?account=sa-1');
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      // No scope has a model access list (D-056).
+      if (url.includes('/model-access/')) return json({ type: 'about:blank', code: 'not_found', title: 'Not found', status: 404, detail: 'none', instance: '', request_id: 'r' }, 404);
       if (url.includes('/keys') && init?.method === 'POST') return json({ metadata: key, secret: 'gw_live_secret', replay: false }, 201);
       if (url.includes('/keys')) {
         const usable = new URL(url, 'http://x').searchParams.get('usable') === 'true';
@@ -102,6 +104,30 @@ describe('identities screen', () => {
     expect(detail.textContent).toContain('ExpiresNever');
     expect(detail.textContent).toContain('Idempotency-KeyRequired');
     keys = [];
+  });
+
+  it('shows the model access of the service account and of an expanded key', async () => {
+    keys = [key];
+    act(() => root.render(<IdentitiesScreen organizationId="org-1" userId="u-1" context={ctx} />));
+    await settle();
+    const reads = () => (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.map(([url]) => String(url)).filter(url => url.includes('/model-access/'));
+    expect(reads()).toEqual(['/api/admin/v1/organizations/org-1/model-access/service-accounts/sa-1']);
+    expect(container.querySelector('.model-access')?.textContent).toContain('All models');
+    act(() => (container.querySelector('button[aria-label="Expand gw_live_ab"]') as HTMLButtonElement).click());
+    await settle();
+    expect(reads()).toContain('/api/admin/v1/organizations/org-1/model-access/api-keys/k-1');
+    const detail = container.querySelector('[role="region"][aria-label="Details of gw_live_ab"]')!;
+    expect(detail.querySelector('.model-access')?.textContent).toContain('All models');
+    expect(buttons('Limit models')).toHaveLength(2);
+    keys = [];
+  });
+
+  it('shows model access read-only to an auditor', async () => {
+    keys = [];
+    act(() => root.render(<IdentitiesScreen organizationId="org-1" userId="u-1" context={{ ...ctx, role: 'auditor' }} />));
+    await settle();
+    expect(container.querySelector('.model-access')?.textContent).toContain('All models');
+    expect(buttons('Limit models')).toHaveLength(0);
   });
 
   it('shows a key that generates a missing Idempotency-Key', async () => {

@@ -22,6 +22,7 @@ pub mod keys;
 pub mod mcp;
 pub mod mcp_policy;
 pub mod media;
+pub mod model_access;
 pub mod model_agreement;
 pub mod model_card;
 pub mod model_card_files;

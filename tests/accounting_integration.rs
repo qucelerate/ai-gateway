@@ -828,6 +828,7 @@ async fn setup_with_reasoning_allowance(
         .unwrap_or_else(|error| panic!("configured accounting test setup failed: {error}"));
     let identity = VerifiedIdentity {
         admission_constraints: None,
+        model_access: Default::default(),
         organization_id: org.id,
         service_account_id: service_account.id,
         team_id: None,
@@ -2382,6 +2383,7 @@ async fn same_idempotency_key_is_isolated_between_service_accounts() {
         .unwrap();
     let second = VerifiedIdentity {
         admission_constraints: None,
+        model_access: Default::default(),
         organization_id: first.organization_id,
         service_account_id: second_account.id,
         team_id: None,
@@ -2813,6 +2815,7 @@ async fn rate_limits_count_new_reservations_per_scope_and_never_replays() {
         .unwrap();
     let team_identity = VerifiedIdentity {
         admission_constraints: None,
+        model_access: Default::default(),
         organization_id: org,
         service_account_id: team_account.id,
         team_id: Some(team),

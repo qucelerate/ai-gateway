@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 
 use super::{BatchRunError, BatchRunner, Ended, Step, capped, saved_results, zero_usage};
-use crate::persistence::batches::{MODEL_RESTRICTED, ROUTING_POLICY_DENIED};
+use crate::persistence::batches::{MODEL_NOT_PERMITTED, MODEL_RESTRICTED, ROUTING_POLICY_DENIED};
 use crate::{
     domain::{
         batch::{BatchEndpoint, LineRequest},
@@ -109,10 +109,10 @@ impl BatchRunner {
             // group (D-023, D-052): once either forbids the job, nothing
             // more is sent, and the lines already sent keep their results.
             if let Some(code) = self.store.job_denial(job).await? {
-                let state = if code == MODEL_RESTRICTED {
-                    "restricted"
-                } else {
-                    "denied"
+                let state = match code {
+                    MODEL_RESTRICTED => "restricted",
+                    MODEL_NOT_PERMITTED => "not_permitted",
+                    _ => "denied",
                 };
                 self.end_emulated(job, state, now).await?;
                 return Ok(Step::Collected);
@@ -434,6 +434,7 @@ impl BatchRunner {
             "cancelled" => ("cancelled", "batch_cancelled", None),
             "denied" => ("failed", ROUTING_POLICY_DENIED, Some(403_u16)),
             "restricted" => ("failed", MODEL_RESTRICTED, Some(403_u16)),
+            "not_permitted" => ("failed", MODEL_NOT_PERMITTED, Some(403_u16)),
             _ => ("expired", "batch_expired", None),
         };
         let lines = self.store.job_lines(job).await?;
@@ -514,6 +515,7 @@ impl BatchRunner {
         let status = match state {
             "denied" => ROUTING_POLICY_DENIED,
             "restricted" => MODEL_RESTRICTED,
+            "not_permitted" => MODEL_NOT_PERMITTED,
             _ => state,
         };
         self.finish(job, Some(status)).await

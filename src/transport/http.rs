@@ -316,6 +316,12 @@ pub fn router(state: AppState) -> Router {
         state.auth_crypto().cloned(),
         state.budgets().clone(),
     );
+    let model_access = crate::transport::model_access::router(
+        state.auth().clone(),
+        state.admin().clone(),
+        state.auth_crypto().cloned(),
+        state.model_access().clone(),
+    );
     let end_users = crate::transport::end_users::router(
         state.auth().clone(),
         state.admin().clone(),
@@ -451,6 +457,7 @@ pub fn router(state: AppState) -> Router {
         .merge(rate_limits)
         .merge(config_versions)
         .merge(budgets)
+        .merge(model_access)
         .merge(end_users)
         .merge(onboarding)
         .merge(webhooks)

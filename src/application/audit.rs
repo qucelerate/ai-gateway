@@ -577,6 +577,7 @@ mod tests {
             "agent_token",
             "model_card_note",
             "model_status",
+            "model_access",
             "model_evaluation_set",
             "model_master",
             "model_master_link",

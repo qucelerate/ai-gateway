@@ -312,6 +312,7 @@ async fn app(budget: i64) -> Option<App> {
         service: AccountingService::new(store, std::sync::Arc::new(TwoTokenProvider), policy),
         identity: VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: org.id,
             service_account_id: account.id,
             team_id: None,

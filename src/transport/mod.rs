@@ -25,6 +25,7 @@ pub mod local_accounts;
 pub mod mcp;
 pub mod mcp_admin;
 pub mod mcp_gateway;
+pub mod model_access;
 pub mod model_agreements;
 pub mod model_cards;
 pub mod model_evaluations;

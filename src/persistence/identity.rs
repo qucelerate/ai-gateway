@@ -531,9 +531,17 @@ impl IdentityStore {
         let Some(prefix) = keys::prefix_from_bearer(bearer) else {
             return Ok(None);
         };
-        let Some(row) = sqlx::query_as::<_, VerificationRow>(
-            "SELECT k.id, k.organization_id, k.service_account_id, k.digest, k.scopes, k.idempotency, k.expires_at, k.revoked_at, k.disabled_at, k.status, sa.team_id, sa.enabled AS service_account_enabled, COALESCE(u.enabled, false) AND COALESCE(om.enabled, false) AS owner_enabled FROM gateway.api_key k JOIN gateway.service_account sa ON sa.organization_id = k.organization_id AND sa.id = k.service_account_id JOIN gateway.user_account u ON u.id = sa.owner_user_id JOIN gateway.organization_membership om ON om.organization_id = sa.organization_id AND om.user_id = sa.owner_user_id JOIN gateway.organization o ON o.id = k.organization_id AND o.suspended_at IS NULL WHERE k.public_prefix = $1",
-        )
+        // The model access lists that apply (D-056) come in the same row.
+        let Some(row) = sqlx::query_as::<_, VerificationRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT k.id, k.organization_id, k.service_account_id, k.digest, k.scopes, k.idempotency, k.expires_at, k.revoked_at, k.disabled_at, k.status, sa.team_id, sa.enabled AS service_account_enabled, COALESCE(u.enabled, false) AND COALESCE(om.enabled, false) AS owner_enabled, {} AS model_access FROM gateway.api_key k JOIN gateway.service_account sa ON sa.organization_id = k.organization_id AND sa.id = k.service_account_id JOIN gateway.user_account u ON u.id = sa.owner_user_id JOIN gateway.organization_membership om ON om.organization_id = sa.organization_id AND om.user_id = sa.owner_user_id JOIN gateway.organization o ON o.id = k.organization_id AND o.suspended_at IS NULL WHERE k.public_prefix = $1",
+            super::model_access::lists_column(
+                "k.organization_id",
+                "k.id",
+                "sa.id",
+                "sa.team_id",
+                "sa.owner_user_id"
+            )
+        )))
         .bind(prefix)
         .fetch_optional(&self.pool)
         .await?
@@ -577,6 +585,7 @@ impl IdentityStore {
                 .collect(),
             end_user: None,
             idempotency: row.idempotency.parse().unwrap_or_default(),
+            model_access: super::model_access::access(row.model_access),
         }))
     }
 
@@ -906,6 +915,7 @@ struct VerificationRow {
     team_id: Option<Uuid>,
     service_account_enabled: bool,
     owner_enabled: bool,
+    model_access: Option<sqlx::types::Json<Vec<Vec<String>>>>,
 }
 
 #[cfg(test)]

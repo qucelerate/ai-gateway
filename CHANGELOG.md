@@ -18,6 +18,26 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.24] - 2026-12-13
+
+### Added
+
+- Model access per team, service account, API key and user (D-056): each may
+  have a list of the model aliases it may call, exact or with `*` patterns
+  (`claude-*`), set with the new admin API
+  `/api/admin/v1/organizations/{org}/model-access`
+  (`openapi/admin-model-access-v1.json`; `budget_write`, audited as
+  `model_access.set` and `model_access.deleted`). A request must match every
+  list that applies to its key (the key's, its service account's, that
+  account's team's and its owner's), or it is refused with the new
+  `403 model_not_permitted` before anything is reserved, on every inference
+  surface and for batch lines; `GET /api/inference/v1/models` lists only the
+  aliases the key may call. No list means no limit, so nothing changes until
+  an administrator sets one. The admin console shows and edits each list on
+  the service account's page, the API key's details, the team's members and
+  the member's row (aliases from the catalog or `*` patterns; read-only
+  without `budget_write`).
+
 ## [2026.12.23] - 2026-12-13
 
 ### Added
@@ -980,7 +1000,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...main
+[2026.12.24]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...v2026.12.24
 [2026.12.23]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...v2026.12.23
 [2026.12.22]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.21...v2026.12.22
 [2026.12.21]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.20...v2026.12.21

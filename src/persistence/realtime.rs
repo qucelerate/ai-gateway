@@ -40,6 +40,7 @@ struct SpentRow {
     scopes: Vec<String>,
     alias: String,
     end_user: Option<String>,
+    model_access: Option<sqlx::types::Json<Vec<Vec<String>>>>,
 }
 
 fn digest(secret: &str) -> Vec<u8> {
@@ -103,7 +104,8 @@ impl RealtimeSecretStore {
         if !secret.starts_with(SECRET_PREFIX) || secret.len() > 128 {
             return Ok(None);
         }
-        let row = sqlx::query_as::<_, SpentRow>(
+        // The model access lists that apply (D-056), read live as the key is.
+        let row = sqlx::query_as::<_, SpentRow>(sqlx::AssertSqlSafe(format!(
             "UPDATE gateway.realtime_client_secret s
              SET used_at = clock_timestamp()
              FROM gateway.api_key k
@@ -122,8 +124,15 @@ impl RealtimeSecretStore {
                AND $2 = ANY (k.scopes)
                AND ($3::TEXT IS NULL OR s.alias = $3)
              RETURNING s.organization_id, s.service_account_id, sa.team_id, s.api_key_id,
-                       k.scopes, s.alias, s.end_user",
-        )
+                       k.scopes, s.alias, s.end_user, {} AS model_access",
+            super::model_access::lists_column(
+                "k.organization_id",
+                "k.id",
+                "sa.id",
+                "sa.team_id",
+                "sa.owner_user_id",
+            )
+        )))
         .bind(digest(secret))
         .bind(ApiKeyScope::Inference.as_str())
         .bind(alias)
@@ -132,6 +141,7 @@ impl RealtimeSecretStore {
         Ok(row.map(|row| SpentSecret {
             identity: VerifiedIdentity {
                 admission_constraints: None,
+                model_access: super::model_access::access(row.model_access),
                 organization_id: row.organization_id.into(),
                 service_account_id: row.service_account_id.into(),
                 team_id: row.team_id.map(Into::into),

@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 76 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 77 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -59,6 +59,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 403 | [`end_user_revoked`](#end_user_revoked) | no |
 | 403 | [`insufficient_scope`](#insufficient_scope) | no |
 | 403 | [`mcp_server_not_permitted`](#mcp_server_not_permitted) | no |
+| 403 | [`model_not_permitted`](#model_not_permitted) | no |
 | 403 | [`model_restricted`](#model_restricted) | no |
 | 403 | [`routing_policy_denied`](#routing_policy_denied) | no |
 | 404 | [`batch_not_found`](#batch_not_found) | no |
@@ -376,6 +377,18 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Likely causes | The MCP server has an access policy (D-044), and it names neither the API key's service account nor that account's team. Once a server has a policy that sets access, everyone it does not name is refused, from `initialize` on, including requests in a session opened before the policy was set. |
 | What to do | Use a key of a service account the policy names, or ask an administrator to add the account or its team to the server's policy (`PUT .../catalog/mcp-servers/{server}/policy`, or the console's MCP servers page). |
 | Retryable | No: do not resend automatically. |
+| Reserved | No: nothing was reserved. |
+
+### model_not_permitted {#model_not_permitted}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 403 |
+| Code | `model_not_permitted` |
+| Meaning | The credential's model access does not permit the model alias (D-056): it matches no entry of a list set on its API key, service account, team or owner. The detail names the alias, never the lists; an unknown alias outside the lists is refused the same way. |
+| Likely causes | An administrator limited which model aliases this credential may call (D-056): a model access list is set on its API key, its service account, the service account's team or the user who owns it, and the alias matches no entry of one of them. A request must match every list that applies. The alias need not exist: an alias outside the lists is refused before the catalog is read. Browser and realtime client secrets carry the access of the key that minted them, and a batch line is refused at submission, or failed with this code before it is sent if the lists changed since. |
+| What to do | Use an alias `GET /api/inference/v1/models` lists for the key, or ask an administrator to widen the lists (Model access on the API key, service account, team or member in the admin console, or `PUT /api/admin/v1/organizations/{org}/model-access/...`), or remove a list to lift its limit. |
+| Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 
 ### model_restricted {#model_restricted}
@@ -1028,7 +1041,7 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 
 ## Admin API
 
-Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 181 codes.
+Codes from `/api/admin/v1` (the admin console uses the same API). They carry the same fields, without the inference-only extensions. A few sign-in and session endpoints (the OIDC start and callback, `/me`, `/context`, `/logout`) and the MCP endpoint answer with `{"error": "<code>"}` instead of a problem document; their codes are listed here too. 182 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -1163,6 +1176,7 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | 422 | [`invalid_invitation`](#invalid_invitation) | no |
 | 422 | [`invalid_manifest`](#invalid_manifest) | no |
 | 422 | [`invalid_mcp_policy`](#invalid_mcp_policy) | no |
+| 422 | [`invalid_model_access`](#invalid_model_access) | no |
 | 422 | [`invalid_model_status`](#invalid_model_status) | no |
 | 422 | [`invalid_name`](#invalid_name) | no |
 | 422 | [`invalid_note`](#invalid_note) | no |
@@ -2653,6 +2667,17 @@ Codes from `/api/admin/v1` (the admin console uses the same API). They carry the
 | Meaning | The MCP server policy is not valid; nothing was changed. |
 | Likely causes | More than 200 service accounts or teams, more than 1024 tools in a list or map, an empty or over-long tool name, a limit with neither `calls_per_minute` nor `max_concurrent` or one outside 1 to 1000000, a currency that is not three capital letters, a price below 0 or above 1000000000000, or a team or service account the organization does not have. |
 | What to do | Fix the field `detail` names and send the policy again. |
+| Retryable | No: change the request, credential or configuration first. |
+
+### invalid_model_access {#invalid_model_access}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `invalid_model_access` |
+| Meaning | The model access list is not valid. |
+| Likely causes | More than 200 entries, an entry that is empty or longer than 255 bytes, or an entry with whitespace or control characters. |
+| What to do | Fix the entry `detail` names: each is an exact alias or a pattern with `*` (D-056). |
 | Retryable | No: change the request, credential or configuration first. |
 
 ### invalid_model_status {#invalid_model_status}

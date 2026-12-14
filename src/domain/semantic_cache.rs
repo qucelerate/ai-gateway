@@ -702,6 +702,7 @@ mod tests {
     fn identity(end_user: Option<&str>) -> VerifiedIdentity {
         VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId(Uuid::new_v4()),
             team_id: Some(TeamId(Uuid::new_v4())),

@@ -2353,6 +2353,7 @@ mod tests {
             .unwrap();
         let identity = VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: org,
             service_account_id: service_account.id,
             team_id: None,

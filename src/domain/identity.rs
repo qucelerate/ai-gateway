@@ -246,6 +246,10 @@ pub struct VerifiedIdentity {
     /// generated (D-048): the presented key's setting, `Required` for every
     /// identity built without a key.
     pub idempotency: ApiKeyIdempotency,
+    /// The aliases the identity may call (D-056): the lists of its key, its
+    /// service account, that account's team and its owner, read live when
+    /// the key is verified. Unrestricted for identities built without a key.
+    pub model_access: crate::domain::model_access::ModelAccess,
 }
 
 #[cfg(test)]

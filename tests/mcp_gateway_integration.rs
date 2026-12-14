@@ -2292,6 +2292,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
         .hold_mcp_call(
             &gateway::domain::identity::VerifiedIdentity {
                 admission_constraints: None,
+                model_access: Default::default(),
                 organization_id: org,
                 service_account_id: named,
                 team_id: None,
@@ -2348,6 +2349,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
     // process stops before releasing, the worker does.
     let identity = gateway::domain::identity::VerifiedIdentity {
         admission_constraints: None,
+        model_access: Default::default(),
         organization_id: org,
         service_account_id: named,
         team_id: None,
@@ -2396,6 +2398,7 @@ async fn server_policies_govern_access_limits_prices_and_traces() {
     .unwrap();
     let euro_user = gateway::domain::identity::VerifiedIdentity {
         admission_constraints: None,
+        model_access: Default::default(),
         organization_id: org,
         service_account_id: euro,
         team_id: None,

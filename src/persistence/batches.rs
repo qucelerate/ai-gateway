@@ -521,6 +521,9 @@ pub const ROUTING_POLICY_DENIED: &str = "routing_policy_denied";
 /// The job and line code of work whose model the organization restricted
 /// (D-052).
 pub const MODEL_RESTRICTED: &str = "model_restricted";
+/// The job and line code of work whose alias the batch's identity may no
+/// longer call (D-056).
+pub const MODEL_NOT_PERMITTED: &str = "model_not_permitted";
 
 /// A provider job leased to one worker run, with what its batch says.
 #[derive(Clone, Debug, FromRow)]
@@ -652,7 +655,10 @@ impl BatchStore {
     /// where the organization's routing policy forbids its deployment
     /// (D-023), `model_restricted` where the organization restricted its
     /// model (D-052), as the configuration version it serves now says (a
-    /// pinned organization keeps its pinned version's, as inference does).
+    /// pinned organization keeps its pinned version's, as inference does),
+    /// and `model_not_permitted` where the model access lists of the key
+    /// the batch was created with, as they stand now, no longer permit the
+    /// alias of one of its lines (D-056).
     /// A job is sent long after its batch was routed, so the worker checks
     /// again before anything goes out. A job some of whose lines were
     /// already denied stays denied, for the same reason, so a run cut short
@@ -665,7 +671,8 @@ impl BatchStore {
         let denied: Option<String> = sqlx::query_scalar(
             "SELECT error_code FROM gateway.batch_line
              WHERE organization_id = $1 AND job_id = $2
-               AND error_code IN ('routing_policy_denied', 'model_restricted')
+               AND error_code IN ('routing_policy_denied', 'model_restricted',
+                                  'model_not_permitted')
              LIMIT 1",
         )
         .bind(job.organization_id)
@@ -674,8 +681,36 @@ impl BatchStore {
         .await?;
         match denied.as_deref() {
             Some("model_restricted") => return Ok(Some(MODEL_RESTRICTED)),
+            Some("model_not_permitted") => return Ok(Some(MODEL_NOT_PERMITTED)),
             Some(_) => return Ok(Some(ROUTING_POLICY_DENIED)),
             None => {}
+        }
+        let access = super::model_access::ModelAccessStore::for_identity(
+            &self.pool,
+            job.organization_id,
+            job.service_account_id,
+            job.api_key_id,
+        )
+        .await?;
+        if !access.is_unrestricted() {
+            // The aliases the job's lines were admitted under, from the
+            // routes their reservations name.
+            let aliases: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT cr.alias
+                 FROM gateway.batch_line l
+                 JOIN gateway.accounting_reservation r
+                   ON r.organization_id = l.organization_id AND r.id = l.reservation_id
+                 JOIN gateway.catalog_route cr
+                   ON cr.organization_id = r.organization_id AND cr.id = r.catalog_route_id
+                 WHERE l.organization_id = $1 AND l.job_id = $2",
+            )
+            .bind(job.organization_id)
+            .bind(job.id)
+            .fetch_all(&self.pool)
+            .await?;
+            if aliases.iter().any(|alias| !access.permits(alias)) {
+                return Ok(Some(MODEL_NOT_PERMITTED));
+            }
         }
         let served = super::config_versions::ConfigStore::new(self.pool.clone())
             .served_now(crate::domain::identity::OrganizationId(job.organization_id))

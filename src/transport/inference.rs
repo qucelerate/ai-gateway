@@ -364,6 +364,7 @@ mod tests {
                 ProblemCode::McpServerTimeout => 65,
                 ProblemCode::McpServerNotPermitted => 66,
                 ProblemCode::ModelRestricted => 75,
+                ProblemCode::ModelNotPermitted => 76,
             }
         }
         let all = [
@@ -443,6 +444,7 @@ mod tests {
             ProblemCode::IdentityRequestInvalid,
             ProblemCode::IdentityUnavailable,
             ProblemCode::ModelRestricted,
+            ProblemCode::ModelNotPermitted,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -916,6 +918,8 @@ pub(crate) enum ProblemCode {
     /// The organization restricted the model of every deployment the alias
     /// may reach (D-052).
     ModelRestricted,
+    /// The identity's model access lists do not permit the alias (D-056).
+    ModelNotPermitted,
     /// Tools, tool choice, tool calls or results that break D-032's rules.
     ChatToolsInvalid,
     /// The alias's route does not take tools, or its provider cannot honour
@@ -1045,6 +1049,7 @@ impl ProblemCode {
             Self::AdmissionDeadlineExpired => "admission_deadline_expired",
             Self::RoutingPolicyDenied => "routing_policy_denied",
             Self::ModelRestricted => "model_restricted",
+            Self::ModelNotPermitted => "model_not_permitted",
             Self::ChatToolsInvalid => "chat_tools_invalid",
             Self::ToolsUnsupported => "tools_unsupported",
             Self::ChatContentInvalid => "chat_content_invalid",
@@ -1147,6 +1152,9 @@ impl ProblemCode {
             }
             Self::ModelRestricted => {
                 "the organization restricted the model behind this model alias: an administrator approves it again first"
+            }
+            Self::ModelNotPermitted => {
+                "this credential may not call this model alias: an administrator changes its model access first"
             }
             Self::ChatToolsInvalid => "the request's tools, tool calls or tool results are invalid",
             Self::ToolsUnsupported => {
@@ -1853,6 +1861,7 @@ mod idempotency_tests {
     fn identity(setting: ApiKeyIdempotency) -> VerifiedIdentity {
         VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId::new(),
             team_id: None,
@@ -2069,6 +2078,18 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::ModelRestricted => problem(
             StatusCode::FORBIDDEN,
             ProblemCode::ModelRestricted,
+            path,
+            id,
+        ),
+        // Names the alias the request asked for, never the lists (D-056).
+        InferenceFacadeError::ModelNotPermitted(alias) => problem_with_owned_detail(
+            StatusCode::FORBIDDEN,
+            ProblemCode::ModelNotPermitted,
+            format!(
+                "this credential may not call model alias {}: an administrator changes its model access first",
+                alias.chars().take(128).collect::<String>()
+            )
+            .into(),
             path,
             id,
         ),

@@ -44,6 +44,7 @@ struct SecretRow {
     alias: String,
     end_user: Option<String>,
     origin: Option<String>,
+    model_access: Option<sqlx::types::Json<Vec<Vec<String>>>>,
 }
 
 fn digest(secret: &str) -> Vec<u8> {
@@ -105,9 +106,10 @@ impl BrowserSecretStore {
         if !secret.starts_with(SECRET_PREFIX) || secret.len() > 128 {
             return Ok(None);
         }
-        let row = sqlx::query_as::<_, SecretRow>(
+        // The model access lists that apply (D-056), read live as the key is.
+        let row = sqlx::query_as::<_, SecretRow>(sqlx::AssertSqlSafe(format!(
             "SELECT s.organization_id, s.service_account_id, sa.team_id, s.api_key_id,
-                    k.scopes, s.alias, s.end_user, s.origin
+                    k.scopes, s.alias, s.end_user, s.origin, {} AS model_access
              FROM gateway.browser_client_secret s
              JOIN gateway.api_key k
                ON k.id = s.api_key_id AND k.organization_id = s.organization_id
@@ -122,13 +124,21 @@ impl BrowserSecretStore {
                AND k.status = 'active' AND k.revoked_at IS NULL AND k.disabled_at IS NULL
                AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())
                AND sa.enabled AND u.enabled AND om.enabled",
-        )
+            super::model_access::lists_column(
+                "k.organization_id",
+                "k.id",
+                "sa.id",
+                "sa.team_id",
+                "sa.owner_user_id",
+            )
+        )))
         .bind(digest(secret))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|row| BrowserSecret {
             identity: VerifiedIdentity {
                 admission_constraints: None,
+                model_access: super::model_access::access(row.model_access),
                 organization_id: row.organization_id.into(),
                 service_account_id: row.service_account_id.into(),
                 team_id: row.team_id.map(Into::into),

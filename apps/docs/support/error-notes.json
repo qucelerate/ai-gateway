@@ -180,6 +180,10 @@
       "causes": "An organization administrator set the model behind the alias to `restricted` (D-052), and every deployment the alias routes to serves a restricted model. Route and failover candidates serving a restricted model are skipped, so this appears only when none is left; the retry of a request whose earlier attempt went to a now-restricted deployment is refused too.",
       "action": "Use an alias that routes to an approved model, or ask an administrator to approve the model again (its card in the admin console, or `PUT .../catalog/models/{model}/status` with `approved`). Requests from the console playground use API keys and are refused the same way."
     },
+    "model_not_permitted": {
+      "causes": "An administrator limited which model aliases this credential may call (D-056): a model access list is set on its API key, its service account, the service account's team or the user who owns it, and the alias matches no entry of one of them. A request must match every list that applies. The alias need not exist: an alias outside the lists is refused before the catalog is read. Browser and realtime client secrets carry the access of the key that minted them, and a batch line is refused at submission, or failed with this code before it is sent if the lists changed since.",
+      "action": "Use an alias `GET /api/inference/v1/models` lists for the key, or ask an administrator to widen the lists (Model access on the API key, service account, team or member in the admin console, or `PUT /api/admin/v1/organizations/{org}/model-access/...`), or remove a list to lift its limit."
+    },
     "chat_tools_invalid": {
       "causes": "A tool name or JSON schema is invalid, `tool_choice` names an unknown tool, or a tool call has no matching result (or a result has no call).",
       "action": "Fix what `detail` names; send each tool result right after the assistant message with its call."
@@ -1678,6 +1682,15 @@
       "meaning": "The budget is not valid.",
       "causes": "A negative amount, an unknown currency, or an invalid period.",
       "action": "Fix the field `detail` names."
+    },
+    "invalid_model_access": {
+      "status": [
+        422
+      ],
+      "retry": "fix",
+      "meaning": "The model access list is not valid.",
+      "causes": "More than 200 entries, an entry that is empty or longer than 255 bytes, or an entry with whitespace or control characters.",
+      "action": "Fix the entry `detail` names: each is an exact alias or a pattern with `*` (D-056)."
     },
     "invalid_rate_limit": {
       "status": [

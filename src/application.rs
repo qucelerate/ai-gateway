@@ -35,6 +35,7 @@ pub mod identity_provider;
 pub mod inference;
 pub mod invitations;
 pub mod mcp;
+pub mod model_access;
 pub mod model_agreements;
 pub mod model_cards;
 pub mod model_evaluations;
@@ -81,6 +82,7 @@ pub struct AppState {
     rate_limits: crate::persistence::rate_limits::RateLimitStore,
     config_versions: crate::persistence::config_versions::ConfigStore,
     budgets: crate::persistence::budgets::BudgetStore,
+    model_access: crate::persistence::model_access::ModelAccessStore,
     end_users: crate::persistence::end_users::EndUserStore,
     retention: crate::persistence::retention::RetentionStore,
     trace_policy: crate::persistence::trace_policy::TracePolicyStore,
@@ -195,6 +197,7 @@ impl AppState {
             rate_limits: crate::persistence::rate_limits::RateLimitStore::new(db.clone()),
             config_versions: crate::persistence::config_versions::ConfigStore::new(db.clone()),
             budgets: crate::persistence::budgets::BudgetStore::new(db.clone()),
+            model_access: crate::persistence::model_access::ModelAccessStore::new(db.clone()),
             end_users: crate::persistence::end_users::EndUserStore::new(db.clone()),
             retention: crate::persistence::retention::RetentionStore::new(db.clone()),
             trace_policy: crate::persistence::trace_policy::TracePolicyStore::new(db.clone()),
@@ -577,6 +580,10 @@ impl AppState {
 
     pub fn budgets(&self) -> &crate::persistence::budgets::BudgetStore {
         &self.budgets
+    }
+
+    pub fn model_access(&self) -> &crate::persistence::model_access::ModelAccessStore {
+        &self.model_access
     }
     pub fn end_users(&self) -> &crate::persistence::end_users::EndUserStore {
         &self.end_users

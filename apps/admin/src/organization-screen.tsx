@@ -37,6 +37,8 @@ import { DataGrid, TableBody, TableHead, TableHeader, TableRow, CheckOption } fr
 import { PasswordResetLinkDialog, RequireSsoSetting } from './local-accounts';
 import { DomainsSection } from './domains-section';
 import { DeletionRequestSection } from './organizations-screen';
+import { ModelAccessEditor } from './model-access-editor';
+import { offersBudgetChanges } from './write-access';
 
 
 type Tab = 'members' | 'invitations' | 'teams' | 'access' | 'agents' | 'sign-in' | 'routing' | 'deletion';
@@ -180,6 +182,8 @@ export function OrganizationScreen({
   );
   const canReadRouting = !(configVersions.error && (configVersions.error.status === 403 || configVersions.error.status === 404));
   const isOwner = context.organization_id === organizationId && context.role.toLowerCase() === 'owner';
+  // Model access needs `budget_write` (D-056); the server still decides.
+  const canChangeAccess = offersBudgetChanges(context.role);
   const visibleTabs = tabs.filter(([key]) =>
     (key !== 'invitations' || canReadInvitations)
     && (key !== 'routing' || canReadRouting)
@@ -308,6 +312,7 @@ export function OrganizationScreen({
                   members={teamMembers}
                   selectedTeamId={selectedTeamId}
                   onSelectTeam={setSelectedTeamId}
+                  canChangeAccess={canChangeAccess}
                   mutation={mutation}
                   onSuccess={onTeamMembersSuccess}
                 />
@@ -322,6 +327,7 @@ export function OrganizationScreen({
             mutation={mutation}
             onSuccess={onSuccess}
             canResetPasswords={context.organization_id === organizationId && context.role.toLowerCase() === 'owner'}
+            canChangeAccess={canChangeAccess}
           />
         )}
         {tab === 'invitations' && canReadInvitations && (
@@ -544,12 +550,14 @@ function OrgMembersTab({
   mutation,
   onSuccess,
   canResetPasswords,
+  canChangeAccess,
 }: {
   organizationId: string;
   members: ReturnType<typeof useCollection<import('./api').Membership>>;
   mutation: ReturnType<typeof useMutationState<unknown>>;
   onSuccess: () => void;
   canResetPasswords: boolean;
+  canChangeAccess: boolean;
 }) {
   return (
     <MembershipTab
@@ -559,6 +567,7 @@ function OrgMembersTab({
       mutation={mutation}
       onSuccess={onSuccess}
       canResetPasswords={canResetPasswords}
+      canChangeAccess={canChangeAccess}
     />
   );
 }
@@ -571,6 +580,7 @@ function TeamMembersTab({
   members,
   selectedTeamId,
   onSelectTeam,
+  canChangeAccess,
   mutation,
   onSuccess,
 }: {
@@ -581,6 +591,7 @@ function TeamMembersTab({
   members: ReturnType<typeof useCollection<import('./api').Membership>>;
   selectedTeamId: string;
   onSelectTeam: (id: string) => void;
+  canChangeAccess: boolean;
   mutation: ReturnType<typeof useMutationState<unknown>>;
   onSuccess: () => void;
 }) {
@@ -602,14 +613,19 @@ function TeamMembersTab({
         {limitedScope && <p className="meta" role="status">Organization team listing is unavailable. Showing only your confirmed team.</p>}
       </div>
       {selectedTeamId ? (
-        <MembershipTab
-          organizationId={organizationId}
-          scope="team"
-          teamId={selectedTeamId}
-          members={members}
-          mutation={mutation}
-          onSuccess={onSuccess}
-        />
+        <>
+          {/* The team's list covers the keys of its service accounts. */}
+          <ModelAccessEditor organizationId={organizationId} scope="team" scopeId={selectedTeamId} canChange={canChangeAccess} />
+          <MembershipTab
+            organizationId={organizationId}
+            scope="team"
+            teamId={selectedTeamId}
+            members={members}
+            mutation={mutation}
+            onSuccess={onSuccess}
+            canChangeAccess={canChangeAccess}
+          />
+        </>
       ) : (
         <EmptyState title="No team selected" text="Select or create a team first." />
       )}
@@ -625,6 +641,7 @@ function MembershipTab({
   mutation,
   onSuccess,
   canResetPasswords = false,
+  canChangeAccess,
 }: {
   organizationId: string;
   scope: 'org' | 'team';
@@ -633,9 +650,11 @@ function MembershipTab({
   mutation: ReturnType<typeof useMutationState<unknown>>;
   onSuccess: () => void;
   canResetPasswords?: boolean;
+  canChangeAccess: boolean;
 }) {
   type Membership = import('./api').Membership;
   const [resetting, setResetting] = useState<string | null>(null);
+  const [accessOf, setAccessOf] = useState<Membership | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<Membership | null>(null);
   const [deleting, setDeleting] = useState<Membership | null>(null);
@@ -743,6 +762,9 @@ function MembershipTab({
                   <Button variant="ghost" onClick={() => openEdit(member)}>
                     Edit
                   </Button>
+                  <Button variant="ghost" onClick={() => setAccessOf(member)}>
+                    Models
+                  </Button>
                   {canResetPasswords && (
                     <Button variant="ghost" onClick={() => setResetting(member.user_id)}>
                       Reset password
@@ -815,6 +837,16 @@ function MembershipTab({
       </Dialog>
 
       <PasswordResetLinkDialog organizationId={organizationId} userId={resetting} onClose={() => setResetting(null)} />
+
+      <Dialog open={!!accessOf} onClose={() => setAccessOf(null)} title="Model access" size="lg">
+        {accessOf && (
+          <>
+            {/* A user's list covers every service account they own (D-056). */}
+            <p><Person user={accessOf} /> · applies to the service accounts this person owns and their keys.</p>
+            <ModelAccessEditor organizationId={organizationId} scope="user" scopeId={accessOf.user_id} canChange={canChangeAccess} />
+          </>
+        )}
+      </Dialog>
 
       <ConfirmDialog
         open={!!deleting}

@@ -876,6 +876,22 @@ async fn a_job_whose_model_is_now_restricted_is_never_sent() {
     .await;
 }
 
+/// Likewise a batch accepted before its service account's model access
+/// was narrowed to leave its alias out (D-056): every line fails with
+/// `model_not_permitted`.
+#[tokio::test]
+async fn a_job_whose_alias_is_no_longer_permitted_is_never_sent() {
+    a_job_now_forbidden_is_never_sent(
+        "INSERT INTO gateway.model_access
+             (organization_id, id, scope_kind, service_account_id, aliases)
+         SELECT $1, gen_random_uuid(), 'service-account', id, ARRAY['other-*']
+         FROM gateway.service_account WHERE organization_id = $1",
+        "DELETE FROM gateway.model_access WHERE organization_id = $1",
+        "model_not_permitted",
+    )
+    .await;
+}
+
 /// A batch is accepted, then `forbid` (bound to the organization) forbids
 /// its job: the worker sends nothing and every line fails with `code`. A run
 /// cut short after recording that resumes the denial even once `lift` lifted

@@ -115,6 +115,9 @@ pub enum AuditTargetResource {
     /// The organization's status for a model: approved or restricted
     /// (D-052).
     ModelStatus,
+    /// The aliases a team, service account, API key or user may call
+    /// (D-056).
+    ModelAccess,
     /// Public facts imported from a Hugging Face model card.
     ModelCardImport,
     /// An organization's evaluation set.
@@ -188,6 +191,7 @@ impl AuditTargetResource {
         Self::RoutingPolicy,
         Self::ModelCardNote,
         Self::ModelStatus,
+        Self::ModelAccess,
         Self::ModelCardImport,
         Self::ModelEvaluationSet,
         Self::ModelEvaluationRun,
@@ -246,6 +250,7 @@ impl AuditTargetResource {
             Self::RoutingPolicy => "routing_policy",
             Self::ModelCardNote => "model_card_note",
             Self::ModelStatus => "model_status",
+            Self::ModelAccess => "model_access",
             Self::ModelCardImport => "model_card_import",
             Self::ModelEvaluationSet => "model_evaluation_set",
             Self::ModelEvaluationRun => "model_evaluation_run",
@@ -397,6 +402,10 @@ pub struct AuditSnapshot {
     /// every other snapshot keeps its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<ApiKeyIdempotency>,
+    /// A model access list's aliases and patterns (D-056). Written only when
+    /// set, so every other snapshot keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_aliases: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -485,6 +494,6 @@ mod audit_target_names {
         }
         // `as_str` is an exhaustive match, so a new variant must be named
         // there; this keeps `ALL` as long as the enum.
-        assert_eq!(seen.len(), 53);
+        assert_eq!(seen.len(), 54);
     }
 }

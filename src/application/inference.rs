@@ -347,6 +347,10 @@ pub enum InferenceFacadeError {
     /// restricted (D-052).
     #[error("the organization restricted the model of every deployment the alias may reach")]
     ModelRestricted,
+    /// The identity's model access lists do not permit the alias (D-056).
+    /// Carries the alias as the request named it, never the lists.
+    #[error("the identity may not call model alias {0}")]
+    ModelNotPermitted(String),
     /// The request uses tools and the alias's route does not take them, or
     /// its provider cannot honour a tool option the request sets (D-032).
     #[error("{0}")]
@@ -791,6 +795,12 @@ impl InferenceFacade {
         operation: PublicOperation,
         idempotency_key: Option<&str>,
     ) -> Result<Resolved, InferenceFacadeError> {
+        // Before the catalog is read, so an alias outside the identity's
+        // lists is refused alike whether or not it exists, and before
+        // anything is reserved (D-056).
+        if !identity.model_access.permits(name) {
+            return Err(InferenceFacadeError::ModelNotPermitted(name.to_owned()));
+        }
         let Some(config) = &self.config else {
             return Ok(Resolved {
                 alias: self
@@ -1248,6 +1258,10 @@ impl InferenceFacade {
         if !embedder.scopes.contains(&ApiKeyScope::Embeddings) {
             embedder.scopes.push(ApiKeyScope::Embeddings);
         }
+        // The organization's cache policy names the embedding alias, not the
+        // caller, so the caller's model access lists (D-056) do not limit it,
+        // as its scopes do not.
+        embedder.model_access = crate::domain::model_access::ModelAccess::unrestricted();
         let key = format!(
             "cache-embed:{}",
             hex_encode(Sha256::digest(idempotency_key.as_bytes()).as_slice())
@@ -1329,7 +1343,8 @@ impl InferenceFacade {
     /// The aliases `identity`'s key may call, each with the operations it
     /// serves (chat streams under `chat`), sorted by name: those with a
     /// deployment the routing policy permits and whose model is not
-    /// restricted (D-052), for operations the key's scopes cover.
+    /// restricted (D-052), for operations the key's scopes cover, and that
+    /// the identity's model access lists permit (D-056).
     pub async fn models(&self, identity: &VerifiedIdentity) -> Vec<ListedModel> {
         let served: Vec<(String, PublicOperation, Option<u32>)> = match &self.config {
             Some(config) => config
@@ -1350,7 +1365,9 @@ impl InferenceFacade {
         };
         let mut models: Vec<ListedModel> = Vec::new();
         for (name, operation, cap) in served {
-            if !identity.scopes.contains(&operation.capability()) {
+            if !identity.scopes.contains(&operation.capability())
+                || !identity.model_access.permits(&name)
+            {
                 continue;
             }
             // The cap of the chat route itself, not a pre-D-020 stream route.
@@ -1989,6 +2006,7 @@ mod tests {
         let context = InferenceFacade::context(
             &VerifiedIdentity {
                 admission_constraints: None,
+                model_access: Default::default(),
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -2026,6 +2044,7 @@ mod tests {
         let context = InferenceFacade::context(
             &VerifiedIdentity {
                 admission_constraints: None,
+                model_access: Default::default(),
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -2058,6 +2077,7 @@ mod tests {
         let context = InferenceFacade::context(
             &VerifiedIdentity {
                 admission_constraints: None,
+                model_access: Default::default(),
                 organization_id: OrganizationId::new(),
                 service_account_id: ServiceAccountId::new(),
                 team_id: None,
@@ -2084,6 +2104,7 @@ mod tests {
     fn provider_attempt_idempotency_key_is_scoped_by_identity_and_adapter() {
         let base_identity = VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id: OrganizationId::new(),
             service_account_id: ServiceAccountId::new(),
             team_id: None,
@@ -2296,6 +2317,7 @@ mod tests {
         ));
         let identity = |organization_id| VerifiedIdentity {
             admission_constraints: None,
+            model_access: Default::default(),
             organization_id,
             service_account_id: ServiceAccountId::new(),
             team_id: None,

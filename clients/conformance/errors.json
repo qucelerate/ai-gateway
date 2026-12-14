@@ -331,6 +331,13 @@
       "description": "The organization restricted the model behind every deployment the model alias may reach (D-052); an administrator approves the model again, or the alias is routed to an approved model, first."
     },
     {
+      "code": "model_not_permitted",
+      "status": 403,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The credential's model access does not permit the model alias (D-056): it matches no entry of a list set on its API key, service account, team or owner. The detail names the alias, never the lists; an unknown alias outside the lists is refused the same way."
+    },
+    {
       "code": "chat_tools_invalid",
       "status": 422,
       "reserved": false,

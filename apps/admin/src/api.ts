@@ -1408,6 +1408,26 @@ export function budgetTarget(budget: Pick<BudgetPolicy, 'team_id' | 'service_acc
   return budget.team_id ?? budget.service_account_id ?? budget.api_key_id ?? null;
 }
 
+// Model access (openapi/admin-model-access-v1.json, D-056): the aliases a
+// team, service account, API key or user may call.
+export type ModelAccessScope = 'team' | 'service-account' | 'api-key' | 'user';
+export type ModelAccess = {
+  id: string;
+  scope_kind: ModelAccessScope;
+  scope_id: string;
+  /** Exact aliases and `*` patterns, sorted, without duplicates. */
+  aliases: string[];
+  version: number;
+  created_at: string;
+  updated_at: string;
+  updated_by: string | null;
+};
+
+function modelAccessPath(organizationId: string, scope: ModelAccessScope, scopeId: string): string {
+  const segment = { team: 'teams', 'service-account': 'service-accounts', 'api-key': 'api-keys', user: 'users' }[scope];
+  return `/organizations/${organizationId}/model-access/${segment}/${encodeURIComponent(scopeId)}`;
+}
+
 // Batches (openapi/admin-batches-v1.json, D-021).
 export type BatchStatus = 'validating' | 'in_progress' | 'finalizing' | 'completed' | 'failed' | 'expired' | 'cancelling' | 'cancelled';
 export type BatchCounts = { total: number; completed: number; failed: number };
@@ -2658,6 +2678,30 @@ export const api = {
       method: 'DELETE',
       idempotencyKey,
       ifMatch: etag(budget.version),
+    }),
+  /** A scope's list, or null when none is set (404): it adds no limit. */
+  getModelAccess: async (organizationId: string, scope: ModelAccessScope, scopeId: string): Promise<ModelAccess | null> => {
+    try {
+      return (await adminRequest<ModelAccess>(modelAccessPath(organizationId, scope, scopeId))).data;
+    } catch (caught) {
+      if (caught instanceof ApiProblemError && caught.status === 404) return null;
+      throw caught;
+    }
+  },
+  /** `current` guards replacing a list; null sets one where none is. */
+  setModelAccess: (organizationId: string, scope: ModelAccessScope, scopeId: string, aliases: string[], current: ModelAccess | null, idempotencyKey: string) =>
+    adminRequest<ModelAccess>(modelAccessPath(organizationId, scope, scopeId), {
+      method: 'PUT',
+      body: JSON.stringify({ aliases }),
+      idempotencyKey,
+      // `*` to create: a removed list keeps its version history.
+      ifMatch: current ? etag(current.version) : '*',
+    }),
+  deleteModelAccess: (organizationId: string, access: ModelAccess, idempotencyKey: string) =>
+    adminRequest<void>(modelAccessPath(organizationId, access.scope_kind, access.scope_id), {
+      method: 'DELETE',
+      idempotencyKey,
+      ifMatch: etag(access.version),
     }),
   listAgents: async (organizationId: string) =>
     (await adminRequest<AgentList>(`/organizations/${organizationId}/agents`)).data,

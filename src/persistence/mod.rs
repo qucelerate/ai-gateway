@@ -39,6 +39,7 @@ pub mod local_accounts;
 pub mod mcp;
 pub mod mcp_policy;
 pub mod migrations;
+pub mod model_access;
 pub mod model_agreement;
 pub mod model_cards;
 pub mod model_evaluations;
