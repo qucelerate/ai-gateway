@@ -10,7 +10,7 @@
 <h1 align="center">QuCelerate AI Gateway</h1>
 
 <p align="center">
-  <strong>A self-hosted LLM gateway that stops AI spend before it happens.</strong>
+  <strong>A self-hosted AI gateway with centralized budgets, routing, and tracing.</strong>
 </p>
 
 <p align="center">
@@ -27,49 +27,46 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Put it between your apps and OpenAI, Anthropic, AWS Bedrock, Azure, Google
-Gemini or your own model servers: every team, app and API key gets one API,
-its own budget and rate limits, and a record of every request. Open source
-(MIT), written in Rust, and run on your own infrastructure.
+QuCelerate AI Gateway gives your applications one API across OpenAI,
+Anthropic, AWS Bedrock, Azure, Google Gemini, and self-hosted model servers.
+Set budgets and rate limits for your teams, apps, and API keys, route requests
+across providers, and inspect usage and traces from one admin console.
 
-![A 35-second tour of the gateway's admin console. Budgets: $25 a month for the whole organization and $10 for the support app's service account, with $4.60 used (18% and 46%). The usage dashboard: 10,000 requests, 3.1 million input and 534,000 output tokens, $4.60 spent, no failures, then spend by day split by service account. Traces: the request list, then one request with its cost reserved before the call and settled after it, and its traced content: the app's system prompt, a customer's ticket, and the model's drafted reply.](apps/docs/public/images/console-tour.gif)
+Open source under the MIT license, written in Rust, and deployed on your own
+infrastructure with PostgreSQL. There is no paid edition.
 
-<sub>The admin console after a support app answered 10,000 tickets: its
-budgets, the usage dashboard with spend by service account, then the traces
-and one request, from its reserved and settled cost to the prompt and
-response tracing kept. Recorded from the real console by
-[`tests/functional/readme-media.sh`](tests/functional/readme-media.sh),
-with the test suite's stand-in Bedrock answering at Claude 3.5 Haiku's
-prices; click it for full size.</sub>
+![The admin console showing budgets, usage, and a request trace for a support application.](apps/docs/public/images/console-tour.gif)
+
+<sub>The admin console after a support app answered 10,000 tickets: budgets,
+usage by service account, and a request trace with reserved and settled costs.
+The demo uses the test suite's Bedrock stand-in at Claude 3.5 Haiku prices;
+it is not a production workload or benchmark. Recorded from the console by
+<a href="tests/functional/readme-media.sh">the README media script</a>.
+Click the image to view it at full size.</sub>
 
 ## Why use it
 
-- **Budgets checked before the provider is called.** Each request's largest
-  possible cost is reserved against every budget that covers it
-  (organization, team, service account, API key, end user) and settled at
-  the actual cost afterwards, so concurrent requests can't spend past a budget
-  in the gateway's accounting. [How accounting works](https://gateway.qucelerate.com/architecture/accounting)
-- **A retry is never billed twice.** Every request carries an
-  `Idempotency-Key`, and a key never runs or charges a request twice: a
-  repeat is refused instead of calling the model again. Failover to another
-  deployment happens only when the provider can't have started the work.
-- **One API for seven provider families**: chat, streaming, tools,
-  structured output, embeddings, batches, images, speech and realtime voice,
-  as far as each provider offers them. Apps built with Google's Gen AI SDK
-  work unchanged against its Gemini API shape.
-- **Your models, prices and routes as versioned releases.** The catalog of
-  models, aliases, deployments and prices is an immutable release: activate
-  one, or roll it back, with one switch. The gateway can discover what each
-  provider account is able to call.
-- **Usage and traces for every request, and an audit log of every change**,
-  in an admin console with a Playground, usage dashboards and exports. An
-  [MCP gateway](https://gateway.qucelerate.com/quickstarts/mcp) that gives
-  agents only the tools you approve, with per-tool access, limits and prices,
-  comes with it.
-- **Self-hosted and MIT licensed, with no paid edition.** One Rust binary and
-  PostgreSQL; Docker Compose on one machine or the Helm chart on Kubernetes.
-  Provider keys are stored encrypted, and AWS, Azure and Google connect
-  without long-lived keys where the cloud allows it.
+- **Check budgets before calling a provider.** Reserve each request's maximum
+  estimated cost against every applicable budget, then settle the actual cost.
+  This keeps concurrent requests within the gateway's accounting limits;
+  provider invoices can still differ. [How accounting works](https://gateway.qucelerate.com/architecture/accounting)
+- **Avoid duplicate work on retries.** An `Idempotency-Key` prevents the same
+  request from running or being charged twice by the gateway. Failover happens
+  only when the original provider cannot have started work.
+- **Use one API across seven provider families.** Chat, streaming, tools,
+  structured output, embeddings, batches, images, speech, and realtime voice
+  are available where the provider supports them. Applications using Google's
+  Gen AI SDK can use the gateway's Gemini API endpoint unchanged.
+- **Version models, prices, and routes together.** Activate or roll back an
+  immutable catalog release containing models, aliases, deployments, and prices.
+  Discover which models your provider accounts can access.
+- **Inspect usage and control agent access.** Use the admin console's Playground,
+  usage dashboards, exports, request traces, and audit log. The included
+  [MCP gateway](https://gateway.qucelerate.com/quickstarts/mcp) provides per-tool
+  access controls, limits, and prices for your MCP servers.
+- **Run it on your own infrastructure.** Deploy the Rust binary and PostgreSQL
+  with Docker Compose or the Helm chart. Provider keys are encrypted at rest;
+  AWS, Azure, and Google support keyless connections where available.
 
 ## Is it right for you?
 
