@@ -440,6 +440,54 @@ pub struct ChatRequest {
     /// How hard the model thinks (D-041); absent, the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// `top_p`, `top_k`, `stop` and `seed` (D-057). Flattened and left out
+    /// when unset, so requests without them keep their stored shape and
+    /// cache keys.
+    #[serde(default, flatten)]
+    pub sampling: Sampling,
+}
+
+/// Sampling options beyond the temperature (D-057). `top_p` and `stop`
+/// reach every chat provider in its own form. `top_k` reaches those that
+/// take it, and a route with a deployment that does not is refused before
+/// anything is reserved (`sampling_unsupported`). `seed` is best effort
+/// wherever it is taken (OpenAI documents it so), and is left out for
+/// providers without one (Claude, Bedrock's Converse).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Sampling {
+    /// Nucleus sampling, from 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    /// Sample from the `top_k` likeliest tokens; at least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Text that ends the answer when generated, at most
+    /// [`MAX_STOP_SEQUENCES`]; the text itself is not returned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop: Vec<String>,
+    /// Asks for repeatable sampling, best effort; left out where the
+    /// provider has no seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+}
+
+/// The most stop sequences a request may send: OpenAI's limit, which every
+/// chat provider takes.
+pub const MAX_STOP_SEQUENCES: usize = 4;
+/// The most bytes one stop sequence may take.
+pub const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+
+impl Sampling {
+    /// Whether no option is set.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The seed as a provider that takes a 32-bit one (Gemini) reads it:
+    /// its low 32 bits, so one seed always maps to the same value.
+    pub fn seed_i32(&self) -> Option<i32> {
+        self.seed.map(|seed| seed as i32)
+    }
 }
 
 impl ChatRequest {
@@ -510,6 +558,13 @@ impl fmt::Debug for ChatRequest {
             .field("tool_choice", &self.tool_choice)
             .field("parallel_tool_calls", &self.parallel_tool_calls)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("top_p", &self.sampling.top_p)
+            .field("top_k", &self.sampling.top_k)
+            .field(
+                "stop",
+                &format_args!("[{} redacted]", self.sampling.stop.len()),
+            )
+            .field("seed", &self.sampling.seed)
             .finish()
     }
 }
@@ -1882,6 +1937,28 @@ impl ProviderError {
     pub fn was_not_sent(&self) -> bool {
         self.not_sent
     }
+    /// Whether the provider's HTTP answer itself proves it ran no
+    /// inference, so the request charges nothing: a client-error status
+    /// that rejects the request as sent (`400`, `422` invalid; `401`, `403`
+    /// not allowed; `404` no such model or route; `405`; `413` too large;
+    /// `415` unsupported media), with no usage reported. Never a timeout
+    /// (`408`), a `424` or other status a provider uses for a model
+    /// failure, a `5xx`, an error without a status (one that ended a
+    /// stream, or a dropped connection), or a prompt rejected by a content
+    /// filter, which the provider ran its screening on. A `429` is judged
+    /// by its callers, since it may also be retried or failed over.
+    pub fn proves_no_inference(&self) -> bool {
+        self.partial_usage.is_none()
+            && self.category != ProviderErrorCategory::Cancelled
+            && matches!(
+                self.http_status,
+                Some(400 | 401 | 403 | 404 | 405 | 413 | 415 | 422)
+            )
+            && !self
+                .provider_code
+                .as_deref()
+                .is_some_and(|code| code.contains("content_filter"))
+    }
     /// The same error, reported as another provider's: an adapter that
     /// serves a request through another one's protocol names itself.
     pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
@@ -2729,5 +2806,40 @@ mod metadata_tests {
     fn trusted_metadata_rejects_forbidden_nested_fields() {
         let value = serde_json::json!({"future": [{"authorization": "secret"}]});
         assert!(SafeMetadata::from_trusted_mapping(value.as_object().unwrap().clone()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_request_without_sampling_keeps_its_stored_shape_and_one_with_it_round_trips() {
+        let plain = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&plain).unwrap();
+        for field in ["top_p", "top_k", "stop", "seed", "sampling"] {
+            assert!(stored.get(field).is_none(), "{field}");
+        }
+        let sampled = ChatRequest {
+            sampling: Sampling {
+                top_p: Some(0.5),
+                top_k: Some(3),
+                stop: vec!["END".into()],
+                seed: Some(-1),
+            },
+            ..plain
+        };
+        let stored = serde_json::to_value(&sampled).unwrap();
+        assert_eq!(stored["top_p"], json!(0.5));
+        assert_eq!(stored["stop"], json!(["END"]));
+        let back: ChatRequest = serde_json::from_value(stored).unwrap();
+        assert_eq!(back, sampled);
+        assert_eq!(back.sampling.seed_i32(), Some(-1));
+        // The prompt's stop text stays out of logs.
+        assert!(!format!("{sampled:?}").contains("END"));
     }
 }

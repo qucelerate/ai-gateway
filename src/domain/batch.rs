@@ -364,6 +364,9 @@ impl BatchStatus {
 }
 
 /// One validated line's request.
+// Most lines are chat lines, so boxing the larger variant would only add
+// an allocation per line.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum LineRequest {
     Chat(ChatRequest),
@@ -547,7 +550,8 @@ fn parse_line(raw: &str, number: u32, endpoint: BatchEndpoint) -> Result<ParsedL
                 let message = match error {
                     public_request::RequestBoundError::ChatToolsInvalid(detail)
                     | public_request::RequestBoundError::ChatContentInvalid(detail)
-                    | public_request::RequestBoundError::ResponseFormatInvalid(detail) => detail,
+                    | public_request::RequestBoundError::ResponseFormatInvalid(detail)
+                    | public_request::RequestBoundError::SamplingInvalid(detail) => detail,
                     public_request::RequestBoundError::ReasoningEffortInvalid => {
                         public_request::REASONING_EFFORT_INVALID
                     }

@@ -258,7 +258,8 @@ fn what_the_gateway_cannot_pass_on_is_refused_by_name() {
     assert!(config(json!({"thinkingConfig": {"thinkingLevel": 2}})).contains("thinkingLevel"));
     assert!(config(json!({"thinkingConfig": {"mode": "x"}})).contains("thinkingConfig.mode"));
     assert!(config(json!({"thinkingConfig": "HIGH"})).contains("thinkingConfig"));
-    assert!(config(json!({"topP": 0.9})).contains("topP"));
+    assert!(config(json!({"presencePenalty": 0.5})).contains("presencePenalty"));
+    assert!(config(json!({"stopSequences": "END"})).contains("stopSequences"));
     assert!(config(json!({"candidateCount": 2})).contains("candidateCount"));
     assert!(config(json!({"responseModalities": ["IMAGE"]})).contains("images"));
     assert!(with("safetySettings", json!([])).contains("safetySettings"));
@@ -714,4 +715,38 @@ fn generated_images_answer_as_inline_data_candidates() {
         json!([{"inlineData": {"mimeType": "image/png", "data": PNG}}])
     );
     assert!(body.get("usageMetadata").is_none());
+}
+
+#[test]
+fn sampling_options_become_the_gateways() {
+    use crate::domain::inference::Sampling;
+    let contents = json!([{"role": "user", "parts": [{"text": "Hi"}]}]);
+    let sampled = request(json!({
+        "contents": contents,
+        "generationConfig": {"topP": 0.5, "topK": 40, "stopSequences": ["END"], "seed": 7},
+    }));
+    assert_eq!(
+        sampled.sampling,
+        Sampling {
+            top_p: Some(0.5),
+            top_k: Some(40),
+            stop: vec!["END".to_owned()],
+            seed: Some(7),
+        }
+    );
+    // The gateway's bounds apply, naming the field.
+    let out_of_bounds = chat_request(
+        chat_body(
+            "flash",
+            json!({"contents": contents, "generationConfig": {"topP": 2}}),
+        )
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        out_of_bounds,
+        crate::domain::public_request::RequestBoundError::SamplingInvalid(
+            "top_p must be a number from 0 to 1"
+        )
+    );
 }

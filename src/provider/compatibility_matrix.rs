@@ -499,3 +499,39 @@ async fn gemini_on_agent_platform_serves_every_operation_and_lists_models() {
     assert_ne!(error.category(), ProviderErrorCategory::UnsupportedFeature);
     assert!(provider.connections() > 0);
 }
+
+/// Each family's adapter refuses `top_k` before anything is reserved exactly
+/// where the catalog says its route does (D-057), so the route's refusal
+/// and the adapter's never disagree; the other sampling options pass.
+#[test]
+fn adapters_refuse_top_k_where_the_catalog_does() {
+    let provider = Provider::start();
+    for family in ProviderFamily::ALL {
+        let adapter = provider.adapter(family);
+        let context = context(family, CatalogOperation::Chat);
+        let mut request = chat_request();
+        request.sampling.top_k = Some(40);
+        let refused = adapter.validate_chat_request(&context, &request).err();
+        let expected = crate::domain::catalog::top_k_refusal(family, context.deployment.model());
+        assert_eq!(refused.is_some(), expected.is_some(), "{family:?}");
+        if let Some(error) = refused {
+            assert_eq!(
+                error.category(),
+                ProviderErrorCategory::UnsupportedFeature,
+                "{family:?}"
+            );
+            assert!(error.was_not_sent(), "{family:?}");
+        }
+        request.sampling = crate::domain::inference::Sampling {
+            top_p: Some(0.5),
+            stop: vec!["END".to_owned()],
+            seed: Some(7),
+            ..Default::default()
+        };
+        assert!(
+            adapter.validate_chat_request(&context, &request).is_ok(),
+            "{family:?}"
+        );
+    }
+    assert_eq!(provider.connections(), 0);
+}

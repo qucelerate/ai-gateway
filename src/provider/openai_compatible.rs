@@ -473,6 +473,9 @@ struct ChatWireRequest {
     /// `tools`, `tool_choice` and `parallel_tool_calls` (D-032).
     #[serde(flatten)]
     tools: super::tools::WireTools,
+    /// `top_p`, `stop`, `seed` and, where taken, `top_k` (D-057).
+    #[serde(flatten)]
+    sampling: super::sampling::WireSampling,
 }
 
 #[derive(Serialize)]
@@ -515,6 +518,7 @@ impl ChatWireRequest {
             stream_options: (stream && request_stream_usage)
                 .then(|| json!({"include_usage": true})),
             tools: super::tools::wire_tools(request),
+            sampling: super::sampling::wire_sampling(request, super::sampling::Dialect::Compatible),
         }
     }
 }
@@ -1597,6 +1601,28 @@ mod tests {
             .expect_err("malformed response");
         assert_eq!(error.category(), ProviderErrorCategory::Protocol);
         assert_eq!(error.provider_request_id(), Some("malformed-header-id"));
+    }
+
+    #[test]
+    fn sampling_goes_on_the_wire_with_top_k() {
+        let mut request = request();
+        request.sampling = crate::domain::inference::Sampling {
+            top_p: Some(0.5),
+            top_k: Some(40),
+            stop: vec!["END".to_owned()],
+            seed: Some(7),
+        };
+        let body = serde_json::to_value(ChatWireRequest::from_domain(
+            &context(),
+            &request,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(body["top_p"], json!(0.5));
+        assert_eq!(body["top_k"], json!(40));
+        assert_eq!(body["stop"], json!(["END"]));
+        assert_eq!(body["seed"], json!(7));
     }
 
     #[test]

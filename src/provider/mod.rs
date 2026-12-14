@@ -50,6 +50,7 @@ mod model_list;
 pub(crate) mod openai;
 pub(crate) mod openai_compatible;
 pub(crate) mod realtime;
+pub(crate) mod sampling;
 pub(crate) use tools::tool_arguments;
 pub(crate) mod tools;
 

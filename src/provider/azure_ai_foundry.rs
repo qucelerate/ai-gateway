@@ -471,11 +471,14 @@ impl InferenceProviderAdapter for AzureAiFoundryAdapter {
 
     /// A deployment known to be Claude takes the Messages API's text-only
     /// conversations; one not yet known is checked when Foundry routes it.
+    /// `top_k` is refused for every deployment (D-057): the Model
+    /// Inference API, which a deployment is first called through, has none.
     fn validate_chat_request(
         &self,
         context: &InferenceContext,
         request: &ChatRequest,
     ) -> Result<(), ProviderError> {
+        super::sampling::refuse_top_k(request)?;
         if remembered(&self.claude_deployments, context.deployment.model()) {
             self.claude.validate_chat_request(context, request)
         } else {
@@ -588,6 +591,9 @@ struct ChatWireRequest {
     /// `tools`, `tool_choice` and `parallel_tool_calls` (D-032).
     #[serde(flatten)]
     tools: super::tools::WireTools,
+    /// `top_p`, `stop`, `seed` and, where taken, `top_k` (D-057).
+    #[serde(flatten)]
+    sampling: super::sampling::WireSampling,
 }
 
 #[derive(Serialize)]
@@ -636,6 +642,7 @@ impl ChatWireRequest {
             stream,
             stream_options: stream.then(|| json!({"include_usage": true})),
             tools: super::tools::wire_tools(request),
+            sampling: super::sampling::wire_sampling(request, super::sampling::Dialect::OpenAi),
         }
     }
 }

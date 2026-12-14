@@ -590,7 +590,7 @@ async fn openai_clients_stream_tool_calls_through_the_chat_endpoint() {
         .post(
             &bearer,
             "chat/completions",
-            json!({"model": "qwen", "messages": user("hi"), "stream": true, "top_k": 40}),
+            json!({"model": "qwen", "messages": user("hi"), "stream": true, "logit_bias": {}}),
         )
         .await;
     assert_eq!(answer.status, 422, "{}", answer.text);
@@ -599,10 +599,44 @@ async fn openai_clients_stream_tool_calls_through_the_chat_endpoint() {
         answer.json()["detail"]
             .as_str()
             .unwrap()
-            .contains("`top_k`"),
+            .contains("`logit_bias`"),
         "{}",
         answer.text
     );
+    // Sampling options (D-057) reach an OpenAI-compatible server as sent.
+    let before = seen.bodies().len();
+    let answer = stack
+        .post(
+            &bearer,
+            "chat/completions",
+            json!({"model": "qwen", "messages": user("hi"), "stream": true,
+                   "top_p": 0.5, "top_k": 40, "stop": "END", "seed": 7}),
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    let sent = seen.bodies()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["top_p"], 0.5);
+    assert_eq!(sent[0]["top_k"], 40);
+    assert_eq!(sent[0]["stop"], json!(["END"]));
+    assert_eq!(sent[0]["seed"], 7);
+    // Out of bounds is refused naming the field, before anything is sent.
+    let before = seen.bodies().len();
+    let answer = stack
+        .post(
+            &bearer,
+            "chat/completions",
+            json!({"model": "qwen", "messages": user("hi"), "top_p": 1.5}),
+        )
+        .await;
+    assert_eq!(answer.status, 422, "{}", answer.text);
+    assert_eq!(answer.json()["code"], "sampling_invalid");
+    assert!(
+        answer.json()["detail"].as_str().unwrap().contains("top_p"),
+        "{}",
+        answer.text
+    );
+    assert_eq!(seen.bodies().len(), before);
     // Both max_tokens names is refused.
     let answer = stack
         .post(

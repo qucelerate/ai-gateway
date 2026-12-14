@@ -2180,6 +2180,7 @@ impl AccountingService {
         frame_tools(&mut mac, request);
         frame_response_format(&mut mac, request);
         frame_reasoning_effort(&mut mac, request);
+        frame_sampling(&mut mac, request);
         Ok(mac.finalize().into_bytes().into())
     }
 
@@ -2616,15 +2617,17 @@ impl AccountingService {
         }
     }
     /// Finalizes a failed provider request, keeping why it failed: released,
-    /// charging nothing, when the provider refused it before any work (the
-    /// same proof a failover needs, D-023); otherwise settled as unknown.
+    /// charging nothing, when the provider refused it before any work
+    /// ([`refused_before_work`]); otherwise settled as unknown. Only ever
+    /// called before a response started: an error a stream ends with is
+    /// settled by the stream, as unknown without usage.
     async fn failed(
         &self,
         reservation: &Reservation,
         error: &ProviderError,
         timings: RequestTimings,
     ) -> Result<(), AccountingServiceError> {
-        if failover_reason(self.provider.as_ref(), error).is_some() {
+        if refused_before_work(self.provider.as_ref(), error) {
             release_refused(&self.store, reservation, error.clone(), timings).await?;
             return Ok(());
         }
@@ -2720,6 +2723,16 @@ fn failover_reason(
     } else {
         None
     }
+}
+
+/// Whether `error` proves the provider did no work, so its request is
+/// released and charges nothing: whatever may fail over
+/// ([`failover_reason`]), and also a definitive client-error refusal such
+/// as a `400` or `404` ([`ProviderError::proves_no_inference`]). Those
+/// release but do not fail over: a request the provider rejects for its
+/// shape may be rejected the same way by every deployment.
+fn refused_before_work(provider: &dyn InferenceProviderAdapter, error: &ProviderError) -> bool {
+    failover_reason(provider, error).is_some() || error.proves_no_inference()
 }
 
 /// Logs a failed provider request with what identifies it and why it failed,
@@ -3109,6 +3122,29 @@ fn frame_reasoning_effort(mac: &mut HmacSha256, request: &ChatRequest) {
     }
 }
 
+/// The sampling options (D-057), only where one is set, so requests
+/// without them keep their fingerprints.
+fn frame_sampling(mac: &mut HmacSha256, request: &ChatRequest) {
+    let sampling = &request.sampling;
+    if sampling.is_empty() {
+        return;
+    }
+    frame(mac, b"sampling");
+    frame(
+        mac,
+        &sampling.top_p.map_or(u32::MAX, f32::to_bits).to_be_bytes(),
+    );
+    frame(mac, &sampling.top_k.unwrap_or(0).to_be_bytes());
+    frame(mac, &(sampling.stop.len() as u64).to_be_bytes());
+    for sequence in &sampling.stop {
+        frame(mac, sequence.as_bytes());
+    }
+    match sampling.seed {
+        Some(seed) => frame(mac, &seed.to_be_bytes()),
+        None => frame(mac, b"-"),
+    }
+}
+
 /// The bytes a chat request carries: its messages, with their tool calls,
 /// its tool definitions (D-032) and its response schema (D-040). Never
 /// framing or allowances.
@@ -3409,6 +3445,72 @@ mod tests {
         assert!(!refused(&after_work));
     }
 
+    /// A definitive client-error refusal is released, charging nothing,
+    /// but fails over no more than it did: the next deployment may refuse
+    /// the request's shape the same way.
+    #[test]
+    fn a_definitive_refusal_is_released_without_failing_over() {
+        use crate::domain::inference::TokenCounter;
+        let released = |error: &ProviderError| refused_before_work(&Refusing, error);
+        let fails_over = |error: &ProviderError| failover_reason(&Refusing, error).is_some();
+        for (category, code) in [
+            (ProviderErrorCategory::InvalidRequest, 400),
+            (ProviderErrorCategory::Authentication, 401),
+            (ProviderErrorCategory::InvalidRequest, 404),
+            (ProviderErrorCategory::Provider, 404),
+            (ProviderErrorCategory::Provider, 405),
+            (ProviderErrorCategory::InvalidRequest, 413),
+            (ProviderErrorCategory::InvalidRequest, 415),
+            (ProviderErrorCategory::InvalidRequest, 422),
+        ] {
+            let error = status(category, code);
+            assert!(released(&error), "{code} is released");
+            assert!(!fails_over(&error), "{code} does not fail over");
+        }
+        // What may fail over is released as before.
+        assert!(released(&status(ProviderErrorCategory::RateLimited, 429)));
+        assert!(released(&status(ProviderErrorCategory::Authorization, 403)));
+        assert!(released(&ProviderError::not_sent(
+            ProviderErrorCategory::Unavailable
+        )));
+        // The provider may have done the work: unknown.
+        for (category, code) in [
+            (ProviderErrorCategory::Timeout, 408),
+            (ProviderErrorCategory::Provider, 409),
+            (ProviderErrorCategory::Provider, 424),
+            (ProviderErrorCategory::Provider, 500),
+            (ProviderErrorCategory::Unavailable, 503),
+            (ProviderErrorCategory::Timeout, 504),
+        ] {
+            assert!(!released(&status(category, code)), "{code} stays unknown");
+        }
+        // No status: an error a stream ended with, or a dropped connection.
+        assert!(!released(&ProviderError::new(
+            ProviderErrorCategory::InvalidRequest
+        )));
+        assert!(!released(&ProviderError::new(
+            ProviderErrorCategory::Timeout
+        )));
+        // Reported usage, a cancellation or a content filter's screening.
+        let partial = Usage::partial(Some(TokenCounter::exact(3)), None, None, None, None);
+        let after_work = status(ProviderErrorCategory::InvalidRequest, 400)
+            .with_partial_usage(partial)
+            .unwrap();
+        assert!(!released(&after_work));
+        assert!(!released(&status(ProviderErrorCategory::Cancelled, 400)));
+        let filtered = ProviderError::from_parts(
+            ProviderErrorCategory::InvalidRequest,
+            None,
+            None,
+            Some(400),
+            Some("content_filter".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!released(&filtered));
+    }
+
     #[test]
     fn runtime_accounting_fingerprint_key_uses_stable_hkdf_vector() {
         let policy = AccountingPolicy::for_runtime(b"accounting-runtime-secret-v1");
@@ -3598,6 +3700,68 @@ mod tests {
             digest(&with(Some(ReasoningEffort::Low))),
             digest(&with(Some(ReasoningEffort::High)))
         );
+    }
+
+    #[test]
+    fn fingerprints_change_with_sampling_and_stay_put_without_it() {
+        use crate::domain::inference::Sampling;
+        let policy = AccountingPolicy::for_tests();
+        let with = |sampling: Sampling| ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hello")],
+            sampling,
+            ..Default::default()
+        };
+        let digest = |request: &ChatRequest| {
+            let mut mac = HmacSha256::new_from_slice(&policy.fingerprint_key).unwrap();
+            frame_sampling(&mut mac, request);
+            mac.finalize().into_bytes()
+        };
+        let empty = HmacSha256::new_from_slice(&policy.fingerprint_key)
+            .unwrap()
+            .finalize()
+            .into_bytes();
+        assert_eq!(digest(&with(Sampling::default())), empty);
+        let variants = [
+            Sampling {
+                top_p: Some(0.5),
+                ..Default::default()
+            },
+            Sampling {
+                top_p: Some(0.6),
+                ..Default::default()
+            },
+            Sampling {
+                top_k: Some(40),
+                ..Default::default()
+            },
+            Sampling {
+                stop: vec!["a".into()],
+                ..Default::default()
+            },
+            Sampling {
+                stop: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            Sampling {
+                stop: vec!["ab".into()],
+                ..Default::default()
+            },
+            Sampling {
+                seed: Some(0),
+                ..Default::default()
+            },
+            Sampling {
+                seed: Some(1),
+                ..Default::default()
+            },
+        ];
+        let digests: Vec<_> = variants.into_iter().map(|s| digest(&with(s))).collect();
+        for (i, a) in digests.iter().enumerate() {
+            assert_ne!(*a, empty);
+            for b in &digests[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     #[test]

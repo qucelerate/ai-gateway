@@ -143,11 +143,24 @@ The chat request takes the fields OpenAI clients send:
 
 - `model` and `messages`, with `system`, `developer`, `user`, `assistant` and `tool` messages. A `tool` message carries `tool_call_id`.
 - `tools`, `tool_choice` and `parallel_tool_calls`. A tool's `function.strict` may be `false`, OpenAI's default, which the SDKs and opencode send; `strict: true` is refused with `chat_tools_invalid`.
-- `temperature`.
+- `temperature`, and the sampling options `top_p`, `top_k`, `stop` and `seed` (below).
 - `max_tokens`, or `max_completion_tokens` in its place. Send one or the other, not both. Either one is a ceiling: the gateway lowers it to the deployment's output limit and to what the budget can cover.
 - `response_format` and `reasoning_effort` ([Reasoning effort](/quickstarts/reasoning.md)).
 - `stream`, `stream_options` and `user`.
 
-A field the gateway does not take is refused with `422 request_body_unprocessable`, and `detail` names it (``unknown field `top_k` ``, for example). The gateway never drops a field and answers without it, with one exception: `reasoning_content` on an assistant message, the model's own reasoning from an earlier turn, is accepted and dropped. `reasoning_effort` is refused with `reasoning_effort_unsupported` when the model does not list the level. If your client sends it to a model that does not reason, turn the setting off in the client.
+A field the gateway does not take is refused with `422 request_body_unprocessable`, and `detail` names it (``unknown field `logit_bias` ``, for example). The gateway never drops a field and answers without it, with two exceptions: `reasoning_content` on an assistant message, the model's own reasoning from an earlier turn, is accepted and dropped, and `seed` is left out where the provider has none (below). `reasoning_effort` is refused with `reasoning_effort_unsupported` when the model does not list the level. If your client sends it to a model that does not reason, turn the setting off in the client.
+
+### Sampling options
+
+| Field | Takes | OpenAI, Azure OpenAI, Azure AI Foundry | OpenAI-compatible servers, Bedrock's OpenAI-compatible endpoint | Claude | Gemini | Bedrock (Converse) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `top_p` | 0 to 1 | sent | sent | sent | sent (`topP`) | sent (`topP`) |
+| `stop` | a string, or up to 4; each 1 to 256 bytes | sent | sent | sent (`stop_sequences`) | sent (`stopSequences`) | sent (`stopSequences`) |
+| `top_k` | 1 to 2147483647 | refused | sent | sent | sent (`topK`) | sent to Claude (`top_k`) and Nova (`inferenceConfig.topK`); refused for other models |
+| `seed` | a 64-bit whole number | sent | sent | left out | sent, its low 32 bits | left out |
+
+A value out of bounds or of the wrong type is refused with `422 sampling_invalid`, and `detail` names the field. `top_p` and `stop` reach every provider. `top_k` changes what the model may write, so a model alias with a deployment that has no such option refuses the request with `422 sampling_unsupported` before anything is held, rather than answer as if it was not set; on Agent Platform, partner models called over OpenAI's or Mistral's chat API refuse it too. `seed` is best effort wherever it is taken (OpenAI documents it so), so it is left out for Claude and Bedrock's Converse, which have none, rather than refuse a request they can serve. An OpenAI-compatible server that does not take a field answers with its own error. Some models refuse `top_p` beside `temperature`, or either one while they reason; that refusal is the provider's, and comes back as it would without the gateway.
+
+A request's idempotency key covers its sampling options: the same key with another `stop` or `seed` is a different request (`idempotency_conflict`). The response cache does too, so an answer cached for one `stop` is never served for another.
 
 The non-streamed answer has OpenAI's `id`, `object` (`chat.completion`), `created`, `model` and `choices`. Its `usage` uses the gateway's names (`input_tokens`, `output_tokens` and the rest), as on every inference response.

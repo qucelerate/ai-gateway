@@ -948,18 +948,18 @@ async fn small_bedrock_groups_run_emulated_at_the_on_demand_price_where_allowed(
         );
     }
     // On-demand: 5 x 4 + 7 x 12 = 104 a line. The line Bedrock refused
-    // goes to reconciliation, as an ordinary request's failure does, and
-    // keeps its hold until it is resolved.
+    // with 400 is settled at zero, as an ordinary request's definitive
+    // refusal is released: the provider did no work (#650).
     assert_eq!(
         stack.line_charges().await,
         [
             ("settled".to_owned(), 104),
-            ("unknown".to_owned(), 0),
+            ("settled".to_owned(), 0),
             ("settled".to_owned(), 104)
         ]
     );
     let (held, charged) = consumed(&stack.pool, stack.org).await;
-    assert!(held > 0);
+    assert_eq!(held, 0);
     assert_eq!(charged, 208);
     let ended = stack.batch(&batch).await;
     assert_eq!(ended["status"], "completed", "{ended}");
@@ -969,11 +969,10 @@ async fn small_bedrock_groups_run_emulated_at_the_on_demand_price_where_allowed(
     );
     assert_eq!(ended["gateway"]["jobs"][0]["mode"], "emulated");
     assert_eq!(ended["gateway"]["jobs"][0]["price_source"], "on_demand");
-    // The unknown line's hold is still reported as held, as the budget
-    // still holds it.
+    // The refused line holds nothing.
     assert_eq!(
         ended["gateway"]["cost"],
-        json!([{"currency": "USD", "consumed_minor": 208, "reserved_minor": held}])
+        json!([{"currency": "USD", "consumed_minor": 208, "reserved_minor": 0}])
     );
     // The output holds the answers in the chat shape, under the alias.
     let output = stack

@@ -169,6 +169,7 @@ fn text_body(bytes: &[u8]) -> Result<(String, ChatRequest), ()> {
             parallel_tool_calls: None,
             response_format: None,
             reasoning_effort: None,
+            sampling: Default::default(),
         },
     ))
 }

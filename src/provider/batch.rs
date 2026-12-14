@@ -207,6 +207,13 @@ pub(crate) fn line_supported(
     request: &LineRequest,
 ) -> bool {
     use crate::domain::catalog::ProviderFamily;
+    // A `top_k` the provider has no form for (D-057).
+    if let LineRequest::Chat(request) = request
+        && request.sampling.top_k.is_some()
+        && crate::domain::catalog::top_k_refusal(family, model).is_some()
+    {
+        return false;
+    }
     match (family, request) {
         (ProviderFamily::Anthropic, LineRequest::Chat(request)) => {
             super::anthropic::validate_text_request(request).is_ok()
@@ -473,6 +480,42 @@ mod line_tests {
             reasoning_effort: effort,
             ..Default::default()
         })
+    }
+
+    /// A native batch line with a `top_k` its provider has no form for is
+    /// refused when the batch is created (D-057).
+    #[test]
+    fn a_line_takes_top_k_only_where_its_provider_does() {
+        let line = LineRequest::Chat(ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Hi")],
+            sampling: crate::domain::inference::Sampling {
+                top_k: Some(40),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for (family, model, supported) in [
+            (ProviderFamily::OpenAi, "gpt-4o", false),
+            (ProviderFamily::AzureOpenAi, "gpt-4o", false),
+            (ProviderFamily::Anthropic, "claude-x", true),
+            (ProviderFamily::Gemini, "gemini-2.5-pro", true),
+            (
+                ProviderFamily::Bedrock,
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                true,
+            ),
+            (
+                ProviderFamily::Bedrock,
+                "meta.llama4-maverick-17b-instruct-v1:0",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                line_supported(family, model, &line),
+                supported,
+                "{family:?} {model}"
+            );
+        }
     }
 
     /// A native batch line asking for an effort its family has no form for

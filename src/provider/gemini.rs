@@ -253,6 +253,20 @@ impl GeminiAdapter {
         if let Some(max_tokens) = request.max_tokens {
             generation_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
+        // Sampling (D-057): Gemini takes all four; its seed is 32 bits.
+        let sampling = &request.sampling;
+        if let Some(top_p) = sampling.top_p {
+            generation_config.insert("topP".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = sampling.top_k {
+            generation_config.insert("topK".to_owned(), json!(top_k));
+        }
+        if !sampling.stop.is_empty() {
+            generation_config.insert("stopSequences".to_owned(), json!(sampling.stop));
+        }
+        if let Some(seed) = sampling.seed_i32() {
+            generation_config.insert("seed".to_owned(), json!(seed));
+        }
         // Structured output (D-040): JSON held to the schema as it is.
         if let Some(format) = &request.response_format {
             generation_config.insert("responseMimeType".to_owned(), json!("application/json"));
@@ -961,6 +975,18 @@ impl InferenceProviderAdapter for GeminiAdapter {
         // body is built.
         if target == partner::Target::Google {
             validate_gemini_tool_options(request)?;
+        }
+        // A partner model over OpenAI's or Mistral's chat API has no
+        // `top_k` (D-057); Claude's Messages API, Google's models and an
+        // endpoint (self-hosted servers take it) are sent it.
+        if let partner::Target::Partner {
+            wire_api:
+                crate::domain::agent_platform::WireApi::OpenAiChat
+                | crate::domain::agent_platform::WireApi::MistralChat,
+            ..
+        } = target
+        {
+            super::sampling::refuse_top_k(request)?;
         }
         Ok(())
     }
@@ -4949,6 +4975,27 @@ mod tests {
                 {"inlineData": {"mimeType": "image/png", "data": image}},
                 {"text": "Be brief."}
             ])
+        );
+    }
+
+    #[test]
+    fn sampling_maps_to_the_generation_config_with_a_32_bit_seed() {
+        // Gemini's seed is 32 bits: the low 32 bits are sent.
+        const SEED: i64 = (1 << 32) + 5;
+        let request = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Hi")],
+            sampling: crate::domain::inference::Sampling {
+                top_p: Some(0.5),
+                top_k: Some(40),
+                stop: vec!["END".to_owned(), "\n\n".to_owned()],
+                seed: Some(SEED),
+            },
+            ..Default::default()
+        };
+        let body = adapter().request_body(&request).unwrap();
+        assert_eq!(
+            body["generationConfig"],
+            json!({"topP": 0.5, "topK": 40, "stopSequences": ["END", "\n\n"], "seed": 5})
         );
     }
 

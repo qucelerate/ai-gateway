@@ -302,6 +302,10 @@ impl BatchService {
                     planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
                     continue;
                 }
+                Err(InferenceFacadeError::SamplingUnsupported(detail)) => {
+                    planner.refuse(line.line_number, "sampling_unsupported", detail.to_owned());
+                    continue;
+                }
                 Err(InferenceFacadeError::ImagesUnsupported) => {
                     planner.refuse(
                         line.line_number,
@@ -454,6 +458,10 @@ impl BatchService {
             match tools_check(&route, &line.request) {
                 Err(InferenceFacadeError::ToolsUnsupported(detail)) => {
                     planner.refuse(line.line_number, "tools_unsupported", detail.to_owned());
+                    continue;
+                }
+                Err(InferenceFacadeError::SamplingUnsupported(detail)) => {
+                    planner.refuse(line.line_number, "sampling_unsupported", detail.to_owned());
                     continue;
                 }
                 Err(InferenceFacadeError::ImagesUnsupported) => {

@@ -387,6 +387,20 @@
       "description": "The request's reasoning_effort is not one of none, minimal, low, medium, high, xhigh or max."
     },
     {
+      "code": "sampling_invalid",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request's sampling options break the contract's rules: a top_p outside 0 to 1, a top_k outside 1 to 2147483647, a seed that is not a 64-bit whole number, or a stop that is not a string or at most 4 strings of 1 to 256 bytes; the detail names the field."
+    },
+    {
+      "code": "sampling_unsupported",
+      "status": 422,
+      "reserved": false,
+      "retry": "fix",
+      "description": "The request sets a sampling option (top_k) that a deployment the model alias routes to has no form for; the detail says which provider."
+    },
+    {
       "code": "reasoning_effort_unsupported",
       "status": 422,
       "reserved": false,

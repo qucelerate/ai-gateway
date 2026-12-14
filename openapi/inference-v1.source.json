@@ -2496,6 +2496,52 @@
               "max"
             ],
             "description": "How hard a reasoning model thinks before it answers (D-041), passed to each provider in its own form: OpenAI's `reasoning_effort`, Claude's `output_config.effort`, Gemini's `thinkingLevel`, Amazon Nova's `maxReasoningEffort`. Absent, the provider's default; nothing is sent. Any other value is refused with `reasoning_effort_invalid`. Only a model alias whose every deployment lists the level takes it; others refuse the request with `reasoning_effort_unsupported`, never drop it. Reasoning tokens are billed as the provider reports them, within the request's output bound."
+          },
+          "top_p": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Nucleus sampling (D-057): sample from the likeliest tokens whose probabilities add up to `top_p`. Sent to every chat provider: OpenAI's and Claude's `top_p`, Gemini's `topP`, Bedrock Converse's `topP`. Out of range, or not a number, is refused with `sampling_invalid`. Some models refuse it beside `temperature` or while reasoning; that refusal is the provider's."
+          },
+          "top_k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Sample from the `top_k` likeliest tokens (D-057). Not an OpenAI field: sent to Claude (`top_k`, on Anthropic's API, Agent Platform and Bedrock), Amazon Nova on Bedrock (`inferenceConfig.topK`), Gemini (`topK`), OpenAI-compatible servers (vLLM, SGLang, llama.cpp, Ollama) and Bedrock's OpenAI-compatible endpoint. A model alias with a deployment that has no such option (OpenAI, Azure OpenAI, Azure AI Foundry, other Bedrock models, Agent Platform's OpenAI-compatible and Mistral partner models) refuses the request with `sampling_unsupported` before anything is held, never drops it. Outside 1 to 2147483647 is refused with `sampling_invalid`."
+          },
+          "stop": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Text that ends the answer when the model writes it (D-057); the text itself is not returned and `finish_reason` is `stop`. A string or up to 4 strings, each 1 to 256 bytes; anything else is refused with `sampling_invalid`. Sent to every chat provider: OpenAI's `stop`, Claude's `stop_sequences`, Gemini's and Bedrock Converse's `stopSequences`. An empty array asks for nothing."
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Asks for repeatable sampling (D-057), best effort as OpenAI documents it. Sent to OpenAI, Azure OpenAI, Azure AI Foundry, OpenAI-compatible servers, Bedrock's OpenAI-compatible endpoint and Gemini (its low 32 bits, since Gemini's seed is 32-bit); left out for Claude and Bedrock's Converse, which have none, since no provider promises the same answer for a seed. Not a 64-bit whole number is refused with `sampling_invalid`."
           }
         }
       },

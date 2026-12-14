@@ -33,7 +33,7 @@ Each code below has its own section; link to one as `errors.md#<code>`. A code b
 
 ## Inference API
 
-Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 77 codes.
+Codes from `/api/inference/v1`, as listed in the client conformance catalog (`clients/conformance/errors.json`). **Reserved** says whether the request had been reserved, which spends its `Idempotency-Key`. 79 codes.
 
 | Status | Code | Retryable |
 | --- | --- | --- |
@@ -97,6 +97,8 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | 422 | [`reasoning_effort_unsupported`](#reasoning_effort_unsupported) | no |
 | 422 | [`request_body_unprocessable`](#request_body_unprocessable) | no |
 | 422 | [`response_format_invalid`](#response_format_invalid) | no |
+| 422 | [`sampling_invalid`](#sampling_invalid) | no |
+| 422 | [`sampling_unsupported`](#sampling_unsupported) | no |
 | 422 | [`structured_output_unsupported`](#structured_output_unsupported) | no |
 | 422 | [`temperature_invalid`](#temperature_invalid) | no |
 | 422 | [`tools_unsupported`](#tools_unsupported) | no |
@@ -832,6 +834,30 @@ Codes from `/api/inference/v1`, as listed in the client conformance catalog (`cl
 | Meaning | The request's response_format breaks the contract's rules: a type other than text or json_schema (json_object is refused), a json_schema without a valid name, a schema that is not an object schema, or a schema over 64 KiB; the detail says which. |
 | Likely causes | The request's `response_format` is malformed: a `type` other than `text` or `json_schema` (`json_object` is refused), a `json_schema` without a valid `name` (1 to 64 letters, digits, underscores or hyphens), a `schema` that is not an object schema with `"type": "object"`, a schema over 64 KiB, or a field the format does not have. |
 | What to do | Send `{"type": "json_schema", "json_schema": {"name": ..., "schema": {"type": "object", ...}}}`; for a list or a single value, wrap it in an object. The detail names what to fix. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### sampling_invalid {#sampling_invalid}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `sampling_invalid` |
+| Meaning | The request's sampling options break the contract's rules: a top_p outside 0 to 1, a top_k outside 1 to 2147483647, a seed that is not a 64-bit whole number, or a stop that is not a string or at most 4 strings of 1 to 256 bytes; the detail names the field. |
+| Likely causes | A sampling option is out of bounds or of the wrong type: `top_p` outside 0 to 1, `top_k` outside 1 to 2147483647, a `seed` that is not a whole number, more than 4 `stop` sequences, an empty one or one over 256 bytes, or a `stop` that is neither a string nor an array of strings. |
+| What to do | Fix the option the detail names, or leave it out for the provider's default. |
+| Retryable | No: change the request, credential or configuration first. |
+| Reserved | No: nothing was reserved. |
+
+### sampling_unsupported {#sampling_unsupported}
+
+| Field | Value |
+| --- | --- |
+| HTTP status | 422 |
+| Code | `sampling_unsupported` |
+| Meaning | The request sets a sampling option (top_k) that a deployment the model alias routes to has no form for; the detail says which provider. |
+| Likely causes | The request sets `top_k` and a deployment the alias routes to has no such option: OpenAI, Azure OpenAI, Azure AI Foundry, a Bedrock model other than Claude or Nova, or an Agent Platform partner model called over OpenAI's or Mistral's chat API. |
+| What to do | Leave out `top_k` (turn it off in the client), or call an alias whose deployments all take it. |
 | Retryable | No: change the request, credential or configuration first. |
 | Reserved | No: nothing was reserved. |
 

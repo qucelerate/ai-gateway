@@ -232,6 +232,10 @@ pub struct TracedRequest {
     /// The reasoning effort the client asked for (D-041).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::domain::inference::ReasoningEffort>,
+    /// `top_p`, `top_k`, `stop` and `seed` as the client sent them
+    /// (D-057); each left out when unset.
+    #[serde(default, flatten)]
+    pub sampling: crate::domain::inference::Sampling,
 }
 
 impl From<&ChatRequest> for TracedRequest {
@@ -253,6 +257,7 @@ impl From<&ChatRequest> for TracedRequest {
             parallel_tool_calls: request.parallel_tool_calls,
             response_format: request.response_format.clone(),
             reasoning_effort: request.reasoning_effort,
+            sampling: request.sampling.clone(),
         }
     }
 }

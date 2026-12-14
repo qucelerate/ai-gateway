@@ -12,7 +12,8 @@ use super::inference::{ChatChoice, EmbeddingResponse, FinishReason};
 
 use super::inference::{
     ChatMessage, ChatRequest, ChatRole, ContentPart, EmbeddingRequest, JsonSchemaFormat,
-    ReasoningEffort, ToolCall, ToolChoice, ToolDefinition,
+    MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, ReasoningEffort, Sampling, ToolCall, ToolChoice,
+    ToolDefinition,
 };
 use super::media::{AudioInput, ImageDetail, ImageInput, MAX_AUDIO_CLIPS, MAX_IMAGES};
 
@@ -77,6 +78,20 @@ pub struct ChatBody {
     /// `medium`, `high`, `xhigh` or `max`; absent, the provider's default.
     #[serde(default)]
     pub reasoning_effort: Option<Value>,
+    /// Sampling options (D-057): see [`Sampling`]. Read by hand, so a
+    /// value out of bounds or of the wrong type is refused naming the
+    /// field (`sampling_invalid`).
+    #[serde(default)]
+    pub top_p: Option<Value>,
+    /// Not OpenAI's: the extension self-hosted servers, Claude and Gemini
+    /// take.
+    #[serde(default)]
+    pub top_k: Option<Value>,
+    /// A string, or an array of at most four.
+    #[serde(default)]
+    pub stop: Option<Value>,
+    #[serde(default)]
+    pub seed: Option<Value>,
 }
 
 /// OpenAI's `stream_options` (D-049).
@@ -567,6 +582,9 @@ pub enum RequestBoundError {
     ResponseFormatInvalid(&'static str),
     /// A `reasoning_effort` that is not one of D-041's levels.
     ReasoningEffortInvalid,
+    /// A `top_p`, `top_k`, `stop` or `seed` out of bounds or of the wrong
+    /// type (D-057); the detail names the field.
+    SamplingInvalid(&'static str),
 }
 
 impl RequestBoundError {
@@ -584,6 +602,7 @@ impl RequestBoundError {
             Self::ChatContentInvalid(_) => "chat_content_invalid",
             Self::ResponseFormatInvalid(_) => "response_format_invalid",
             Self::ReasoningEffortInvalid => "reasoning_effort_invalid",
+            Self::SamplingInvalid(_) => "sampling_invalid",
         }
     }
 }
@@ -624,6 +643,11 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
         }
         Some(_) => return Err(RequestBoundError::ReasoningEffortInvalid),
     };
+    let stop = stop_sequences(body.stop)?;
+    for sequence in &stop {
+        add(sequence.len())?;
+    }
+    let sampling = sampling(body.top_p, body.top_k, stop, body.seed)?;
     let names: HashSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let tool_choice = match body.tool_choice {
         None => None,
@@ -773,9 +797,90 @@ pub fn chat_request(body: ChatBody) -> Result<(String, ChatRequest), RequestBoun
             parallel_tool_calls: body.parallel_tool_calls,
             response_format,
             reasoning_effort,
+            sampling,
         },
     ))
 }
+
+/// Reads OpenAI's `stop` (D-057): a string, an array of strings, or null.
+/// An empty array asks for nothing.
+fn stop_sequences(value: Option<Value>) -> Result<Vec<String>, RequestBoundError> {
+    let invalid = RequestBoundError::SamplingInvalid;
+    let sequences = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(text)) => vec![text],
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(text) => Ok(text),
+                _ => Err(invalid("stop must be a string or an array of strings")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid("stop must be a string or an array of strings")),
+    };
+    if sequences.len() > MAX_STOP_SEQUENCES {
+        return Err(invalid("stop takes at most 4 sequences"));
+    }
+    if sequences
+        .iter()
+        .any(|text| text.is_empty() || text.len() > MAX_STOP_SEQUENCE_BYTES)
+    {
+        return Err(invalid(
+            "each stop sequence must be from 1 to 256 bytes long",
+        ));
+    }
+    Ok(sequences)
+}
+
+/// Checks the sampling options' bounds (D-057): `top_p` a number from 0
+/// to 1, `top_k` a whole number from 1 to 2,147,483,647 (Gemini's `topK`
+/// is 32 bits) and `seed` any 64-bit whole number, as OpenAI takes it.
+/// Null is the same as absent.
+fn sampling(
+    top_p: Option<Value>,
+    top_k: Option<Value>,
+    stop: Vec<String>,
+    seed: Option<Value>,
+) -> Result<Sampling, RequestBoundError> {
+    let invalid = RequestBoundError::SamplingInvalid;
+    let top_p = match top_p {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(value)) => Some(
+            value
+                .as_f64()
+                .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                .ok_or(invalid("top_p must be a number from 0 to 1"))? as f32,
+        ),
+        Some(_) => return Err(invalid("top_p must be a number from 0 to 1")),
+    };
+    let top_k = match top_k {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|value| (1..=MAX_TOP_K).contains(value))
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or(invalid("top_k must be a whole number from 1 to 2147483647"))?,
+        ),
+    };
+    let seed = match seed {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .ok_or(invalid("seed must be a whole number (64-bit)"))?,
+        ),
+    };
+    Ok(Sampling {
+        top_p,
+        top_k,
+        stop,
+        seed,
+    })
+}
+
+/// The largest `top_k` (D-057): Gemini's `topK` is a 32-bit integer.
+const MAX_TOP_K: u64 = i32::MAX as u64;
 
 /// Why a `reasoning_effort` is refused (D-041).
 pub const REASONING_EFFORT_INVALID: &str =
@@ -1400,6 +1505,72 @@ mod tool_tests {
         tool["function"]["strict"] = json!(true);
         assert!(
             invalid(json!({"model": "m", "messages": turn(), "tools": [tool]})).contains("strict")
+        );
+    }
+
+    #[test]
+    fn sampling_options_are_carried_and_bounded() {
+        let user = json!([{"role": "user", "content": "x"}]);
+        let request = parse(
+            json!({"model": "m", "messages": user, "top_p": 0.9, "top_k": 40,
+            "stop": ["END", "\n\n"], "seed": -3}),
+        )
+        .unwrap();
+        assert_eq!(
+            request.sampling,
+            Sampling {
+                top_p: Some(0.9),
+                top_k: Some(40),
+                stop: vec!["END".into(), "\n\n".into()],
+                seed: Some(-3),
+            }
+        );
+        // A single string, an empty array and nulls.
+        let one = parse(json!({"model": "m", "messages": user, "stop": "END"})).unwrap();
+        assert_eq!(one.sampling.stop, vec!["END".to_owned()]);
+        let none = parse(
+            json!({"model": "m", "messages": user, "stop": [], "top_p": null,
+            "top_k": null, "seed": null}),
+        )
+        .unwrap();
+        assert!(none.sampling.is_empty());
+        // The bounds themselves are taken.
+        let edges = parse(
+            json!({"model": "m", "messages": user, "top_p": 0, "top_k": 2_147_483_647_u32,
+            "seed": i64::MIN}),
+        )
+        .unwrap();
+        assert_eq!(edges.sampling.top_p, Some(0.0));
+        assert_eq!(edges.sampling.top_k, Some(2_147_483_647));
+        assert_eq!(edges.sampling.seed, Some(i64::MIN));
+        let refused = |body: Value| match parse(body) {
+            Err(RequestBoundError::SamplingInvalid(detail)) => detail,
+            other => panic!("expected sampling_invalid, got {other:?}"),
+        };
+        for (field, value, says) in [
+            ("top_p", json!(1.5), "top_p"),
+            ("top_p", json!(-0.1), "top_p"),
+            ("top_p", json!("0.5"), "top_p"),
+            ("top_k", json!(0), "top_k"),
+            ("top_k", json!(-1), "top_k"),
+            ("top_k", json!(2.5), "top_k"),
+            ("top_k", json!(2_147_483_648_u64), "top_k"),
+            ("seed", json!(1.5), "seed"),
+            ("seed", json!("7"), "seed"),
+            ("seed", json!(u64::MAX), "seed"),
+            ("stop", json!(["a", "b", "c", "d", "e"]), "at most 4"),
+            ("stop", json!([""]), "1 to 256"),
+            ("stop", json!("x".repeat(257)), "1 to 256"),
+            ("stop", json!([1]), "array of strings"),
+            ("stop", json!({"text": "x"}), "array of strings"),
+        ] {
+            let mut body = json!({"model": "m", "messages": user});
+            body[field] = value;
+            assert!(refused(body).contains(says), "{field}");
+        }
+        assert_eq!(
+            RequestBoundError::SamplingInvalid("x").code(),
+            "sampling_invalid"
         );
     }
 

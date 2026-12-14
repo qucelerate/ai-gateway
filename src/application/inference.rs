@@ -375,6 +375,10 @@ pub enum InferenceFacadeError {
     /// audio (D-038).
     #[error("this model alias does not take audio")]
     AudioInputUnsupported,
+    /// A deployment the alias's route may reach cannot take a sampling
+    /// option the request sets (D-057); the text says which and why.
+    #[error("{0}")]
+    SamplingUnsupported(&'static str),
     /// A deployment the alias's route may reach cannot serve the
     /// transcription or speech request as asked (D-038); the text says why.
     #[error("{0}")]
@@ -403,7 +407,25 @@ pub(crate) fn check_capabilities(
     {
         return Err(InferenceFacadeError::ReasoningEffortUnsupported);
     }
+    if let Some(refusal) = option_refusals(alias).sampling_refusal(request) {
+        return Err(InferenceFacadeError::SamplingUnsupported(refusal));
+    }
     check_tools(alias, request)
+}
+
+/// The tool and sampling options some deployment `alias`'s route may reach
+/// refuses (D-032, D-057), by the wire each is called through (a partner
+/// model on an Agent Platform account goes over its publisher's API, not
+/// Gemini's), so a failover never meets a refusal after the request was
+/// reserved. The primary's own wire is checked too, for a route resolved
+/// without the catalog's.
+fn option_refusals(alias: &PublicModelAlias) -> crate::domain::catalog::ToolOptionRefusals {
+    let own = alias
+        .provider_family
+        .as_deref()
+        .map(|family| crate::domain::catalog::ToolOptionRefusals::of(family, &alias.model))
+        .unwrap_or_default();
+    alias.tool_option_refusals.or(own)
 }
 
 /// Why a request with tools is refused by an alias whose deployments are
@@ -429,17 +451,7 @@ pub(crate) fn check_tools(
             "this model alias routes to deployments whose tool call ids differ (Gemini's and other providers'), so a conversation's calls cannot be sent back to any of them: for tool calling, an alias's deployments must share a provider family",
         ));
     }
-    // The options every deployment the route may reach honours, by the
-    // wire each is called through (a partner model on an Agent Platform
-    // account goes over its publisher's API, not Gemini's), so a failover
-    // never meets a refusal after the request was reserved. The primary's
-    // own wire is checked too, for a route resolved without the catalog's.
-    let own = alias
-        .provider_family
-        .as_deref()
-        .map(|family| crate::domain::catalog::ToolOptionRefusals::of(family, &alias.model))
-        .unwrap_or_default();
-    if let Some(refusal) = alias.tool_option_refusals.or(own).refusal(request) {
+    if let Some(refusal) = option_refusals(alias).refusal(request) {
         return Err(InferenceFacadeError::ToolsUnsupported(refusal));
     }
     Ok(())
@@ -2301,6 +2313,95 @@ mod tests {
         }
         // Without tools, the route serves as before.
         assert!(check_tools(&mixed, &ChatRequest::default()).is_ok());
+    }
+
+    /// `top_k` (D-057) is refused before anything is reserved by a route
+    /// with a deployment that has no such option, never dropped.
+    #[test]
+    fn top_k_is_refused_by_a_route_that_cannot_take_it() {
+        let alias = |family: &str, model: &str| PublicModelAlias {
+            name: "chat".into(),
+            operation: PublicOperation::Chat,
+            capability: ApiKeyScope::Inference,
+            deployment: "deployment".into(),
+            model: model.into(),
+            adapter_instance_key: Some("key".into()),
+            provider_family: Some(family.into()),
+            tools: true,
+            images: true,
+            structured_output: true,
+            reasoning_efforts: crate::domain::inference::ReasoningEffort::ALL.to_vec(),
+            image_options: Vec::new(),
+            image_prices: Vec::new(),
+            audio_input: true,
+            realtime: Default::default(),
+            mixed_tool_call_ids: false,
+            tool_option_refusals: Default::default(),
+            policy: AccountingPolicy::for_tests(),
+        };
+        let top_k = ChatRequest {
+            messages: vec![crate::domain::inference::ChatMessage::text(
+                crate::domain::inference::ChatRole::User,
+                "hi",
+            )],
+            sampling: crate::domain::inference::Sampling {
+                top_k: Some(40),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let refusal = |alias: &PublicModelAlias, request: &ChatRequest| match check_capabilities(
+            alias, request,
+        ) {
+            Err(InferenceFacadeError::SamplingUnsupported(detail)) => Some(detail),
+            Ok(()) => None,
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+        for (family, model) in [
+            ("openai", "gpt-4o"),
+            ("azure-openai", "gpt-4o"),
+            ("azure-ai-foundry", "Llama-3.3-70B-Instruct"),
+            ("bedrock", "meta.llama4-maverick-17b-instruct-v1:0"),
+            ("gemini", "mistralai/mistral-medium-3@001"),
+        ] {
+            let detail = refusal(&alias(family, model), &top_k)
+                .unwrap_or_else(|| panic!("{family} {model} took top_k"));
+            assert!(detail.contains("top_k"), "{detail}");
+        }
+        for (family, model) in [
+            ("anthropic", "claude-haiku-4-5"),
+            ("gemini", "gemini-2.5-flash"),
+            ("gemini", "anthropic/claude-haiku-4-5@20251001"),
+            ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+            ("bedrock", "amazon.nova-pro-v1:0"),
+            ("openai-compatible", "qwen"),
+            ("bedrock-mantle", "openai.gpt-oss-120b"),
+        ] {
+            assert_eq!(
+                refusal(&alias(family, model), &top_k),
+                None,
+                "{family} {model}"
+            );
+        }
+        // A deployment behind the preferred one refuses for the route.
+        let claude_then_openai = PublicModelAlias {
+            tool_option_refusals: crate::domain::catalog::ToolOptionRefusals::of(
+                "openai", "gpt-4o",
+            ),
+            ..alias("anthropic", "claude-haiku-4-5")
+        };
+        assert!(refusal(&claude_then_openai, &top_k).is_some());
+        // Without top_k, every route serves the other options.
+        let other = ChatRequest {
+            sampling: crate::domain::inference::Sampling {
+                top_p: Some(0.5),
+                stop: vec!["END".into()],
+                seed: Some(1),
+                ..Default::default()
+            },
+            ..top_k.clone()
+        };
+        assert_eq!(refusal(&alias("openai", "gpt-4o"), &other), None);
     }
 
     #[tokio::test]

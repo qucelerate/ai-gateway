@@ -4187,18 +4187,23 @@ async fn requests_record_latency_and_finish_reason_on_their_trace() {
 }
 
 /// Refuses every request with 429 before any work, or with 503 when
-/// `unavailable` (which may follow work).
+/// `unavailable` (which may follow work), or with `status` when set (a
+/// `400` or `404`): before the stream starts, or, when `mid_stream`, as
+/// the error a started stream ends with after content.
+#[derive(Default)]
 struct RefusingProvider {
     unavailable: bool,
+    status: Option<(ProviderErrorCategory, u16)>,
+    mid_stream: bool,
 }
 
 impl RefusingProvider {
     fn error(&self) -> ProviderError {
-        let (category, status) = if self.unavailable {
+        let (category, status) = self.status.unwrap_or(if self.unavailable {
             (ProviderErrorCategory::Unavailable, 503)
         } else {
             (ProviderErrorCategory::RateLimited, 429)
-        };
+        });
         ProviderError::from_parts(
             category,
             Some("openai".into()),
@@ -4235,7 +4240,24 @@ impl InferenceProviderAdapter for RefusingProvider {
         _: InferenceContext,
         _: ChatRequest,
     ) -> Result<ChatEventStream, ProviderError> {
-        Err(self.error())
+        if !self.mid_stream {
+            return Err(self.error());
+        }
+        Ok(ValidatingChatEventStream::new(stream::iter(vec![
+            Ok(ChatStreamEvent::ResponseStarted(
+                ResponseStarted::new(None, "model".into(), SafeMetadata::default()).unwrap(),
+            )),
+            Ok(ChatStreamEvent::ChoiceDelta(
+                gateway::domain::inference::StreamChoiceDelta {
+                    choice_index: 0,
+                    content_delta: Some("partial".into()),
+                    refusal_delta: None,
+                    reasoning_delta: None,
+                    annotations: Vec::new(),
+                },
+            )),
+            Err(self.error()),
+        ])))
     }
 
     async fn embeddings(
@@ -4255,11 +4277,8 @@ impl InferenceProviderAdapter for RefusingProvider {
 #[tokio::test]
 async fn a_provider_refusal_releases_the_reservation_at_zero() {
     let _guard = database_guard();
-    let Some((pool, service, identity)) = setup_with(
-        std::sync::Arc::new(RefusingProvider { unavailable: false }),
-        10,
-    )
-    .await
+    let Some((pool, service, identity)) =
+        setup_with(std::sync::Arc::new(RefusingProvider::default()), 10).await
     else {
         return;
     };
@@ -4349,7 +4368,10 @@ async fn a_provider_refusal_releases_the_reservation_at_zero() {
 
     // A 503 is not proof that nothing was done.
     let Some((_, service, identity)) = setup_with(
-        std::sync::Arc::new(RefusingProvider { unavailable: true }),
+        std::sync::Arc::new(RefusingProvider {
+            unavailable: true,
+            ..Default::default()
+        }),
         10,
     )
     .await
@@ -4379,6 +4401,142 @@ async fn a_provider_refusal_releases_the_reservation_at_zero() {
         .unwrap()
         .unwrap();
     assert_eq!(reservation.state, gateway::ReservationState::Unknown);
+}
+
+/// A provider's definitive refusal of the request as sent, a 400 invalid
+/// request or a 404 model not found, proves it did no work: chat and a
+/// stream that never started are released at zero with no reconciliation
+/// item, as a 429 is (#650). The same status as the error a stream ends
+/// with after content stays unknown, held for reconciliation.
+#[tokio::test]
+async fn a_provider_400_or_404_releases_the_reservation_at_zero() {
+    let _guard = database_guard();
+    for (category, status) in [
+        (ProviderErrorCategory::InvalidRequest, 400),
+        (ProviderErrorCategory::Provider, 404),
+    ] {
+        let Some((pool, service, identity)) = setup_with(
+            std::sync::Arc::new(RefusingProvider {
+                status: Some((category, status)),
+                ..Default::default()
+            }),
+            10,
+        )
+        .await
+        else {
+            return;
+        };
+        let chat_key = format!("refused-{status}-chat-{}", Uuid::new_v4());
+        let stream_key = format!("refused-{status}-stream-{}", Uuid::new_v4());
+        let result = service
+            .chat(
+                &identity,
+                context(),
+                request(),
+                AccountedChatRequest::new(&chat_key),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(AccountingServiceError::Provider(error)) if error.http_status() == Some(status)
+        ));
+        assert!(
+            service
+                .chat_stream(
+                    &identity,
+                    context(),
+                    request(),
+                    AccountedChatRequest::new(&stream_key),
+                )
+                .await
+                .is_err()
+        );
+        for key in [&chat_key, &stream_key] {
+            let reservation = service
+                .store()
+                .find_reservation_by_service_account_idempotency(
+                    identity.organization_id,
+                    identity.service_account_id,
+                    key,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reservation.state, gateway::ReservationState::Released);
+            let trace: (Option<String>, Option<i64>, Option<i16>) = sqlx::query_as(
+                "SELECT outcome, amount_minor, provider_error_status
+                 FROM gateway.inference_trace WHERE id=$1",
+            )
+            .bind(reservation.trace_id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                trace,
+                (
+                    Some("refused".into()),
+                    Some(0),
+                    Some(i16::try_from(status).unwrap())
+                )
+            );
+        }
+        let (reserved, consumed, items): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(sum(reserved_minor), 0)::BIGINT, COALESCE(sum(consumed_minor), 0)::BIGINT,
+                    (SELECT count(*) FROM gateway.accounting_reconciliation WHERE organization_id=$1)
+             FROM gateway.quota_bucket WHERE organization_id=$1",
+        )
+        .bind(identity.organization_id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((reserved, consumed, items), (0, 0, 0), "{status}");
+    }
+
+    // After content was streamed, the same 400 is no proof: unknown.
+    let Some((pool, service, identity)) = setup_with(
+        std::sync::Arc::new(RefusingProvider {
+            status: Some((ProviderErrorCategory::InvalidRequest, 400)),
+            mid_stream: true,
+            ..Default::default()
+        }),
+        10,
+    )
+    .await
+    else {
+        return;
+    };
+    let key = format!("refused-mid-stream-{}", Uuid::new_v4());
+    let events = service
+        .chat_stream(
+            &identity,
+            context(),
+            request(),
+            AccountedChatRequest::new(&key),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(events.last(), Some(Err(error)) if error.http_status() == Some(400)));
+    let reservation = service
+        .store()
+        .find_reservation_by_service_account_idempotency(
+            identity.organization_id,
+            identity.service_account_id,
+            &key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reservation.state, gateway::ReservationState::Unknown);
+    let reconciliation: (String, String) = sqlx::query_as(
+        "SELECT reason, status FROM gateway.accounting_reconciliation WHERE reservation_id=$1",
+    )
+    .bind(reservation.id.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reconciliation, ("provider-unknown".into(), "open".into()));
 }
 
 /// Releasing a refused request is a finalization: a retry under the same id
@@ -6347,8 +6505,12 @@ impl InferenceProviderAdapter for MixedProvider {
                 let _permit = self.open.acquire().await.unwrap();
                 SuccessfulProvider.chat(context, request).await
             }
-            "refuse" => Err(RefusingProvider { unavailable: false }.error()),
-            "fail" => Err(RefusingProvider { unavailable: true }.error()),
+            "refuse" => Err(RefusingProvider::default().error()),
+            "fail" => Err(RefusingProvider {
+                unavailable: true,
+                ..Default::default()
+            }
+            .error()),
             _ => SuccessfulProvider.chat(context, request).await,
         }
     }

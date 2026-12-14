@@ -401,6 +401,15 @@ impl InferenceProviderAdapter for AzureOpenAiAdapter {
         Some(self)
     }
 
+    /// Chat Completions has no `top_k` (D-057): refused, not dropped.
+    fn validate_chat_request(
+        &self,
+        _context: &InferenceContext,
+        request: &ChatRequest,
+    ) -> Result<(), ProviderError> {
+        super::sampling::refuse_top_k(request)
+    }
+
     /// The resource's deployments from Resource Manager, when the resource
     /// is known (D-018): each one that can serve requests, with the model it
     /// serves and its operations. Otherwise unsupported: the data-plane
@@ -741,6 +750,9 @@ struct ChatWireRequest {
     /// `tools`, `tool_choice` and `parallel_tool_calls` (D-032).
     #[serde(flatten)]
     tools: super::tools::WireTools,
+    /// `top_p`, `stop`, `seed` and, where taken, `top_k` (D-057).
+    #[serde(flatten)]
+    sampling: super::sampling::WireSampling,
 }
 
 #[derive(Serialize)]
@@ -786,6 +798,7 @@ impl ChatWireRequest {
             stream,
             stream_options: stream.then(|| json!({"include_usage": true})),
             tools: super::tools::wire_tools(request),
+            sampling: super::sampling::wire_sampling(request, super::sampling::Dialect::OpenAi),
         }
     }
 }

@@ -200,7 +200,7 @@ impl BedrockAdapter {
         request: &ChatRequest,
     ) -> Result<Value, ProviderError> {
         let mut body = self.request_body(request)?;
-        if let Some(fields) = reasoning_fields(model, request)? {
+        if let Some(fields) = model_fields(model, request)? {
             body["additionalModelRequestFields"] = fields;
         }
         Ok(body)
@@ -317,6 +317,15 @@ impl BedrockAdapter {
         }
         if let Some(max_tokens) = request.max_tokens {
             inference_config.insert("maxTokens".to_owned(), json!(max_tokens));
+        }
+        // Sampling (D-057): Converse takes top_p and stop sequences for
+        // every model; top_k is each model's own field (`model_fields`),
+        // and Converse has no seed, so it is left out.
+        if let Some(top_p) = request.sampling.top_p {
+            inference_config.insert("topP".to_owned(), json!(top_p));
+        }
+        if !request.sampling.stop.is_empty() {
+            inference_config.insert("stopSequences".to_owned(), json!(request.sampling.stop));
         }
         if !inference_config.is_empty() {
             body["inferenceConfig"] = Value::Object(inference_config);
@@ -1817,7 +1826,7 @@ pub(crate) fn validate_batch_line(model: &str, request: &ChatRequest) -> Result<
             ProviderErrorCategory::UnsupportedFeature,
         ));
     }
-    reasoning_fields(model, request)?;
+    model_fields(model, request)?;
     validate_chat_request(request)
 }
 
@@ -1839,20 +1848,39 @@ pub(crate) fn validate_model_request(
             ProviderErrorCategory::UnsupportedFeature,
         ));
     }
-    reasoning_fields(model, request)?;
+    model_fields(model, request)?;
     validate_chat_request(request)
 }
 
 /// Whether a Bedrock model id names a model of `vendor` whose name starts
-/// with `prefix`: `anthropic.claude-…` and its inference profiles
-/// (`us.anthropic.claude-…`), `amazon.nova-…`, by the id's dotted
-/// segments, within an ARN too.
+/// with `prefix` (`catalog::bedrock_names`).
 fn names_family(model: &str, vendor: &str, prefix: &str) -> bool {
-    model
-        .split('.')
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| pair[0].ends_with(vendor) && pair[1].starts_with(prefix))
+    crate::domain::catalog::bedrock_names(model, vendor, prefix)
+}
+
+/// The model's own `additionalModelRequestFields`: its reasoning effort
+/// ([`reasoning_fields`]) and its `top_k` (D-057), which Converse has no
+/// field of its own for: Claude's native `top_k`, Nova's
+/// `inferenceConfig.topK`. Another model is refused `top_k` before
+/// anything is sent, as its route is (`catalog::top_k_refusal`).
+fn model_fields(model: &str, request: &ChatRequest) -> Result<Option<Value>, ProviderError> {
+    let mut fields = reasoning_fields(model, request)?;
+    if let Some(top_k) = request.sampling.top_k {
+        let field = if names_family(model, "anthropic", "claude-") {
+            json!({"top_k": top_k})
+        } else if names_family(model, "amazon", "nova") {
+            json!({"inferenceConfig": {"topK": top_k}})
+        } else {
+            return Err(ProviderError::not_sent(
+                ProviderErrorCategory::UnsupportedFeature,
+            ));
+        };
+        let into = fields.get_or_insert_with(|| json!({}));
+        if let (Some(into), Value::Object(field)) = (into.as_object_mut(), field) {
+            into.extend(field);
+        }
+    }
+    Ok(fields)
 }
 
 /// The request's reasoning effort (D-041) as the model's own
@@ -4650,6 +4678,60 @@ mod tests {
             None,
         );
         assert_eq!(denied.category(), ProviderErrorCategory::Authorization);
+    }
+
+    #[test]
+    fn sampling_maps_to_converse_and_each_models_top_k_without_the_seed() {
+        use crate::domain::inference::ReasoningEffort;
+        const SEED: i64 = 7;
+        let request = |top_k| ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "Hi")],
+            sampling: crate::domain::inference::Sampling {
+                top_p: Some(0.5),
+                top_k,
+                stop: vec!["END".to_owned(), "\n\n".to_owned()],
+                seed: Some(SEED),
+            },
+            ..Default::default()
+        };
+        let claude = "us.anthropic.claude-sonnet-4-6";
+        let body = adapter()
+            .model_request_body(claude, &request(None))
+            .unwrap();
+        assert_eq!(
+            body["inferenceConfig"],
+            json!({"topP": 0.5, "stopSequences": ["END", "\n\n"]})
+        );
+        assert!(body.get("additionalModelRequestFields").is_none());
+        assert!(!body.to_string().contains("seed"));
+        // top_k is the model's own field: Claude's and Nova's.
+        let body = adapter()
+            .model_request_body(claude, &request(Some(40)))
+            .unwrap();
+        assert_eq!(body["additionalModelRequestFields"], json!({"top_k": 40}));
+        let body = adapter()
+            .model_request_body("amazon.nova-pro-v1:0", &request(Some(40)))
+            .unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({"inferenceConfig": {"topK": 40}})
+        );
+        // Beside a reasoning effort, in the same object.
+        let mut thinking = request(Some(40));
+        thinking.reasoning_effort = Some(ReasoningEffort::High);
+        let body = adapter().model_request_body(claude, &thinking).unwrap();
+        assert_eq!(
+            body["additionalModelRequestFields"],
+            json!({"output_config": {"effort": "high"}, "top_k": 40})
+        );
+        // Another model is refused before anything is sent, here and in a
+        // batch line.
+        let llama = "meta.llama4-maverick-17b-instruct-v1:0";
+        let error = validate_model_request(llama, &request(Some(40))).unwrap_err();
+        assert_eq!(error.category(), ProviderErrorCategory::UnsupportedFeature);
+        assert!(error.was_not_sent());
+        assert!(validate_batch_line(llama, &request(Some(40))).is_err());
+        assert!(validate_model_request(llama, &request(None)).is_ok());
     }
 
     #[test]

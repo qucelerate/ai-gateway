@@ -534,6 +534,9 @@ impl InferenceProviderAdapter for AnthropicAdapter {
         let object = body.as_object_mut().ok_or_else(protocol_error)?;
         object.remove("max_tokens");
         object.remove("temperature");
+        object.remove("top_p");
+        object.remove("top_k");
+        object.remove("stop_sequences");
         object.remove("stream");
         if self.vertex {
             // The count names the model it counts for, and no version.
@@ -724,6 +727,17 @@ fn message_params(model: &str, request: &ChatRequest) -> Result<Value, ProviderE
     }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
+    }
+    // Sampling (D-057): Claude takes top_p, top_k and stop sequences,
+    // and has no seed.
+    if let Some(top_p) = request.sampling.top_p {
+        body["top_p"] = json!(top_p);
+    }
+    if let Some(top_k) = request.sampling.top_k {
+        body["top_k"] = json!(top_k);
+    }
+    if !request.sampling.stop.is_empty() {
+        body["stop_sequences"] = json!(request.sampling.stop);
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -2444,6 +2458,30 @@ mod tests {
     }
 
     use crate::provider::tools::tool_conversation;
+
+    #[test]
+    fn sampling_maps_to_claudes_fields_without_the_seed() {
+        const SEED: i64 = 7;
+        let mut request = crate::provider::tools::tool_conversation();
+        request.sampling = crate::domain::inference::Sampling {
+            top_p: Some(0.5),
+            top_k: Some(40),
+            stop: vec!["END".to_owned(), "\n\n".to_owned()],
+            seed: Some(SEED),
+        };
+        let body = message_params("claude-x", &request).unwrap();
+        assert_eq!(body["top_p"], json!(0.5));
+        assert_eq!(body["top_k"], json!(40));
+        assert_eq!(body["stop_sequences"], json!(["END", "\n\n"]));
+        assert!(body.get("seed").is_none());
+        assert!(body.get("stop").is_none());
+        // Without them, none of the fields.
+        request.sampling = Default::default();
+        let body = message_params("claude-x", &request).unwrap();
+        for field in ["top_p", "top_k", "stop_sequences"] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
 
     #[test]
     fn reasoning_effort_maps_to_output_config_effort_beside_a_format() {

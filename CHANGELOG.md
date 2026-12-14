@@ -18,6 +18,37 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.26] - 2026-12-14
+
+### Added
+
+- The OpenAI chat request takes the sampling options `top_p`, `top_k`,
+  `stop` (a string or up to 4) and `seed`, which coding agents and OpenAI
+  clients send (D-057). `top_p` and `stop` reach every chat provider in its
+  own form. `top_k` reaches Claude, Gemini, Bedrock's Claude and Nova models
+  and OpenAI-compatible servers; a model alias with a deployment that has
+  no such option (OpenAI, Azure OpenAI, Azure AI Foundry, other Bedrock
+  models) refuses the request with the new `422 sampling_unsupported`
+  before anything is held. `seed` reaches OpenAI, Azure, OpenAI-compatible
+  servers and Gemini, and is left out for Claude and Bedrock's Converse,
+  which have none. Out-of-bounds values are refused with the new `422
+  sampling_invalid` naming the field. The Gemini API's `topP`, `topK`,
+  `stopSequences` and `seed` are taken too, and batch lines take the same
+  fields. Idempotency keys, the response cache and traces cover the new
+  fields; requests without them keep their fingerprints and cache keys
+  (#506).
+
+### Fixed
+
+- A provider's definitive refusal of a request before any response
+  started, such as a `400` invalid request or a `404` model not found (also
+  `401`, `403`, `405`, `413`, `415` and `422`), is released, charging
+  nothing, instead of being held as `unknown` with a `provider-unknown`
+  reconciliation item; emulated batch lines are counted the same way.
+  Failover is unchanged: such a refusal is not tried on another deployment.
+  An error a stream ends with after it started, a `5xx`, a timeout and a
+  prompt rejected by a content filter still settle as `unknown` (#650).
+
 ## [2026.12.25] - 2026-12-13
 
 ### Changed
@@ -1024,7 +1055,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.25...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.26...main
+[2026.12.26]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.25...v2026.12.26
 [2026.12.25]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...v2026.12.25
 [2026.12.24]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...v2026.12.24
 [2026.12.23]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.22...v2026.12.23

@@ -225,7 +225,7 @@ mod tests {
                 axum::http::Request::post("/")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0.9}"#,
+                        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"logit_bias":{}}"#,
                     ))
                     .unwrap(),
             )
@@ -236,9 +236,24 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], "request_body_unprocessable");
         assert!(
-            body["detail"].as_str().unwrap().contains("`top_p`"),
+            body["detail"].as_str().unwrap().contains("`logit_bias`"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_route_that_cannot_take_a_sampling_option_answers_422_with_why() {
+        use http_body_util::BodyExt;
+        let response = accounting_error(
+            InferenceFacadeError::SamplingUnsupported("top_k is not supported here"),
+            CHAT_PATH,
+            "id",
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "sampling_unsupported");
+        assert_eq!(body["detail"], "top_k is not supported here");
     }
 
     #[test]
@@ -365,6 +380,8 @@ mod tests {
                 ProblemCode::McpServerNotPermitted => 66,
                 ProblemCode::ModelRestricted => 75,
                 ProblemCode::ModelNotPermitted => 76,
+                ProblemCode::SamplingInvalid => 77,
+                ProblemCode::SamplingUnsupported => 78,
             }
         }
         let all = [
@@ -445,6 +462,8 @@ mod tests {
             ProblemCode::IdentityUnavailable,
             ProblemCode::ModelRestricted,
             ProblemCode::ModelNotPermitted,
+            ProblemCode::SamplingInvalid,
+            ProblemCode::SamplingUnsupported,
         ];
         for (position, code) in all.iter().enumerate() {
             assert_eq!(index(*code), position);
@@ -920,6 +939,12 @@ pub(crate) enum ProblemCode {
     ModelRestricted,
     /// The identity's model access lists do not permit the alias (D-056).
     ModelNotPermitted,
+    /// A `top_p`, `top_k`, `stop` or `seed` out of bounds or of the wrong
+    /// type (D-057).
+    SamplingInvalid,
+    /// A deployment the alias's route may reach cannot take a sampling
+    /// option the request sets (D-057).
+    SamplingUnsupported,
     /// Tools, tool choice, tool calls or results that break D-032's rules.
     ChatToolsInvalid,
     /// The alias's route does not take tools, or its provider cannot honour
@@ -1050,6 +1075,8 @@ impl ProblemCode {
             Self::RoutingPolicyDenied => "routing_policy_denied",
             Self::ModelRestricted => "model_restricted",
             Self::ModelNotPermitted => "model_not_permitted",
+            Self::SamplingInvalid => "sampling_invalid",
+            Self::SamplingUnsupported => "sampling_unsupported",
             Self::ChatToolsInvalid => "chat_tools_invalid",
             Self::ToolsUnsupported => "tools_unsupported",
             Self::ChatContentInvalid => "chat_content_invalid",
@@ -1149,6 +1176,10 @@ impl ProblemCode {
             }
             Self::RoutingPolicyDenied => {
                 "the organization's routing policy permits none of this model alias's deployments"
+            }
+            Self::SamplingInvalid => "the request's sampling options are invalid",
+            Self::SamplingUnsupported => {
+                "a deployment this model alias routes to cannot take a sampling option the request sets"
             }
             Self::ModelRestricted => {
                 "the organization restricted the model behind this model alias: an administrator approves it again first"
@@ -1959,6 +1990,7 @@ impl From<RequestBoundError> for ProblemCode {
             RequestBoundError::ChatToolsInvalid(_) => Self::ChatToolsInvalid,
             RequestBoundError::ChatContentInvalid(_) => Self::ChatContentInvalid,
             RequestBoundError::ResponseFormatInvalid(_) => Self::ResponseFormatInvalid,
+            RequestBoundError::SamplingInvalid(_) => Self::SamplingInvalid,
             RequestBoundError::ReasoningEffortInvalid => Self::ReasoningEffortInvalid,
         }
     }
@@ -1989,6 +2021,13 @@ pub(crate) fn chat_request(
         RequestBoundError::ResponseFormatInvalid(detail) => problem_with_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::ResponseFormatInvalid,
+            detail,
+            path,
+            id,
+        ),
+        RequestBoundError::SamplingInvalid(detail) => problem_with_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::SamplingInvalid,
             detail,
             path,
             id,
@@ -2028,6 +2067,13 @@ pub(crate) fn accounting_error(error: InferenceFacadeError, path: &str, id: &str
         InferenceFacadeError::ToolsUnsupported(detail) => problem_with_detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             ProblemCode::ToolsUnsupported,
+            detail,
+            path,
+            id,
+        ),
+        InferenceFacadeError::SamplingUnsupported(detail) => problem_with_detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ProblemCode::SamplingUnsupported,
             detail,
             path,
             id,

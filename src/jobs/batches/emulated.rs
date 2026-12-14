@@ -302,15 +302,20 @@ impl BatchRunner {
             // sent again later.
             Err(error) if retryable(&error) => None,
             // Refused before any inference, as the adapter documents the
-            // refusal: it charges nothing.
-            Err(error) if adapter.refused_before_inference(&error) => Some(Answered {
-                state: "failed",
-                status_code: error.http_status(),
-                error_code: Some(format!("provider_{}", error.category().as_str())),
-                usage: Some(zero_usage()),
-                request_id: error.provider_request_id().map(ToOwned::to_owned),
-                body: None,
-            }),
+            // refusal or the provider's answer proves (a 400 or 404): it
+            // charges nothing.
+            Err(error)
+                if adapter.refused_before_inference(&error) || error.proves_no_inference() =>
+            {
+                Some(Answered {
+                    state: "failed",
+                    status_code: error.http_status(),
+                    error_code: Some(format!("provider_{}", error.category().as_str())),
+                    usage: Some(zero_usage()),
+                    request_id: error.provider_request_id().map(ToOwned::to_owned),
+                    body: None,
+                })
+            }
             // As an ordinary request's failure: charged what the provider
             // reports it billed, else settled through reconciliation.
             Err(error) => {

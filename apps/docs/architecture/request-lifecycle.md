@@ -134,7 +134,7 @@ When the provider answers, a second transaction settles the reservation:
 - every budget's held amount becomes the actual charge, and the difference is released;
 - the request record is finalized, and an `inference.finalized` event is written to the outbox.
 
-A provider failure that proves no work was done is released, charging nothing. Anything else whose cost the gateway cannot know exactly (a timeout after the request was sent, a connection dropped mid-response, missing or estimated usage) is marked `unknown`: the full reservation stays held and a reconciliation item is opened for an operator to resolve with the provider's actual amount. See [reconciliation](accounting.md#reconciliation).
+A provider failure that proves no work was done is released, charging nothing: one that could fail over, or a provider's `4xx` refusal of the request as sent, such as a `400` invalid request or a `404` model not found, before any response started ([release](accounting.md#release)). Anything else whose cost the gateway cannot know exactly (a timeout after the request was sent, a connection dropped mid-response, missing or estimated usage) is marked `unknown`: the full reservation stays held and a reconciliation item is opened for an operator to resolve with the provider's actual amount. See [reconciliation](accounting.md#reconciliation).
 
 A settlement that hits a transient database failure is retried with the same finalization id, a few times inside the request and then in the background for up to 15 minutes. A retry after a lost commit reply replays the recorded outcome instead of charging twice.
 

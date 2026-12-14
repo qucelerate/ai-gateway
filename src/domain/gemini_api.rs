@@ -5,8 +5,9 @@
 //! and key changed. The translated request goes through the same bounds,
 //! routing, budgets and accounting as one sent to the OpenAI-shaped API.
 //!
-//! What has no equivalent on the gateway's request (structured output,
-//! sampling options beyond temperature, safety settings, cached content,
+//! What has no equivalent on the gateway's request (penalties, logprobs
+//! and other sampling options beyond temperature, `topP`, `topK`,
+//! `stopSequences` and `seed` (D-057), safety settings, cached content,
 //! Google's built-in tools) is refused with the field named, before
 //! anything is held, rather than dropped.
 
@@ -40,6 +41,10 @@ fn invalid(message: impl Into<String>) -> Invalid {
 /// The fields of `generationConfig` the gateway passes on.
 const GENERATION_FIELDS: &[&str] = &[
     "temperature",
+    "topP",
+    "topK",
+    "stopSequences",
+    "seed",
     "maxOutputTokens",
     "candidateCount",
     "responseMimeType",
@@ -102,6 +107,10 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
         max_tokens,
         response_format,
         reasoning_effort,
+        top_p,
+        top_k,
+        stop,
+        seed,
     } = match body.remove("generationConfig") {
         None | Some(Value::Null) => Generation::default(),
         Some(value) => generation_config(value)?,
@@ -127,6 +136,10 @@ pub fn chat_body(model: &str, body: Value) -> Result<ChatBody, Invalid> {
         parallel_tool_calls: None,
         response_format,
         reasoning_effort,
+        top_p,
+        top_k,
+        stop,
+        seed,
     })
 }
 
@@ -678,6 +691,12 @@ struct Generation {
     /// The gateway's `reasoning_effort`, from `thinkingConfig.thinkingLevel`
     /// (D-041).
     reasoning_effort: Option<Value>,
+    /// `topP`, `topK`, `stopSequences` and `seed` as the gateway's
+    /// `top_p`, `top_k`, `stop` and `seed` (D-057), bounded as they are.
+    top_p: Option<Value>,
+    top_k: Option<Value>,
+    stop: Option<Value>,
+    seed: Option<Value>,
 }
 
 /// Reads `thinkingConfig` (D-041): `thinkingLevel` is the gateway's
@@ -840,11 +859,26 @@ fn generation_config(value: Value) -> Result<Generation, Invalid> {
         None | Some(Value::Null) => None,
         Some(value) => thinking_config(value)?,
     };
+    // Sampling (D-057): passed on as the gateway's fields, whose bounds
+    // apply; only the shape is Google's to check here.
+    let stop = match config.remove("stopSequences") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(sequences)) => Some(Value::Array(sequences)),
+        Some(_) => {
+            return Err(invalid(
+                "generationConfig.stopSequences must be an array of strings",
+            ));
+        }
+    };
     Ok(Generation {
         temperature,
         max_tokens,
         response_format,
         reasoning_effort,
+        top_p: config.remove("topP"),
+        top_k: config.remove("topK"),
+        stop,
+        seed: config.remove("seed"),
     })
 }
 

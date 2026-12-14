@@ -89,7 +89,7 @@ Each settlement carries a finalization id recorded in its own transaction. A ret
 
 ## Release
 
-A provider failure that proves the provider did no work is **released**: nothing is charged and every held amount returns to its bucket. The proof is the same one failover needs: the request was never sent (connection refused, DNS or TLS failure), the deployment's circuit was open, or the provider refused it with `429`. Every other failure is `unknown`.
+A provider failure that proves the provider did no work is **released**: nothing is charged and every held amount returns to its bucket. The proof is either what failover needs (the request was never sent: connection refused, DNS or TLS failure; the deployment's circuit was open; or the provider refused it with `429`) or the provider's own answer, before any response started, that it rejected the request as sent: `400` or `422` (invalid), `401` or `403` (not allowed), `404` (no such model), `405`, `413` (too large) or `415`, with no usage reported. A prompt a content filter rejected is not released, since the provider screened it. Every other failure is `unknown`, including any error a stream ends with after it started, a `408`, a `5xx` and a timeout. A `400` or `404` is released but does not fail over: another deployment may refuse the request the same way.
 
 ## Expiry and recovery
 

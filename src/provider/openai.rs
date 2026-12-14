@@ -148,6 +148,15 @@ impl InferenceProviderAdapter for OpenAiAdapter {
         Some(self)
     }
 
+    /// Chat Completions has no `top_k` (D-057): refused, not dropped.
+    fn validate_chat_request(
+        &self,
+        _context: &InferenceContext,
+        request: &ChatRequest,
+    ) -> Result<(), ProviderError> {
+        super::sampling::refuse_top_k(request)
+    }
+
     async fn count_chat_input_tokens(
         &self,
         _context: &InferenceContext,
@@ -407,6 +416,9 @@ struct ChatWireRequest {
     /// `tools`, `tool_choice` and `parallel_tool_calls` (D-032).
     #[serde(flatten)]
     tools: super::tools::WireTools,
+    /// `top_p`, `stop`, `seed` and, where taken, `top_k` (D-057).
+    #[serde(flatten)]
+    sampling: super::sampling::WireSampling,
 }
 
 #[derive(Serialize)]
@@ -447,6 +459,7 @@ impl ChatWireRequest {
             stream,
             stream_options: stream.then(|| json!({"include_usage": true})),
             tools: super::tools::wire_tools(request),
+            sampling: super::sampling::wire_sampling(request, super::sampling::Dialect::OpenAi),
         }
     }
 }
@@ -1829,6 +1842,32 @@ mod tests {
         .expect("bounded disconnect status");
         assert!(disconnected, "provider peer did not observe stream drop");
         assert!(!retry, "adapter retried after stream cancellation");
+    }
+
+    #[test]
+    fn sampling_goes_on_the_wire_without_top_k() {
+        let mut request = request();
+        request.sampling = crate::domain::inference::Sampling {
+            top_p: Some(0.5),
+            top_k: Some(40),
+            stop: vec!["END".to_owned()],
+            seed: Some(7),
+        };
+        let body = serde_json::to_value(ChatWireRequest::from_domain(&context(), &request, false))
+            .unwrap();
+        assert_eq!(body["top_p"], json!(0.5));
+        assert_eq!(body["stop"], json!(["END"]));
+        assert_eq!(body["seed"], json!(7));
+        assert!(body.get("top_k").is_none());
+        let plain = serde_json::to_value(ChatWireRequest::from_domain(
+            &context(),
+            &super::tests::request(),
+            false,
+        ))
+        .unwrap();
+        for field in ["top_p", "top_k", "stop", "seed"] {
+            assert!(plain.get(field).is_none(), "{field}");
+        }
     }
 
     #[test]

@@ -578,12 +578,14 @@ impl ToolWire {
                 serial_calls: Some(
                     "Bedrock's Converse API cannot limit a response to one tool call (parallel_tool_calls false)",
                 ),
+                top_k: None,
             },
             Self::Gemini => ToolOptionRefusals {
                 tool_choice_none: None,
                 serial_calls: Some(
                     "Gemini cannot limit a response to one tool call (parallel_tool_calls false)",
                 ),
+                top_k: None,
             },
             Self::OpenAi | Self::Anthropic | Self::Endpoint => ToolOptionRefusals::default(),
         }
@@ -607,15 +609,62 @@ impl ToolWire {
     }
 }
 
-/// The tool options some deployment of a route refuses (D-032), each with
-/// why: a route refuses an option if any deployment it may reach does, so
-/// a failover never meets a refusal after the request was reserved.
+/// The tool options (D-032) and sampling options (D-057) some deployment
+/// of a route refuses, each with why: a route refuses an option if any
+/// deployment it may reach does, so a failover never meets a refusal after
+/// the request was reserved.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ToolOptionRefusals {
     /// `tool_choice: none`.
     pub tool_choice_none: Option<&'static str>,
     /// `parallel_tool_calls: false`.
     pub serial_calls: Option<&'static str>,
+    /// `top_k` (D-057).
+    pub top_k: Option<&'static str>,
+}
+
+/// Why a deployment of `model` on a `family` account cannot take `top_k`
+/// (D-057), or `None` when it can: OpenAI's Chat Completions API (OpenAI,
+/// Azure OpenAI, and Agent Platform's OpenAI-compatible and Mistral partner
+/// models) and Azure AI Foundry's Model Inference API have none (a Foundry
+/// deployment is known to be Claude only once it is called), and Bedrock's
+/// Converse takes it only as a model's own field, which the gateway sends
+/// for Claude and Nova. Anthropic, Gemini, OpenAI-compatible servers
+/// (vLLM, SGLang, llama.cpp, Ollama) and Bedrock's OpenAI-compatible
+/// endpoint are sent it; a server there that does not take it answers so.
+pub fn top_k_refusal(family: ProviderFamily, model: &str) -> Option<&'static str> {
+    match family {
+        ProviderFamily::OpenAi | ProviderFamily::AzureOpenAi => Some(
+            "top_k is not supported by OpenAI's Chat Completions API, which a deployment of this model alias is called through; leave out top_k",
+        ),
+        ProviderFamily::AzureAiFoundry => Some(
+            "top_k is not supported by Azure AI Foundry's Model Inference API, which a deployment of this model alias is called through; leave out top_k",
+        ),
+        ProviderFamily::Bedrock
+            if !bedrock_names(model, "anthropic", "claude-")
+                && !bedrock_names(model, "amazon", "nova") =>
+        {
+            Some(
+                "top_k is not supported on Bedrock's Converse API except for Claude and Nova models, and a deployment of this model alias is another; leave out top_k",
+            )
+        }
+        ProviderFamily::Gemini if ToolWire::of(family, model) == ToolWire::OpenAi => Some(
+            "top_k is not supported by the chat API of an Agent Platform partner model this model alias routes to; leave out top_k",
+        ),
+        _ => None,
+    }
+}
+
+/// Whether a Bedrock model id names a model of `vendor` whose name starts
+/// with `prefix` (`anthropic.claude-…`, its inference profiles
+/// `us.anthropic.claude-…`, `amazon.nova-…`), by the id's dotted segments,
+/// within an ARN too.
+pub fn bedrock_names(model: &str, vendor: &str, prefix: &str) -> bool {
+    model
+        .split('.')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].ends_with(vendor) && pair[1].starts_with(prefix))
 }
 
 impl ToolOptionRefusals {
@@ -625,7 +674,10 @@ impl ToolOptionRefusals {
     pub fn of(family: &str, model: &str) -> Self {
         family
             .parse::<ProviderFamily>()
-            .map(|family| ToolWire::of(family, model).option_refusals())
+            .map(|family| Self {
+                top_k: top_k_refusal(family, model),
+                ..ToolWire::of(family, model).option_refusals()
+            })
             .unwrap_or_default()
     }
 
@@ -634,7 +686,16 @@ impl ToolOptionRefusals {
         Self {
             tool_choice_none: self.tool_choice_none.or(other.tool_choice_none),
             serial_calls: self.serial_calls.or(other.serial_calls),
+            top_k: self.top_k.or(other.top_k),
         }
+    }
+
+    /// Why `request`'s sampling options are refused (D-057), or `None`.
+    pub fn sampling_refusal(
+        self,
+        request: &crate::domain::inference::ChatRequest,
+    ) -> Option<&'static str> {
+        request.sampling.top_k.and(self.top_k)
     }
 
     /// Why `request`'s tool options are refused, or `None`.
