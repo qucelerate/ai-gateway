@@ -297,7 +297,26 @@
           },
           "role": {
             "type": "string",
-            "description": "The role the scripts grant the app on the resource, for the requested `family`."
+            "description": "The role the scripts grant the app on the resource, for the requested `family`; without one, both candidates, chosen by the resource's kind (see `roles_by_kind`)."
+          },
+          "roles_by_kind": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "OpenAI",
+              "AIServices"
+            ],
+            "description": "Present only without a `family` (D-060): the data-plane role the scripts grant for each resource kind, which they read from Resource Manager when they run.",
+            "properties": {
+              "OpenAI": {
+                "type": "string",
+                "description": "A classic Azure OpenAI resource: *Cognitive Services OpenAI User*."
+              },
+              "AIServices": {
+                "type": "string",
+                "description": "A Foundry resource: *Cognitive Services User*."
+              }
+            }
           },
           "batch": {
             "type": "boolean",
@@ -515,6 +534,10 @@
                       "description": "Every amount is the published one; otherwise some were rounded up to a whole money unit or raised to a higher tier's price."
                     }
                   }
+                },
+                "format": {
+                  "type": "string",
+                  "description": "Azure, when Resource Manager could be read: the deployment's model format (`OpenAI`, `Anthropic`, `xAI`, ...), which says which API serves it (D-060)."
                 }
               }
             },
@@ -528,6 +551,10 @@
           "region": {
             "type": "string",
             "description": "Bedrock: the region the gateway calls."
+          },
+          "resource_kind": {
+            "type": "string",
+            "description": "Azure, when Resource Manager could be read: the resource's kind, `OpenAI` for a classic Azure OpenAI resource or `AIServices` for a Foundry one (D-060). On `AIServices` the console also checks the resource's Foundry endpoint and splits its deployments by `format`: OpenAI's through `azure-openai`, the others through `azure-ai-foundry`."
           }
         }
       }
@@ -727,21 +754,20 @@
             "name": "family",
             "in": "query",
             "required": false,
-            "description": "Which service the resource is: `azure-openai` (default) grants *Cognitive Services OpenAI User*, `azure-ai-foundry` *Cognitive Services User*; either also grants *Reader*, so discovery can list the resource's deployments.",
+            "description": "Which service the resource is: `azure-openai` grants *Cognitive Services OpenAI User*, `azure-ai-foundry` *Cognitive Services User*. Absent (D-060), the scripts read the resource's kind themselves (`az cognitiveservices account show --query kind`; Terraform's `azurerm_cognitive_account` data source) and grant *Cognitive Services OpenAI User* on a classic Azure OpenAI resource (kind `OpenAI`) and *Cognitive Services User* on a Foundry resource (kind `AIServices`), whose partner models need it. Every variant also grants *Reader*, so discovery can list the resource's deployments.",
             "schema": {
               "type": "string",
               "enum": [
                 "azure-openai",
                 "azure-ai-foundry"
-              ],
-              "default": "azure-openai"
+              ]
             }
           },
           {
             "name": "batch",
             "in": "query",
             "required": false,
-            "description": "Also create the custom role *Qucelerate gateway batches <subscription id>* (assignable in the resource's subscription; role names are unique in the directory, so each subscription has its own) and grant it on the resource, so the app can upload batch files and create and cancel batch jobs: *Cognitive Services OpenAI User* reads files and batches but cannot write them. Its data actions: `Microsoft.CognitiveServices/accounts/OpenAI/files/write`, `.../batch-jobs/write`, `.../batches/action` and `.../batches/cancel/action`. Azure OpenAI only (`azure-ai-foundry` runs no batch jobs). Off by default.",
+            "description": "Also create the custom role *Qucelerate gateway batches <subscription id>* (assignable in the resource's subscription; role names are unique in the directory, so each subscription has its own) and grant it on the resource, so the app can upload batch files and create and cancel batch jobs: *Cognitive Services OpenAI User* reads files and batches but cannot write them. Its data actions: `Microsoft.CognitiveServices/accounts/OpenAI/files/write`, `.../batch-jobs/write`, `.../batches/action` and `.../batches/cancel/action`. Batches run on OpenAI-format deployments, so this applies without a `family` (on either kind of resource) and with `azure-openai`, not with `azure-ai-foundry`, which is refused with `invalid_onboarding_input`. Off by default.",
             "schema": {
               "type": "boolean",
               "default": false

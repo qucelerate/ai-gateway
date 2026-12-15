@@ -44,7 +44,9 @@ use crate::{
         credentials::{ProviderSecret, ProviderSecretInput},
         identity::{OrganizationId, UserAccountId},
         inference::ProviderErrorCategory,
-        onboarding::{AwsBatch, CredentialProbe, OnboardingError, OnboardingIdentities, Probe},
+        onboarding::{
+            AwsBatch, AzureRoleFor, CredentialProbe, OnboardingError, OnboardingIdentities, Probe,
+        },
         pricing::minor_exponent,
     },
     persistence::{
@@ -125,7 +127,8 @@ struct AwsQuery {
 #[derive(Deserialize)]
 struct AzureQuery {
     resource_id: Option<String>,
-    /// `azure-openai` (default) or `azure-ai-foundry`: which role to grant.
+    /// `azure-openai` or `azure-ai-foundry`: which role to grant; absent,
+    /// the role the resource's kind needs (D-060).
     family: Option<String>,
     /// Also create and grant a role for batch files and jobs.
     #[serde(default)]
@@ -212,14 +215,17 @@ async fn azure(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let foundry = match query.family.as_deref() {
-        None | Some("azure-openai") => false,
-        Some("azure-ai-foundry") => true,
+    // Without a family, the scripts grant the role the resource's kind
+    // needs (D-060).
+    let role_for = match query.family.as_deref() {
+        None => AzureRoleFor::ResourceKind,
+        Some("azure-openai") => AzureRoleFor::OpenAi,
+        Some("azure-ai-foundry") => AzureRoleFor::Foundry,
         Some(_) => return onboarding_problem(OnboardingError::AzureResource, path, &id),
     };
     match state
         .identities
-        .azure(organization_id, resource, foundry, query.batch)
+        .azure(organization_id, resource, role_for, query.batch)
     {
         Ok(instructions) => (StatusCode::OK, Json(instructions)).into_response(),
         Err(error) => onboarding_problem(error, path, &id),
@@ -280,6 +286,10 @@ struct Verified {
     /// Bedrock: the region the gateway calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     region: Option<String>,
+    /// Azure: the resource's kind in Resource Manager, `OpenAI` (Azure
+    /// OpenAI) or `AIServices` (Foundry), when it could be read (D-060).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -304,6 +314,10 @@ struct VerifiedModel {
     /// no source prices it (never guessed).
     #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<VerifiedPrice>,
+    /// Azure: the deployment's model format in Resource Manager (`OpenAI`,
+    /// `Anthropic`, `xAI`, ...), which says which API serves it (D-060).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
 }
 
 /// A published price per million tokens, as the console enters one.
@@ -360,6 +374,7 @@ impl Verified {
             models: None,
             model_count: None,
             region: None,
+            resource_kind: None,
         }
     }
 }
@@ -458,11 +473,19 @@ async fn verify(
         )
         .await
     {
-        Ok(Probe::Listed { mut models, region }) => {
+        Ok(Probe::Listed {
+            mut models,
+            region,
+            resource_kind,
+        }) => {
             let count = models.len();
             models.sort_by(|a, b| a.model.cmp(&b.model));
             models.truncate(MAX_VERIFIED_MODELS);
             let reads_images: Vec<bool> = models.iter().map(|model| model.reads_images).collect();
+            let formats: Vec<Option<String>> = models
+                .iter_mut()
+                .map(|model| model.deployment.take().and_then(|details| details.format))
+                .collect();
             let listed: Vec<ListedModel> = models
                 .into_iter()
                 .map(|model| ListedModel {
@@ -504,7 +527,8 @@ async fn verify(
                         .into_iter()
                         .zip(prices)
                         .zip(reads_images)
-                        .map(|((model, price), reads_images)| VerifiedModel {
+                        .zip(formats)
+                        .map(|(((model, price), reads_images), format)| VerifiedModel {
                             operations: model.operations.as_ref().map(|operations| {
                                 operations
                                     .iter()
@@ -518,11 +542,13 @@ async fn verify(
                             model: model.model,
                             display_name: model.display_name,
                             price: price.and_then(VerifiedPrice::from_listed),
+                            format,
                         })
                         .collect(),
                 ),
                 model_count: Some(count),
                 region,
+                resource_kind,
             }
         }
         Ok(Probe::NotConfigured) => Verified::status(

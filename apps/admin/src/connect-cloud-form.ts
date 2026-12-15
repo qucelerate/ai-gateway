@@ -57,6 +57,36 @@ export function azureEndpointOk(value: string, family: ProviderFamily): boolean 
   return new RegExp(`^https://[a-z0-9][a-z0-9-]{1,63}\\.(${own}|cognitiveservices)\\.azure\\.(com|us|cn)/?$`).test(value.trim());
 }
 
+/** The Foundry endpoint of the resource whose Azure OpenAI endpoint is
+ * `openAiEndpoint` (D-060): `<name>.services.ai.azure.<cloud>` for
+ * `<name>.openai.azure.<cloud>`; a `cognitiveservices` address serves both,
+ * so it is kept. */
+export function azureFoundryEndpoint(openAiEndpoint: string): string {
+  return openAiEndpoint.trim().replace(/\/$/, '').replace(/^(https:\/\/[^./]+)\.openai\.azure\./i, '$1.services.ai.azure.');
+}
+
+const isOpenAiFormat = (format: string | undefined) => format?.toLowerCase() === 'openai';
+
+/** One Azure resource's deployments split between its two accounts (D-060):
+ * OpenAI's models through Azure OpenAI, every other format through
+ * Foundry, none in both. Both lists are the same resource's deployments, by
+ * name. A deployment whose format neither check learned stays with Azure
+ * OpenAI, as before; Foundry adds it only if Azure OpenAI did not list it. */
+export function splitAzureModels<T extends { model: string; format?: string }>(openai: T[], foundry: T[]): [T[], T[]] {
+  const formats = new Map<string, string>();
+  for (const model of [...foundry, ...openai]) if (model.format !== undefined) formats.set(model.model, model.format);
+  const viaOpenAi = openai.filter(model => {
+    const format = formats.get(model.model);
+    return format === undefined || isOpenAiFormat(format);
+  });
+  const served = new Set(viaOpenAi.map(model => model.model));
+  const viaFoundry = foundry.filter(model => {
+    const format = formats.get(model.model);
+    return format !== undefined ? !isOpenAiFormat(format) : !served.has(model.model);
+  });
+  return [viaOpenAi, viaFoundry];
+}
+
 /** `global`, `us-central1`, `eu`: 2 to 32 lowercase letters, digits and hyphens, starting with a letter. */
 export function googleLocation(value: string): string | null {
   const location = value.trim();

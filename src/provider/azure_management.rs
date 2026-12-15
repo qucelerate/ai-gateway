@@ -38,6 +38,46 @@ const MAX_ERROR_BODY: usize = 16 * 1024;
 /// its Messages API).
 pub(super) const OPENAI_FORMATS: &[&str] = &["OpenAI"];
 
+/// Longest resource kind kept (`OpenAI`, `AIServices`, ...).
+const MAX_KIND_BYTES: usize = 64;
+
+/// What Resource Manager says about a tenant's resource when a connection
+/// is checked (D-060).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct ResourceDescription {
+    /// The account's kind: `OpenAI` for a classic Azure OpenAI resource,
+    /// `AIServices` for a Foundry one; `None` when not reported.
+    pub(crate) kind: Option<String>,
+    /// Each serving deployment's name and model format (`OpenAI`,
+    /// `Anthropic`, `xAI`, ...).
+    pub(crate) formats: std::collections::HashMap<String, String>,
+}
+
+/// Describes the resource `management` names, which must be the one
+/// `inference` (the connection's endpoint) calls.
+pub(crate) async fn describe_resource(
+    management: &AzureManagement,
+    inference: &str,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_response_bytes: usize,
+    provider: &'static str,
+) -> Result<ResourceDescription, ProviderError> {
+    let inference = Url::parse(&format!("{}/", inference.trim_end_matches('/')))
+        .map_err(|_| protocol_error())?;
+    DeploymentLister::new(
+        management,
+        &inference,
+        None,
+        provider,
+        connect_timeout,
+        request_timeout,
+        max_response_bytes,
+    )?
+    .describe()
+    .await
+}
+
 pub(super) struct DeploymentLister {
     client: Client,
     /// `<endpoint><resource_id>?api-version=...`: the account itself.
@@ -176,10 +216,48 @@ impl DeploymentLister {
         Err(super::model_list::too_many_pages())
     }
 
-    /// Fails with `ResourceMismatch` unless the account's custom subdomain
-    /// is the one inference calls: a resource ID naming another account
-    /// would list models requests cannot reach.
-    async fn check_account(&self) -> Result<(), ProviderError> {
+    /// The resource's kind and each deployment's model format, for checking
+    /// a connection (D-060), following every page of deployments, once the
+    /// account is shown to be the resource inference calls.
+    pub(super) async fn describe(&self) -> Result<ResourceDescription, ProviderError> {
+        let account = self.check_account().await?;
+        let kind = account
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|kind| {
+                !kind.is_empty()
+                    && kind.len() <= MAX_KIND_BYTES
+                    && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+            })
+            .map(ToOwned::to_owned);
+        let mut models = ModelListBuilder::default();
+        let mut url = self.url.clone();
+        for _ in 0..MAX_MODEL_LIST_PAGES {
+            let page = self.page(url).await?;
+            push_deployments(&mut models, &page, None, None)?;
+            match super::model_list::next_token(&page, "nextLink") {
+                Some(next) => url = self.next_page(next)?,
+                None => {
+                    let formats = models
+                        .finish()
+                        .into_iter()
+                        .filter_map(|model| {
+                            let format = model.deployment?.format?;
+                            Some((model.model, format))
+                        })
+                        .collect();
+                    return Ok(ResourceDescription { kind, formats });
+                }
+            }
+        }
+        Err(super::model_list::too_many_pages())
+    }
+
+    /// The account, once its custom subdomain is shown to be the one
+    /// inference calls; else fails with `ResourceMismatch`: a resource ID
+    /// naming another account would list models requests cannot reach.
+    async fn check_account(&self) -> Result<Value, ProviderError> {
         let account = self.page(self.account_url.clone()).await?;
         let subdomain = account
             .pointer("/properties/customSubDomainName")
@@ -196,7 +274,7 @@ impl DeploymentLister {
             )
             .unwrap_or_else(|_| protocol_error()));
         }
-        Ok(())
+        Ok(account)
     }
 
     /// What the identity may do on the resource (Reader may read its own
@@ -1259,6 +1337,84 @@ pub(crate) mod tests {
             .checking_entitlement_for(&inference),
             (fake, identity),
         )
+    }
+
+    /// A check reads the resource's kind and every page of deployments'
+    /// formats from Resource Manager (D-060), only those that serve.
+    #[tokio::test]
+    async fn describe_reads_the_kind_and_each_deployments_format() {
+        let (endpoint, requests) = serve(|endpoint| {
+            let mut first =
+                json!({"value": [sandbox_page()["value"][0], sandbox_page()["value"][1]]});
+            first["nextLink"] = json!(format!(
+                "{endpoint}{RESOURCE}/deployments?api-version={API_VERSION}&$skipToken=2"
+            ));
+            let rest: Vec<Value> = sandbox_page()["value"].as_array().unwrap()[2..].to_vec();
+            vec![account("acme"), (200, first), (200, json!({"value": rest}))]
+        });
+        let (lister, _keep) = lister(&endpoint).await;
+        let described = lister.describe().await.unwrap();
+        assert_eq!(described.kind.as_deref(), Some("AIServices"));
+        let mut formats: Vec<_> = described
+            .formats
+            .iter()
+            .map(|(name, format)| (name.as_str(), format.as_str()))
+            .collect();
+        formats.sort_unstable();
+        assert_eq!(
+            formats,
+            [
+                ("claude-sonnet-5-5", "Anthropic"),
+                ("embed", "OpenAI"),
+                ("gpt-6.1-sol", "OpenAI"),
+                ("grok-4.7", "xAI"),
+            ]
+        );
+        // The account, then both pages; never permissions or policies.
+        assert!(
+            requests
+                .recv()
+                .unwrap()
+                .contains(&format!("{RESOURCE}?api-version"))
+        );
+        assert!(requests.recv().unwrap().contains("/deployments?"));
+        assert!(requests.recv().unwrap().contains("$skipToken=2"));
+    }
+
+    /// A classic Azure OpenAI resource says so; a kind that is not a plain
+    /// name is not reported; another account is refused, as for listing.
+    #[tokio::test]
+    async fn describe_reports_a_classic_kind_and_refuses_another_account() {
+        let (endpoint, _requests) = serve(|_| {
+            vec![
+                (
+                    200,
+                    json!({"kind": "OpenAI", "properties": {"customSubDomainName": "acme"}}),
+                ),
+                (200, json!({"value": []})),
+            ]
+        });
+        let (classic, _keep) = lister(&endpoint).await;
+        let described = classic.describe().await.unwrap();
+        assert_eq!(described.kind.as_deref(), Some("OpenAI"));
+        assert!(described.formats.is_empty());
+
+        let (endpoint, _requests) = serve(|_| {
+            vec![
+                (
+                    200,
+                    json!({"kind": "Open AI\n", "properties": {"customSubDomainName": "acme"}}),
+                ),
+                (200, json!({"value": []})),
+            ]
+        });
+        let (odd, _keep) = lister(&endpoint).await;
+        assert_eq!(odd.describe().await.unwrap().kind, None);
+
+        let (endpoint, _requests) = serve(|_| vec![account("other")]);
+        let (other, _keep) = lister(&endpoint).await;
+        let error = other.describe().await.unwrap_err();
+        assert_eq!(error.provider_code(), Some("ResourceMismatch"));
     }
 
     /// With a key, inference does not use the identity's roles, so they

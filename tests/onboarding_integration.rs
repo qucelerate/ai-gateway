@@ -264,13 +264,39 @@ impl gateway::domain::onboarding::CredentialProbe for FakeProbe {
                         ]),
                 ],
                 region: Some("us-east-2".into()),
+                resource_kind: None,
             }),
+            // An Azure Foundry resource, as Resource Manager describes it
+            // (D-060).
+            ProviderSecret::ApiKey { api_key } if api_key.as_str() == "azure-resource" => {
+                let deployment = |name: &str, format: &str| {
+                    DiscoveredModel::new(name, None).unwrap().with_deployment(
+                        gateway::domain::discovery::DeploymentDetails::new(
+                            Some(format),
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    )
+                };
+                Ok(Probe::Listed {
+                    models: vec![
+                        deployment("gpt-6.1-sol", "OpenAI"),
+                        deployment("claude-sonnet-5-5", "Anthropic"),
+                        DiscoveredModel::new("unknown-format", None).unwrap(),
+                    ],
+                    region: None,
+                    resource_kind: Some("AIServices".into()),
+                })
+            }
             ProviderSecret::ApiKey { api_key } if api_key.as_str() == "slow" => {
                 Err(ProviderError::new(ProviderErrorCategory::Timeout))
             }
             _ => Ok(Probe::Listed {
                 models: vec![DiscoveredModel::new("model-a", None).unwrap()],
                 region: None,
+                resource_kind: None,
             }),
         }
     }
@@ -385,6 +411,27 @@ async fn onboarding_is_rendered_for_the_organization_and_every_org_wide_role() {
             .unwrap()
             .contains(&org.0.to_string())
     );
+    // Without a family, the scripts grant the role the resource's kind
+    // needs, and batches are allowed (D-060); with one, as before.
+    assert_eq!(
+        azure["roles_by_kind"],
+        json!({"OpenAI": "Cognitive Services OpenAI User", "AIServices": "Cognitive Services User"})
+    );
+    assert!(
+        azure["cli"]
+            .as_str()
+            .unwrap()
+            .contains("az cognitiveservices account show")
+    );
+    let (status, batch, _) = harness.get(&uri(org, "/azure?batch=true"), &owner).await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["batch"], true);
+    let (status, openai, _) = harness
+        .get(&uri(org, "/azure?family=azure-openai"), &owner)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{openai}");
+    assert_eq!(openai["role"], "Cognitive Services OpenAI User");
+    assert!(openai.get("roles_by_kind").is_none(), "{openai}");
     let (status, problem, _) = harness
         .get(&uri(org, "/google?project_id=acme-ai-123"), &owner)
         .await;
@@ -475,6 +522,35 @@ async fn verification_signs_in_only_for_owners_and_approved_principals() {
     );
     assert_eq!(does(models[3]), (Value::Null, json!(false), json!(false)));
     assert_eq!(body["region"], "us-east-2");
+    // Only Azure says a resource's kind and deployments' formats.
+    assert!(body.get("resource_kind").is_none(), "{body}");
+    assert!(models.iter().all(|model| model.get("format").is_none()));
+
+    // An Azure resource: its kind, and each deployment's model format
+    // where Resource Manager reported it (D-060).
+    let (status, body, _) = verify(serde_json::json!({
+        "adapter_instance_key": "tenant-account",
+        "family": "azure-ai-foundry",
+        "credential": {"api_key": "azure-resource"}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "connected", "{body}");
+    assert_eq!(body["resource_kind"], "AIServices");
+    let formats: Vec<(Value, Option<Value>)> = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| (model["model"].clone(), model.get("format").cloned()))
+        .collect();
+    assert_eq!(
+        formats,
+        [
+            (json!("claude-sonnet-5-5"), Some(json!("Anthropic"))),
+            (json!("gpt-6.1-sol"), Some(json!("OpenAI"))),
+            (json!("unknown-format"), None),
+        ]
+    );
 
     // A refusal says what to check, without the provider's response.
     let (_, body, _) = verify(serde_json::json!({

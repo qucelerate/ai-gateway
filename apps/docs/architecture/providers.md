@@ -18,7 +18,7 @@ The gateway calls models on provider accounts that each organization connects, t
 | Azure AI Foundry | `azure-ai-foundry` | API key or Entra identity | A separate family from Azure OpenAI, with its own endpoint, auth, capability and price contract |
 | OpenAI-compatible | `openai-compatible` | API key or configured headers | Any endpoint that speaks the OpenAI API, such as a self-hosted model server |
 
-Azure OpenAI and Azure AI Foundry stay distinct in the catalog and in reports: the gateway does not assume that Azure OpenAI deployment names, API versions, usage fields or prices apply to Foundry.
+Azure OpenAI and Azure AI Foundry stay distinct in the catalog and in reports: the gateway does not assume that Azure OpenAI deployment names, API versions, usage fields or prices apply to Foundry. Connecting one Azure resource still takes one step: the check reads the resource's kind from Resource Manager, and a Foundry resource (kind `AIServices`) is saved as an `azure-openai` account for OpenAI's models and an `azure-ai-foundry` account for the others, with the same credential at each family's endpoint.
 
 ## The adapter contract
 

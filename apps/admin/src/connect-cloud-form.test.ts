@@ -13,10 +13,12 @@ import {
   azureCredential,
   azureEndpoint,
   azureEndpointOk,
+  azureFoundryEndpoint,
   consentReturn,
   defaultAccountKey,
   googleCredential,
   googleProject,
+  splitAzureModels,
 } from './connect-cloud-form';
 
 describe('connect a cloud form', () => {
@@ -28,6 +30,28 @@ describe('connect a cloud form', () => {
     expect(awsRegion('US-EAST-1')).toBeNull();
     expect(awsCredential('123456789012', 'us-east-1')).toEqual({ role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway' });
     expect(awsCredential('123456789012', 'cn-north-1').role_arn).toMatch(/^arn:aws-cn:/);
+  });
+
+  it('derives a Foundry resource’s partner endpoint from its Azure OpenAI one', () => {
+    expect(azureFoundryEndpoint('https://acme.openai.azure.com/')).toBe('https://acme.services.ai.azure.com');
+    expect(azureFoundryEndpoint('https://acme.openai.azure.us')).toBe('https://acme.services.ai.azure.us');
+    // A Cognitive Services address serves both.
+    expect(azureFoundryEndpoint('https://acme.cognitiveservices.azure.com')).toBe('https://acme.cognitiveservices.azure.com');
+    for (const endpoint of ['https://acme.openai.azure.com', 'https://acme.openai.azure.cn', 'https://acme.cognitiveservices.azure.com']) {
+      expect(azureEndpointOk(azureFoundryEndpoint(endpoint), 'azure-ai-foundry')).toBe(true);
+    }
+  });
+
+  it('splits one Azure resource’s deployments between its two accounts, none in both', () => {
+    const gpt = { model: 'gpt', format: 'OpenAI' };
+    const claude = { model: 'claude', format: 'Anthropic' };
+    const grok = { model: 'grok', format: 'xAI' };
+    expect(splitAzureModels([gpt, claude], [gpt, claude, grok])).toEqual([[gpt], [claude, grok]]);
+    // Formats compare as Azure's do; one learned by either check counts.
+    expect(splitAzureModels([{ model: 'gpt', format: 'openai' }, { model: 'claude' }], [claude])).toEqual([[{ model: 'gpt', format: 'openai' }], [claude]]);
+    // Unknown everywhere: Azure OpenAI keeps it, as before; Foundry adds only what it did not list.
+    expect(splitAzureModels([{ model: 'a' }], [{ model: 'a' }, { model: 'b' }])).toEqual([[{ model: 'a' }], [{ model: 'b' }]]);
+    expect(splitAzureModels([gpt, claude], [])).toEqual([[gpt], []]);
   });
 
   it('derives the Azure account and its endpoint per family', () => {

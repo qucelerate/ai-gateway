@@ -160,13 +160,45 @@ pub struct AzureInstructions {
     /// Admin consent to the gateway's app; returns with the tenant ID.
     pub consent_url: String,
     pub client_id: String,
-    /// The role to grant, by resource kind.
+    /// The role to grant: the requested family's, or, without one, both
+    /// candidates (the scripts pick by the resource's kind).
     pub role: &'static str,
+    /// Without a family: the role the scripts grant for each resource kind
+    /// (D-060), read from Resource Manager when they run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roles_by_kind: Option<AzureKindRoles>,
     /// Whether the scripts also create and grant the batch role.
     pub batch: bool,
     pub cli: String,
     pub terraform: String,
 }
+
+/// The data-plane role for each kind of Cognitive Services account.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AzureKindRoles {
+    /// A classic Azure OpenAI resource.
+    #[serde(rename = "OpenAI")]
+    pub openai: &'static str,
+    /// A Foundry resource, which also serves partners' models.
+    #[serde(rename = "AIServices")]
+    pub ai_services: &'static str,
+}
+
+/// Which data-plane role Azure's instructions grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AzureRoleFor {
+    /// `azure-openai`: *Cognitive Services OpenAI User*.
+    OpenAi,
+    /// `azure-ai-foundry`: *Cognitive Services User*.
+    Foundry,
+    /// No family (D-060): the scripts read the resource's kind and grant
+    /// *Cognitive Services OpenAI User* to an `OpenAI` resource and
+    /// *Cognitive Services User* to an `AIServices` one.
+    ResourceKind,
+}
+
+const AZURE_OPENAI_ROLE: &str = "Cognitive Services OpenAI User";
+const AZURE_FOUNDRY_ROLE: &str = "Cognitive Services User";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GoogleInstructions {
@@ -402,15 +434,16 @@ impl OnboardingIdentities {
 
     /// `resource_id`: the tenant's Azure OpenAI or Foundry account, which the
     /// role is granted on; without it, the commands leave a placeholder.
-    /// `foundry`: the resource is Azure AI Foundry, which needs the general
-    /// Cognitive Services role rather than the OpenAI one. `batch`: also
-    /// create a custom role for batch files and jobs and grant it on the
-    /// resource (Azure OpenAI only).
+    /// `role_for`: which data-plane role to grant (Foundry needs the general
+    /// Cognitive Services role rather than the OpenAI one), or the one the
+    /// resource's kind needs. `batch`: also create a custom role for batch
+    /// files and jobs and grant it on the resource (for OpenAI-format
+    /// deployments, so not with `Foundry`).
     pub fn azure(
         &self,
         organization_id: OrganizationId,
         resource_id: Option<&str>,
-        foundry: bool,
+        role_for: AzureRoleFor,
         batch: bool,
     ) -> Result<AzureInstructions, OnboardingError> {
         let client_id = self
@@ -426,7 +459,7 @@ impl OnboardingIdentities {
         {
             return Err(OnboardingError::AzureResource);
         }
-        if batch && foundry {
+        if batch && role_for == AzureRoleFor::Foundry {
             return Err(OnboardingError::AzureBatch);
         }
         let mut consent =
@@ -441,10 +474,12 @@ impl OnboardingIdentities {
             .append_pair("state", &organization_id.0.to_string());
         // Foundry accounts need the general role; OpenAI accounts the
         // narrower one.
-        let role = if foundry {
-            "Cognitive Services User"
-        } else {
-            "Cognitive Services OpenAI User"
+        let role = match role_for {
+            AzureRoleFor::OpenAi => AZURE_OPENAI_ROLE,
+            AzureRoleFor::Foundry => AZURE_FOUNDRY_ROLE,
+            AzureRoleFor::ResourceKind => {
+                "Cognitive Services OpenAI User or Cognitive Services User, by the resource's kind"
+            }
         };
         let scope = resource_id.unwrap_or(
             "/subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.CognitiveServices/accounts/<account>",
@@ -515,13 +550,29 @@ impl OnboardingIdentities {
         } else {
             String::new()
         };
+        let (role_cli, role_terraform) = if role_for == AzureRoleFor::ResourceKind {
+            azure_role_by_kind(client_id, scope)
+        } else {
+            (
+                format!(
+                    "az role assignment create --assignee {client_id} \\\n  \
+                     --role \"{role}\" \\\n  \
+                     --scope \"{scope}\"\n"
+                ),
+                format!(
+                    "resource \"azurerm_role_assignment\" \"qucelerate_gateway\" {{\n  \
+                       scope                = \"{scope}\"\n  \
+                       role_definition_name = \"{role}\"\n  \
+                       principal_id         = azuread_service_principal.qucelerate_gateway.object_id\n\
+                     }}\n"
+                ),
+            )
+        };
         let cli = format!(
             "# Run as an administrator of the directory, after consenting.\n\
              az ad sp show --id {client_id} --query id -o tsv >/dev/null \\\n  \
              || az ad sp create --id {client_id}\n\
-             az role assignment create --assignee {client_id} \\\n  \
-             --role \"{role}\" \\\n  \
-             --scope \"{scope}\"\n\
+             {role_cli}\
              # Lets discovery list the resource's deployments (read only).\n\
              az role assignment create --assignee {client_id} \\\n  \
              --role \"Reader\" \\\n  \
@@ -534,11 +585,7 @@ impl OnboardingIdentities {
                client_id    = \"{client_id}\"\n  \
                use_existing = true\n\
              }}\n\n\
-             resource \"azurerm_role_assignment\" \"qucelerate_gateway\" {{\n  \
-               scope                = \"{scope}\"\n  \
-               role_definition_name = \"{role}\"\n  \
-               principal_id         = azuread_service_principal.qucelerate_gateway.object_id\n\
-             }}\n\n\
+             {role_terraform}\n\
              # Lets discovery list the resource's deployments (read only).\n\
              resource \"azurerm_role_assignment\" \"qucelerate_gateway_reader\" {{\n  \
                scope                = \"{scope}\"\n  \
@@ -551,6 +598,10 @@ impl OnboardingIdentities {
             consent_url: consent.to_string(),
             client_id: client_id.to_owned(),
             role,
+            roles_by_kind: (role_for == AzureRoleFor::ResourceKind).then_some(AzureKindRoles {
+                openai: AZURE_OPENAI_ROLE,
+                ai_services: AZURE_FOUNDRY_ROLE,
+            }),
             batch,
             cli,
             terraform,
@@ -684,6 +735,9 @@ pub enum Probe {
     Listed {
         models: Vec<super::discovery::DiscoveredModel>,
         region: Option<String>,
+        /// Azure: the resource's kind from Resource Manager (`OpenAI` or
+        /// `AIServices`, D-060), when it could be read.
+        resource_kind: Option<String>,
     },
     /// The gateway has no configuration that can use this kind of
     /// credential for the family (for example Bedrock without a region).
@@ -989,6 +1043,59 @@ pub(crate) fn azure_resource_id(value: &str) -> bool {
         && safe(parts[8])
 }
 
+/// The data-plane role assignment for a resource whose kind the scripts
+/// read when they run (D-060): *Cognitive Services OpenAI User* on a classic
+/// Azure OpenAI resource (kind `OpenAI`), *Cognitive Services User* on a
+/// Foundry resource (kind `AIServices`), whose partner models need it. The
+/// CLI reads the kind with `az cognitiveservices account show` and grants
+/// nothing for any other kind; Terraform reads it with the
+/// `azurerm_cognitive_account` data source.
+fn azure_role_by_kind(client_id: &str, scope: &str) -> (String, String) {
+    let cli = format!(
+        "# The resource's kind decides the role: OpenAI (Azure OpenAI) or AIServices (Foundry).\n\
+         kind=$(az cognitiveservices account show --ids \"{scope}\" --query kind -o tsv)\n\
+         case \"$kind\" in\n  \
+           OpenAI) role=\"{AZURE_OPENAI_ROLE}\" ;;\n  \
+           AIServices) role=\"{AZURE_FOUNDRY_ROLE}\" ;;\n  \
+           *) role=\"\" ;;\n\
+         esac\n\
+         if [ -n \"$role\" ]; then\n  \
+           az role assignment create --assignee {client_id} \\\n    \
+           --role \"$role\" \\\n    \
+           --scope \"{scope}\"\n\
+         else\n  \
+           echo \"Unexpected resource kind '$kind': expected OpenAI or AIServices. Check the resource ID.\" >&2\n\
+         fi\n"
+    );
+    // The data source reads in the provider's subscription: the
+    // resource's, named in its ID.
+    let parts: Vec<&str> = scope.split('/').collect();
+    let (group, account) = match parts.as_slice() {
+        [_, _, _, _, group, _, _, _, account] => (*group, *account),
+        _ => ("<group>", "<account>"),
+    };
+    let terraform = format!(
+        "# The resource's kind decides the role: OpenAI (Azure OpenAI) or AIServices (Foundry).\n\
+         # Read with the azurerm provider set to the resource's subscription.\n\
+         data \"azurerm_cognitive_account\" \"qucelerate_gateway\" {{\n  \
+           name                = \"{account}\"\n  \
+           resource_group_name = \"{group}\"\n\
+         }}\n\n\
+         resource \"azurerm_role_assignment\" \"qucelerate_gateway\" {{\n  \
+           scope                = \"{scope}\"\n  \
+           role_definition_name = data.azurerm_cognitive_account.qucelerate_gateway.kind == \"OpenAI\" ? \"{AZURE_OPENAI_ROLE}\" : \"{AZURE_FOUNDRY_ROLE}\"\n  \
+           principal_id         = azuread_service_principal.qucelerate_gateway.object_id\n\n  \
+           lifecycle {{\n    \
+             precondition {{\n      \
+               condition     = contains([\"OpenAI\", \"AIServices\"], data.azurerm_cognitive_account.qucelerate_gateway.kind)\n      \
+               error_message = \"Expected an OpenAI or AIServices resource: check the resource ID.\"\n    \
+             }}\n  \
+           }}\n\
+         }}\n"
+    );
+    (cli, terraform)
+}
+
 /// 6 to 30 characters: lowercase letters, digits and hyphens, starting with
 /// a letter and not ending with a hyphen.
 fn google_project(value: &str) -> bool {
@@ -1036,7 +1143,7 @@ mod tests {
         assert!(body.blocks().count() > 0);
         assert!(
             body.blocks()
-                .all(|block| matches!(block.identifier(), "resource" | "output")),
+                .all(|block| matches!(block.identifier(), "resource" | "data" | "output")),
             "{terraform}"
         );
     }
@@ -1252,7 +1359,7 @@ mod tests {
         let org = OrganizationId::new();
         let resource = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg-ai/providers/Microsoft.CognitiveServices/accounts/acme-openai";
         let azure = identities()
-            .azure(org, Some(resource), false, false)
+            .azure(org, Some(resource), AzureRoleFor::OpenAi, false)
             .unwrap();
         let consent = Url::parse(&azure.consent_url).unwrap();
         let params: std::collections::HashMap<String, String> =
@@ -1271,7 +1378,7 @@ mod tests {
         }
         assert!(
             identities()
-                .azure(org, None, false, false)
+                .azure(org, None, AzureRoleFor::OpenAi, false)
                 .unwrap()
                 .cli
                 .contains("<account>")
@@ -1279,7 +1386,7 @@ mod tests {
         // Each service's own role, in every script.
         assert_eq!(azure.role, "Cognitive Services OpenAI User");
         let foundry = identities()
-            .azure(org, Some(resource), true, false)
+            .azure(org, Some(resource), AzureRoleFor::Foundry, false)
             .unwrap();
         assert_eq!(foundry.role, "Cognitive Services User");
         for script in [&foundry.cli, &foundry.terraform] {
@@ -1299,9 +1406,114 @@ mod tests {
             assert!(script.contains("\"Reader\""), "{script}");
         }
         assert!(matches!(
-            identities().azure(org, Some("/subscriptions/x; rm -rf /"), false, false),
+            identities().azure(
+                org,
+                Some("/subscriptions/x; rm -rf /"),
+                AzureRoleFor::OpenAi,
+                false
+            ),
             Err(OnboardingError::AzureResource)
         ));
+    }
+
+    #[test]
+    fn azure_instructions_without_a_family_grant_the_role_the_resource_kind_needs() {
+        let org = OrganizationId::new();
+        let resource = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg-ai/providers/Microsoft.CognitiveServices/accounts/example-resource";
+        let azure = identities()
+            .azure(org, Some(resource), AzureRoleFor::ResourceKind, false)
+            .unwrap();
+        assert_eq!(
+            azure.roles_by_kind,
+            Some(AzureKindRoles {
+                openai: "Cognitive Services OpenAI User",
+                ai_services: "Cognitive Services User",
+            })
+        );
+        let json = serde_json::to_value(&azure).unwrap();
+        assert_eq!(
+            json["roles_by_kind"],
+            serde_json::json!({
+                "OpenAI": "Cognitive Services OpenAI User",
+                "AIServices": "Cognitive Services User",
+            })
+        );
+        // A family keeps today's answer, without the kind's roles.
+        let fixed = identities()
+            .azure(org, Some(resource), AzureRoleFor::OpenAi, false)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&fixed).unwrap().get("roles_by_kind"),
+            None
+        );
+        shell_parses(&azure.cli);
+        terraform_parses(&azure.terraform);
+        // The CLI reads the kind itself and grants by it.
+        assert!(azure.cli.contains(&format!(
+            "az cognitiveservices account show --ids \"{resource}\" --query kind -o tsv"
+        )));
+        assert!(
+            azure
+                .cli
+                .contains("OpenAI) role=\"Cognitive Services OpenAI User\" ;;")
+        );
+        assert!(
+            azure
+                .cli
+                .contains("AIServices) role=\"Cognitive Services User\" ;;")
+        );
+        assert!(azure.cli.contains("--role \"$role\""));
+        // Terraform too, from the resource's group and name.
+        let body: hcl::Body = hcl::from_str(&azure.terraform).unwrap();
+        let account = body
+            .blocks()
+            .find(|block| block.identifier() == "data")
+            .unwrap();
+        assert_eq!(
+            account.labels().first().map(|label| label.as_str()),
+            Some("azurerm_cognitive_account")
+        );
+        let attribute = |name: &str| {
+            account
+                .body()
+                .attributes()
+                .find(|attribute| attribute.key() == name)
+                .map(|attribute| attribute.expr().to_string())
+        };
+        assert_eq!(attribute("name").as_deref(), Some("\"example-resource\""));
+        assert_eq!(
+            attribute("resource_group_name").as_deref(),
+            Some("\"rg-ai\"")
+        );
+        assert!(azure.terraform.contains(
+            "role_definition_name = data.azurerm_cognitive_account.qucelerate_gateway.kind == \"OpenAI\" ? \"Cognitive Services OpenAI User\" : \"Cognitive Services User\""
+        ));
+        // Reader as always, and the batch role when asked: batches use
+        // OpenAI-format deployments, which either kind serves.
+        for script in [&azure.cli, &azure.terraform] {
+            assert!(script.contains("\"Reader\""), "{script}");
+            assert!(!script.contains(AZURE_BATCH_ROLE), "{script}");
+        }
+        let batch = identities()
+            .azure(org, Some(resource), AzureRoleFor::ResourceKind, true)
+            .unwrap();
+        assert!(batch.batch);
+        shell_parses(&batch.cli);
+        terraform_parses(&batch.terraform);
+        for script in [&batch.cli, &batch.terraform] {
+            assert!(script.contains(AZURE_BATCH_ROLE), "{script}");
+        }
+        // Without a resource, placeholders that still parse.
+        let placeholder = identities()
+            .azure(org, None, AzureRoleFor::ResourceKind, true)
+            .unwrap();
+        shell_parses(&placeholder.cli);
+        terraform_parses(&placeholder.terraform);
+        assert!(
+            placeholder
+                .terraform
+                .contains("name                = \"<account>\"")
+        );
     }
 
     #[test]
@@ -1497,14 +1709,14 @@ mod tests {
         let org = OrganizationId::new();
         let resource = "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg-ai/providers/Microsoft.CognitiveServices/accounts/acme-openai";
         let plain = identities()
-            .azure(org, Some(resource), false, false)
+            .azure(org, Some(resource), AzureRoleFor::OpenAi, false)
             .unwrap();
         assert!(!plain.batch);
         for script in [&plain.cli, &plain.terraform] {
             assert!(!script.contains(AZURE_BATCH_ROLE), "{script}");
         }
         let azure = identities()
-            .azure(org, Some(resource), false, true)
+            .azure(org, Some(resource), AzureRoleFor::OpenAi, true)
             .unwrap();
         assert!(azure.batch);
         shell_parses(&azure.cli);
@@ -1544,11 +1756,13 @@ mod tests {
                 .cli
                 .contains(&format!("--role \"{role}\" \\\n  --scope \"{resource}\""))
         );
-        let placeholder = identities().azure(org, None, false, true).unwrap();
+        let placeholder = identities()
+            .azure(org, None, AzureRoleFor::OpenAi, true)
+            .unwrap();
         assert!(placeholder.cli.contains("/subscriptions/<subscription>"));
         shell_parses(&placeholder.cli);
         assert!(matches!(
-            identities().azure(org, Some(resource), true, true),
+            identities().azure(org, Some(resource), AzureRoleFor::Foundry, true),
             Err(OnboardingError::AzureBatch)
         ));
     }

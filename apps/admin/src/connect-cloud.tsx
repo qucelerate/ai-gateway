@@ -14,6 +14,7 @@ import {
   type ProviderSecretInput,
   type ReleasePage,
   type Verification,
+  type VerifiedModel,
 } from './api';
 import {
   accountKeyOk,
@@ -26,6 +27,7 @@ import {
   azureCredential,
   azureEndpoint,
   azureEndpointOk,
+  azureFoundryEndpoint,
   consentReturn,
   defaultAccountKey,
   endpointName,
@@ -35,6 +37,7 @@ import {
   needsOperatorAllowance,
   openAiCompatibleCredential,
   openAiCompatibleEndpoint,
+  splitAzureModels,
   uniqueAccountKey,
   uuid,
   type Cloud,
@@ -58,7 +61,7 @@ const cloudModels: Record<Cloud, string> = {
   anthropic: 'Claude, with an API key from the Anthropic Console',
   openai: 'GPT models, with a project API key',
   aws: 'Amazon Bedrock',
-  azure: 'Azure OpenAI or AI Foundry',
+  azure: 'Azure OpenAI and AI Foundry',
   google: 'Gemini on Agent Platform',
   'openai-compatible': 'vLLM, llama.cpp, Ollama or any other /v1 API',
 };
@@ -262,6 +265,9 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
               // The default keeps the name this endpoint's account was given
               // when it was connected on its own.
               keyFor: key => (key === defaultAccountKey('aws', accountId) ? `bedrock-mantle-${accountId}` : `${key}-mantle`),
+              name: 'Bedrock’s OpenAI-compatible endpoint',
+              serves: 'only Bedrock’s OpenAI-compatible endpoint serves',
+              unreachableHelp: <>If the role was created before it could use that endpoint, update the stack (see <em>Already have the stack?</em> above), then verify again.</>,
             }}
           />
         </>
@@ -271,9 +277,11 @@ function ConnectAws({ organizationId, ...signIn }: Props) {
 }
 
 /** What the Azure form held when the person left for Microsoft's consent
- * page, so the flow resumes where it was when Microsoft sends them back. */
+ * page, so the flow resumes where it was when Microsoft sends them back.
+ * `family`: from before one connection served both families (D-060); read,
+ * no longer written. */
 const azureDraftKey = 'gateway-connect-azure';
-type AzureDraft = { organization: string; family: ProviderFamily; resource: string; endpoint: string | null; batch?: boolean };
+type AzureDraft = { organization: string; family?: ProviderFamily; resource: string; endpoint: string | null; batch?: boolean };
 
 function saveAzureDraft(draft: AzureDraft) {
   try { sessionStorage.setItem(azureDraftKey, JSON.stringify(draft)); } catch { /* storage unavailable: the form starts empty on return */ }
@@ -286,38 +294,58 @@ function takeAzureDraft(organization: string): AzureDraft | null {
     const draft = JSON.parse(raw) as AzureDraft;
     if (draft.organization !== organization) return null;
     sessionStorage.removeItem(azureDraftKey);
-    return (draft.family === 'azure-openai' || draft.family === 'azure-ai-foundry') && typeof draft.resource === 'string' ? draft : null;
+    if (typeof draft.resource !== 'string') return null;
+    if (draft.family !== undefined && draft.family !== 'azure-openai' && draft.family !== 'azure-ai-foundry') return null;
+    // A Foundry draft's edited endpoint was the Foundry one; the field now
+    // holds the Azure OpenAI one, which follows from the resource.
+    return draft.family === 'azure-ai-foundry' ? { ...draft, endpoint: null } : draft;
   } catch {
     return null;
   }
 }
 
+/** Partner models on an Azure resource: those of a Foundry resource
+ * (`AIServices`) that are not OpenAI's (D-060). */
+const azureFoundryCompanion = (credential: ProviderSecretInput): Companion => ({
+  family: 'azure-ai-foundry',
+  label: 'Azure AI Foundry',
+  keyFor: key => `${key}-foundry`,
+  credential,
+  // A classic Azure OpenAI resource serves only OpenAI's models.
+  applies: main => main.resource_kind !== 'OpenAI',
+  split: splitAzureModels,
+  name: 'Azure AI Foundry on this resource',
+  serves: 'of other providers (Claude, Grok, Mistral, …) that this Foundry resource serves',
+  unreachableHelp: <>Other providers’ models need <strong>Cognitive Services User</strong> on a Foundry resource: run the instructions above again (they grant the role the resource’s kind needs), then verify again.</>,
+});
+
 function ConnectAzure({ organizationId, consent, ...signIn }: Props & { consent: ReturnType<typeof consentReturn> }) {
   // Back from consent: the form as it was left.
   const draft = useRef(consent ? takeAzureDraft(organizationId) : null).current;
-  const [family, setFamily] = useState<ProviderFamily>(draft?.family ?? 'azure-openai');
   const [resource, setResource] = useState(draft?.resource ?? '');
+  // The Azure OpenAI endpoint; Foundry's follows from it.
   const [endpoint, setEndpoint] = useState(draft?.endpoint ?? '');
   const [endpointEdited, setEndpointEdited] = useState(Boolean(draft?.endpoint));
   const [tenant, setTenant] = useState(consent?.tenant ?? '');
-  const [batchOn, setBatchOn] = useState(draft?.batch === true);
-  // Azure AI Foundry runs no batch jobs.
-  const batch = batchOn && family === 'azure-openai';
+  // Batches use OpenAI-format deployments, which either kind of resource
+  // serves.
+  const [batch, setBatch] = useState(draft?.batch === true);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  // Instructions are kept with the service and resource they were rendered
-  // for, and shown only while those are still the form's.
+  // Instructions are kept with the resource they were rendered for, and
+  // shown only while it is still the form's.
   const [instructions, setInstructions] = useState<{ for: string; value: AzureInstructions } | null>(null);
   const [problem, setProblem] = useState<ApiProblem | null>(null);
   const [loading, setLoading] = useState(false);
   const accountName = azureAccountName(resource);
   useEffect(() => {
-    if (accountName && !endpointEdited) setEndpoint(azureEndpoint(accountName, family));
-  }, [accountName, family, endpointEdited]);
-  const load = async (forFamily: ProviderFamily, forResource: string, forBatch: boolean) => {
+    if (accountName && !endpointEdited) setEndpoint(azureEndpoint(accountName, 'azure-openai'));
+  }, [accountName, endpointEdited]);
+  const load = async (forResource: string, forBatch: boolean) => {
     setProblem(null);
     setLoading(true);
     try {
-      setInstructions({ for: `${forFamily}|${forResource}|${forBatch}`, value: await api.azureOnboarding(organizationId, forFamily, forResource, forBatch) });
+      // No family: the scripts grant the role the resource's kind needs.
+      setInstructions({ for: `${forResource}|${forBatch}`, value: await api.azureOnboarding(organizationId, forResource, forBatch) });
     } catch (caught) {
       setProblem(problemOf(caught, 'The instructions could not be loaded.'));
     } finally {
@@ -326,7 +354,7 @@ function ConnectAzure({ organizationId, consent, ...signIn }: Props & { consent:
   };
   useEffect(() => {
     // Resumed after consent: show where the person was.
-    if (draft && azureAccountName(draft.resource)) void load(draft.family, draft.resource.trim(), draft.batch === true && draft.family === 'azure-openai');
+    if (draft && azureAccountName(draft.resource)) void load(draft.resource.trim(), draft.batch === true);
     // Once, on return.
   }, []);
   const show = (event: React.FormEvent) => {
@@ -336,40 +364,38 @@ function ConnectAzure({ organizationId, consent, ...signIn }: Props & { consent:
       return;
     }
     setErrors({});
-    void load(family, resource.trim(), batch);
+    void load(resource.trim(), batch);
   };
   const tenantId = uuid(tenant);
-  const endpointOk = azureEndpointOk(endpoint, family);
-  const endpointError = endpoint && !endpointOk ? `Use the resource’s ${family === 'azure-ai-foundry' ? 'services.ai.azure.com' : 'openai.azure.com'} or cognitiveservices.azure.com address.` : undefined;
-  const shown = instructions?.for === `${family}|${resource.trim()}|${batch}` ? instructions.value : null;
+  const endpointOk = azureEndpointOk(endpoint, 'azure-openai');
+  const endpointError = endpoint && !endpointOk ? 'Use the resource’s openai.azure.com or cognitiveservices.azure.com address.' : undefined;
+  const foundryEndpoint = endpointOk ? azureFoundryEndpoint(endpoint) : null;
+  const shown = instructions?.for === `${resource.trim()}|${batch}` ? instructions.value : null;
   return (
     <>
       {consent?.error && <Message kind="error">Consent was not granted ({consent.error}). An administrator of your Entra directory must approve the gateway.</Message>}
       {consent?.tenant && <Message kind="success">Consent granted for directory {consent.tenant}.</Message>}
       <Step number={1} title="Your Azure resource">
         <form className="connect-form" onSubmit={show}>
-          <FormField label="Service" htmlFor="azure-family">
-            <Select id="azure-family" value={family} onChange={event => setFamily(event.target.value as ProviderFamily)}>
-              <option value="azure-openai">Azure OpenAI</option>
-              <option value="azure-ai-foundry">Azure AI Foundry</option>
-            </Select>
-          </FormField>
-          <FormField label="Resource ID" htmlFor="azure-resource" hint="From the resource’s JSON view or Properties page." error={errors.resource}>
+          <FormField label="Resource ID" htmlFor="azure-resource" hint="Your Azure OpenAI or Foundry resource, from its JSON view or Properties page. The gateway reads its kind and offers every model it serves." error={errors.resource}>
             <TextInput id="azure-resource" value={resource} spellCheck={false} placeholder="/subscriptions/…/providers/Microsoft.CognitiveServices/accounts/…" onChange={event => setResource(event.target.value)} />
           </FormField>
           {/* The endpoint follows from the resource; changing it is the exception. */}
           <details className="connect-more" open={Boolean(endpointError) || endpointEdited}>
             <summary>Endpoint{endpoint && !endpointEdited ? `: ${endpoint}` : ''}</summary>
-            <FormField label="Endpoint" htmlFor="azure-endpoint" hint="The resource’s endpoint, as requests will call it. Change it only for a custom domain." error={endpointError}>
+            <FormField
+              label="Endpoint"
+              htmlFor="azure-endpoint"
+              hint={`The resource’s Azure OpenAI endpoint, which requests to OpenAI’s models call. Change it only for a custom domain. On a Foundry resource, other providers’ models are called at ${foundryEndpoint ?? 'the matching services.ai.azure.com address'}, which follows from it.`}
+              error={endpointError}
+            >
               <TextInput id="azure-endpoint" value={endpoint} spellCheck={false} placeholder="https://<resource>.openai.azure.com" onChange={event => { setEndpointEdited(true); setEndpoint(event.target.value); }} />
             </FormField>
           </details>
-          {family === 'azure-openai' && (
-            <CheckOption id="azure-batch" checked={batchOn} onChange={event => setBatchOn(event.target.checked)}>
-              Also let the gateway run batches{' '}
-              <span className="muted">(creates a custom role that may upload batch files and create and cancel batch jobs; batches also need a deployment of a batch type).</span>
-            </CheckOption>
-          )}
+          <CheckOption id="azure-batch" checked={batch} onChange={event => setBatch(event.target.checked)}>
+            Also let the gateway run batches{' '}
+            <span className="muted">(creates a custom role that may upload batch files and create and cancel batch jobs; batches run on OpenAI’s models and also need a deployment of a batch type).</span>
+          </CheckOption>
           <div className="dialog-actions"><Button type="submit" loading={loading}>Show instructions</Button></div>
         </form>
         <ActionError problem={problem} action="see the instructions" {...signIn} />
@@ -381,24 +407,27 @@ function ConnectAzure({ organizationId, consent, ...signIn }: Props & { consent:
               First, an administrator of your Microsoft Entra directory approves the gateway’s app (client ID <code>{shown.client_id}</code>). Microsoft sends you back here.
             </p>
             <p>
-              <a className={buttonClass()} href={shown.consent_url} onClick={() => saveAzureDraft({ organization: organizationId, family, resource: resource.trim(), endpoint: endpointEdited ? endpoint : null, batch })}>Grant consent in Microsoft Entra</a>
+              <a className={buttonClass()} href={shown.consent_url} onClick={() => saveAzureDraft({ organization: organizationId, resource: resource.trim(), endpoint: endpointEdited ? endpoint : null, batch })}>Grant consent in Microsoft Entra</a>
             </p>
             <FormField label="Directory (tenant) ID" htmlFor="azure-tenant" hint="Filled in after consent, or from Microsoft Entra ID → Overview." error={tenant && !tenantId ? 'Enter the directory ID, a UUID.' : undefined}>
               <TextInput id="azure-tenant" value={tenant} onChange={event => setTenant(event.target.value)} placeholder="00000000-0000-0000-0000-000000000000" />
             </FormField>
-            <p className="muted">Then grant the gateway’s app <strong>{shown.role}</strong> on the resource{shown.batch ? ', and the batch role the scripts create' : ''}.</p>
+            {shown.roles_by_kind
+              ? <p className="muted">Then grant the gateway’s app the role your resource’s kind needs: <strong>{shown.roles_by_kind.OpenAI}</strong> on an Azure OpenAI resource, <strong>{shown.roles_by_kind.AIServices}</strong> on a Foundry resource, whose other providers’ models need it. The scripts read the kind and grant the right one, and <strong>Reader</strong>{shown.batch ? ', and the batch role they create' : ''}.</p>
+              : <p className="muted">Then grant the gateway’s app <strong>{shown.role}</strong> on the resource{shown.batch ? ', and the batch role the scripts create' : ''}.</p>}
             <Scripts scripts={[['Azure CLI', shown.cli, 'qucelerate-azure.sh'], ['Terraform', shown.terraform, 'qucelerate-azure.tf']]} />
             <p><AccessNote family="azure-ai-foundry" /></p>
           </Step>
-          {tenantId && endpointOk && (
+          {tenantId && endpointOk && foundryEndpoint && (
             <Finish
               {...signIn}
               organizationId={organizationId}
               number={3}
-              family={family}
+              family="azure-openai"
               defaultKey={defaultAccountKey('azure', accountName)}
               credential={azureCredential(tenantId, endpoint, resource)}
               subject={`directory ${tenantId}`}
+              companion={azureFoundryCompanion(azureCredential(tenantId, foundryEndpoint, resource))}
             />
           )}
         </>
@@ -604,15 +633,38 @@ export function Scripts({ scripts }: { scripts: [string, string, string][] }) {
   );
 }
 
+/** Another endpoint the same sign-in reaches, checked and added with the
+ * main one as one connection, under its own provider account (`keyFor` the
+ * account the main one is named): Bedrock's OpenAI-compatible endpoint
+ * (D-055), or a Foundry resource's partner models (D-060). */
+type Companion = {
+  family: ProviderFamily;
+  label: string;
+  keyFor: (key: string) => string;
+  /** Its own credential, when it is not the main one's (Azure: another
+   * endpoint of the same resource and directory). */
+  credential?: ProviderSecretInput;
+  /** Checked only after the main check connects, and only if this says the
+   * main check found it applies; without it, both are checked together. */
+  applies?: (main: Verification) => boolean;
+  /** The models each account offers. By default the companion's only
+   * where the main one does not serve them (D-055). */
+  split?: (main: VerifiedModel[], companion: VerifiedModel[]) => [VerifiedModel[], VerifiedModel[]];
+  /** What it is called in prose: "Bedrock’s OpenAI-compatible endpoint". */
+  name: string;
+  /** What it serves: "only Bedrock’s OpenAI-compatible endpoint serves". */
+  serves: string;
+  /** Why it may be unreachable, and what to do. */
+  unreachableHelp: React.ReactNode;
+};
+
 /** Verify the connection, then store it for a provider account the catalog declares. */
 function Finish({ organizationId, number, family, defaultKey: named, uniqueDefault = false, credential, subject, title = 'Check the connection', intro, companion, ...signIn }: SignIn & {
   organizationId: string;
   number: number;
-  /** Another endpoint the same credential reaches, checked and added with
-   * this one as one connection: Bedrock's OpenAI-compatible endpoint, whose
-   * models Converse does not serve join the same list, under their own
-   * provider account (`keyFor` the account named here). */
-  companion?: { family: ProviderFamily; label: string; keyFor: (key: string) => string };
+  /** Another endpoint checked and added with this one as one connection:
+   * its models join the same list. */
+  companion?: Companion;
   /** The step's heading, and a note before its standard explanation. */
   title?: string;
   intro?: React.ReactNode;
@@ -640,11 +692,15 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   // What checking the companion endpoint found; null until checked, or
   // when the check itself failed.
   const [companionVerification, setCompanionVerification] = useState<Verification | null>(null);
+  // The main check found the companion does not apply (a classic Azure
+  // OpenAI resource): nothing to check or warn about.
+  const [companionSkipped, setCompanionSkipped] = useState(false);
   // Bumped when Add provider activates a release declaring the account.
   const [reload, setReload] = useState(0);
   const [added, setAdded] = useState<{ summary: string; accounts: ProviderAccount[]; models: Record<string, string[]> } | null>(null);
   const companionKey = companion?.keyFor(key) ?? null;
-  const body = JSON.stringify([key, family, credential]);
+  const companionCredential = companion?.credential ?? credential;
+  const body = JSON.stringify([key, family, credential, companionCredential]);
   // What the form holds now, read when a check answers: a result is shown
   // only for the values it checked, never for values edited meanwhile.
   const latest = useRef(body);
@@ -658,6 +714,7 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
     if (checked.current !== body) {
       setVerification(null);
       setCompanionVerification(null);
+      setCompanionSkipped(false);
       setAdded(null);
     }
   }, [body]);
@@ -680,17 +737,26 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
     setVerifying(true);
     try {
       checked.current = requested;
-      // The companion is checked alongside; its failure leaves its models
-      // out rather than failing the connection.
-      const [result, extra] = await Promise.all([
-        api.verifyCredential(organizationId, key, family, credential),
-        companion && companionKey
-          ? api.verifyCredential(organizationId, companionKey, companion.family, credential).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      // The companion's failure leaves its models out rather than failing
+      // the connection. It is checked alongside, or, when the main check
+      // decides whether it applies, after it.
+      const checkCompanion = () => (companion && companionKey
+        ? api.verifyCredential(organizationId, companionKey, companion.family, companionCredential).catch(() => null)
+        : Promise.resolve(null));
+      let result: Verification;
+      let extra: Verification | null = null;
+      let skipped = false;
+      if (companion?.applies) {
+        result = await api.verifyCredential(organizationId, key, family, credential);
+        skipped = result.status !== 'connected' || !companion.applies(result);
+        if (!skipped) extra = await checkCompanion();
+      } else {
+        [result, extra] = await Promise.all([api.verifyCredential(organizationId, key, family, credential), checkCompanion()]);
+      }
       if (latest.current === requested) {
         setVerification(result);
         setCompanionVerification(extra);
+        setCompanionSkipped(skipped);
       }
     } catch (caught) {
       checked.current = null;
@@ -709,17 +775,19 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
   const declared = declaredAs(key, accounts);
   const companionConnected = verification?.status === 'connected' && companionVerification?.status === 'connected';
   const companionDeclared = companionConnected ? declaredAs(companionKey, companionAccounts) : null;
-  // Its models Converse does not also serve.
-  const companionModels = companionConnected
-    ? onlyOnMantle(companionVerification.models ?? [], verification.models ?? [])
-    : [];
+  // Each account's share of the models: by default, the companion's that
+  // the main endpoint does not also serve.
+  // Without the companion's list, the main one's share still applies.
+  const split = companion?.split ?? ((main: VerifiedModel[], other: VerifiedModel[]) => [main, onlyOnMantle(other, main)]);
+  const [mainModels, companionModels] = split(verification?.models ?? [], companionConnected ? companionVerification.models ?? [] : []);
   const toAdd: AddSource[] = [
-    ...(verification && !declared ? [{ accountKey: key, family, verification }] : []),
+    ...(verification && !declared ? [{ accountKey: key, family, verification: verification.models ? { ...verification, models: mainModels } : verification }] : []),
     ...(companion && companionKey && companionConnected && !companionDeclared && companionModels.length > 0
       ? [{ accountKey: companionKey, family: companion.family, verification: { ...companionVerification, models: companionModels }, label: companion.label }]
       : []),
   ];
   const toSave = [declared, companionDeclared].filter((account): account is ProviderAccount => account !== null);
+  const credentialFor = (name: string) => (name === companionKey ? companionCredential : credential);
   return (
     <Step number={number} title={title}>
       {intro}
@@ -737,16 +805,16 @@ function Finish({ organizationId, number, family, defaultKey: named, uniqueDefau
       <div className="dialog-actions"><Button onClick={() => void verify()} loading={verifying} disabled={!accountKeyOk(key) || (uniqueDefault && !taken)}>Verify connection</Button></div>
       <ActionError problem={problem} action="verify cloud connections" {...signIn} />
       {verification && <VerificationResult verification={verification} />}
-      {verification?.status === 'connected' && companion && (
+      {verification?.status === 'connected' && companion && !companionSkipped && (
         companionConnected
-          ? companionModels.length > 0 && <p className="muted">Also {companionModels.length === 1 ? 'one model' : `${companionModels.length} models`} only Bedrock’s {companion.label} serves, listed with the others; they are added as <code>{companionKey}</code>.</p>
-          : <Message kind="warning" title={`Bedrock’s ${companion.label} is not reachable`}>
-              {companionVerification?.message ?? 'It could not be checked.'} Its models are left out. If the role was created before it could use that endpoint, update the stack (see <em>Already have the stack?</em> above), then verify again.
+          ? companionModels.length > 0 && <p className="muted">Also {companionModels.length === 1 ? 'one model' : `${companionModels.length} models`} {companion.serves}, listed with the others; they are added as <code>{companionKey}</code>.</p>
+          : <Message kind="warning" title={`${companion.name} is not reachable`}>
+              {companionVerification?.message ?? 'It could not be checked.'} Its models are left out. {companion.unreachableHelp}
             </Message>
       )}
       {added && <Message kind="success">{added.summary}</Message>}
       {verification?.status === 'connected' && toSave.length > 0 && (
-        <SaveCredential key={toSave.map(account => account.adapter_instance_key).join(' ')} {...signIn} organizationId={organizationId} accounts={toSave} credential={credential} added={added?.models ?? {}} />
+        <SaveCredential key={toSave.map(account => account.adapter_instance_key).join(' ')} {...signIn} organizationId={organizationId} accounts={toSave} credentialFor={credentialFor} added={added?.models ?? {}} />
       )}
       {verification?.status === 'connected' && toAdd.length > 0 && (
         <AddProvider key={toAdd.map(source => source.accountKey).join(' ')} {...signIn} organizationId={organizationId} sources={toAdd} onAdded={(summary, accounts, models) => { setAdded(before => ({ summary, accounts: [...(before?.accounts ?? []), ...accounts], models: { ...before?.models, ...models } })); setReload(count => count + 1); }} />
@@ -832,11 +900,12 @@ export function VerificationResult({ verification }: { verification: Verificatio
   );
 }
 
-function SaveCredential({ organizationId, accounts, credential, added, ...signIn }: SignIn & {
+function SaveCredential({ organizationId, accounts, credentialFor, added, ...signIn }: SignIn & {
   organizationId: string;
-  /** Saved with the same credential: one connection's accounts. */
+  /** One connection's accounts, saved together. */
   accounts: ProviderAccount[];
-  credential: ProviderSecretInput;
+  /** Each account's credential: the same sign-in, at its own endpoint. */
+  credentialFor: (name: string) => ProviderSecretInput;
   /** The models just added, per account: once saved, those that need an
    * AWS Marketplace agreement are offered to accept. */
   added: Record<string, string[]>;
@@ -868,7 +937,7 @@ function SaveCredential({ organizationId, accounts, credential, added, ...signIn
           attempts.current.set(name, attempt);
         }
         try {
-          await api.setCredential(organizationId, name, credential, attempt.version, attempt.key);
+          await api.setCredential(organizationId, name, credentialFor(name), attempt.version, attempt.key);
         } catch (caught) {
           // The server answered: the next save is a new request, against
           // the version then stored. Only an unknown outcome keeps its key,

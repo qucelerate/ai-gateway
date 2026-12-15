@@ -48,8 +48,12 @@ describe('connect a cloud', () => {
         return json({ role_arn: 'arn:aws:iam::123456789012:role/QucelerateGateway', external_id: `qucelerate-${ORG}`, launch_url: 'https://us-east-2.console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/quickcreate?templateURL=x', template_url: 'x', update_cli: 'aws cloudformation update-stack --stack-name qucelerate-gateway', accept_model_agreements: accept, actions: accept ? ['bedrock:InvokeModel', 'aws-marketplace:Subscribe'] : ['bedrock:InvokeModel'], cli: accept ? 'aws iam create-role ... aws-marketplace:Subscribe' : 'aws iam create-role ...', terraform: 'resource "aws_iam_role" "x" {}' });
       }
       if (url.includes('/onboarding/azure')) {
+        const consent = { consent_url: `https://login.microsoftonline.com/organizations/v2.0/adminconsent?state=${ORG}`, client_id: summary.azure.client_id, batch: url.includes('batch=true'), terraform: 'resource "azurerm_role_assignment" "x" {}' };
+        if (!url.includes('family=')) {
+          return json({ ...consent, role: 'Cognitive Services OpenAI User or Cognitive Services User, by the resource\'s kind', roles_by_kind: { OpenAI: 'Cognitive Services OpenAI User', AIServices: 'Cognitive Services User' }, cli: 'kind=$(az cognitiveservices account show --query kind -o tsv)\naz role assignment create --role "$role"' });
+        }
         const role = url.includes('family=azure-ai-foundry') ? 'Cognitive Services User' : 'Cognitive Services OpenAI User';
-        return json({ consent_url: `https://login.microsoftonline.com/organizations/v2.0/adminconsent?state=${ORG}`, client_id: summary.azure.client_id, role, cli: `az role assignment create --role "${role}"`, terraform: 'resource "azurerm_role_assignment" "x" {}' });
+        return json({ ...consent, role, cli: `az role assignment create --role "${role}"` });
       }
       if (url.includes('/onboarding/google?')) {
         return json({ service_account: 'qucelerate-gateway@acme-ai-123.iam.gserviceaccount.com', project_id: 'acme-ai-123', gcloud: 'gcloud iam service-accounts create ...', cloud_shell_url: 'https://shell.cloud.google.com/?cloudshell_project=acme-ai-123', terraform: 'resource "google_service_account" "x" {}' });
@@ -306,14 +310,11 @@ describe('connect a cloud', () => {
     expect(box.checked).toBe(false);
     act(() => box.click());
     await submit(box);
-    expect(fetchMock.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/onboarding/azure?')).pop()).toContain('batch=true');
-    // Foundry runs no batches, so it is not offered.
-    const service = document.getElementById('azure-family') as HTMLSelectElement;
-    act(() => {
-      service.value = 'azure-ai-foundry';
-      service.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(document.getElementById('azure-batch')).toBeNull();
+    const azure = fetchMock.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/onboarding/azure?')).pop();
+    // Batches run on OpenAI's models, which either kind of resource serves.
+    expect(azure).toContain('batch=true');
+    expect(azure).not.toContain('family=');
+    expect(container.textContent).toContain('and the batch role they create');
 
     act(() => button('Google Cloud').click());
     setInput('google-project', 'acme-ai-123');
@@ -401,26 +402,35 @@ describe('connect a cloud', () => {
     await render();
     act(() => button('Microsoft Azure').click());
     await settle();
-    const select = document.getElementById('azure-family') as HTMLSelectElement;
-    act(() => {
-      select.value = 'azure-ai-foundry';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // One resource, no service to choose.
+    expect(document.getElementById('azure-family')).toBeNull();
     await submit(setInput('azure-resource', resource));
     const consent = Array.from(container.querySelectorAll('a')).find(node => node.textContent === 'Grant consent in Microsoft Entra')!;
     // Leaving for Microsoft (the navigation itself is not followed here).
     consent.addEventListener('click', event => event.preventDefault());
     act(() => consent.click());
+    expect(JSON.parse(sessionStorage.getItem('gateway-connect-azure')!)).toEqual({ organization: ORG, resource, endpoint: null, batch: false });
     act(() => root.unmount());
     root = createRoot(container);
     window.history.replaceState(null, '', `/admin/providers?connect=azure&organization=${ORG}&tenant=${TENANT}`);
     await render();
-    expect((document.getElementById('azure-family') as HTMLSelectElement).value).toBe('azure-ai-foundry');
     expect((document.getElementById('azure-resource') as HTMLInputElement).value).toBe(resource);
     expect((document.getElementById('azure-tenant') as HTMLInputElement).value).toBe(TENANT);
     expect(container.textContent).toContain('Check the connection');
     // Taken once: a later visit starts empty.
     expect(sessionStorage.getItem('gateway-connect-azure')).toBeNull();
+  });
+
+  it('resumes a draft saved with a service from before one connection served both', async () => {
+    const resource = '/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/Acme';
+    sessionStorage.setItem('gateway-connect-azure', JSON.stringify({ organization: ORG, family: 'azure-ai-foundry', resource, endpoint: 'https://acme.services.ai.azure.com' }));
+    window.history.replaceState(null, '', `/admin/providers?connect=azure&organization=${ORG}&tenant=${TENANT}`);
+    await render();
+    expect((document.getElementById('azure-resource') as HTMLInputElement).value).toBe(resource);
+    // The Foundry endpoint it kept gives way to the resource's own.
+    expect((document.getElementById('azure-endpoint') as HTMLInputElement).value).toBe('https://acme.openai.azure.com');
+    expect(fetchMock.mock.calls.map(([url]) => String(url)).filter(url => url.includes('/onboarding/azure?')).pop()).not.toContain('family=');
+    expect(container.textContent).toContain('Check the connection');
   });
 
   it('reports refused consent', async () => {
@@ -450,20 +460,18 @@ describe('connect a cloud', () => {
     expect(container.textContent).toContain('Awaiting the operator’s approval.');
   });
 
-  it('renders the Foundry role when Foundry is chosen', async () => {
+  it('asks for the resource only, and grants the role its kind needs', async () => {
     await render();
     act(() => button('Microsoft Azure').click());
     await settle();
-    const select = document.getElementById('azure-family') as HTMLSelectElement;
-    act(() => {
-      select.value = 'azure-ai-foundry';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    expect(document.getElementById('azure-family')).toBeNull();
     await submit(setInput('azure-resource', '/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/Acme'));
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('family=azure-ai-foundry'))).toBe(true);
-    expect(container.querySelector('pre.script')?.textContent).toContain('"Cognitive Services User"');
-    expect(container.textContent).not.toContain('OpenAI User');
-    expect((document.getElementById('azure-endpoint') as HTMLInputElement).value).toBe('https://acme.services.ai.azure.com');
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('family='))).toBe(false);
+    expect(container.querySelector('pre.script')?.textContent).toContain('az cognitiveservices account show');
+    expect(container.textContent).toContain('Cognitive Services OpenAI User on an Azure OpenAI resource, Cognitive Services User on a Foundry resource');
+    // The endpoint is the Azure OpenAI one; Foundry's follows from it.
+    expect((document.getElementById('azure-endpoint') as HTMLInputElement).value).toBe('https://acme.openai.azure.com');
+    expect(container.textContent).toContain('other providers’ models are called at https://acme.services.ai.azure.com');
   });
 
   it('keeps consent for another organization until it is selected', async () => {
@@ -704,6 +712,111 @@ describe('connect a cloud', () => {
     expect(container.textContent).toContain('update the stack');
     expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['anthropic.claude', 'us.amazon.nova-micro-v1:0']);
     expect(button('Add bedrock-123456789012 and activate')).toBeDefined();
+  });
+
+  // One Azure resource: each account's check answers for its family (D-060).
+  const AZURE_RESOURCE = '/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/Acme';
+  const answerAzure = (openai: unknown, foundry: unknown) => {
+    const answer = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('/onboarding/verify')) return json(JSON.parse(String(init?.body)).family === 'azure-ai-foundry' ? foundry : openai);
+      return answer(url, init);
+    });
+  };
+  const verifyAzure = async (endpoint?: string) => {
+    await render();
+    act(() => button('Microsoft Azure').click());
+    await settle();
+    setInput('azure-resource', AZURE_RESOURCE);
+    if (endpoint) setInput('azure-endpoint', endpoint);
+    await submit(document.getElementById('azure-resource') as HTMLInputElement);
+    setInput('azure-tenant', TENANT);
+    act(() => button('Verify connection').click());
+    await settle();
+  };
+  const azurePrice = { source: 'azure-retail-prices', item: 'X', currency: 'USD', input: '1', output: '2', cached_input: '1', cached_input_assumed: true, exact: false };
+  const gpt = { model: 'gpt-6.1-sol', display_name: null, format: 'OpenAI', price: azurePrice };
+  const claude = { model: 'claude-sonnet-5-5', display_name: null, format: 'Anthropic', price: azurePrice };
+  const grok = { model: 'grok-4.7', display_name: null, format: 'xAI', price: azurePrice };
+
+  it('connects a Foundry resource as one connection: OpenAI’s models through Azure OpenAI, the others through Foundry', async () => {
+    answerAzure(
+      { status: 'connected', message: 'ok', model_count: 2, models: [gpt, claude], resource_kind: 'AIServices' },
+      { status: 'connected', message: 'ok', model_count: 3, models: [gpt, claude, grok], resource_kind: 'AIServices' },
+    );
+    await verifyAzure();
+    // One check of the same directory and resource, at each family's endpoint.
+    const credential = (endpoint: string) => ({ tenant_id: TENANT, endpoint, resource_id: AZURE_RESOURCE });
+    expect(verifyBodies()).toEqual([
+      { adapter_instance_key: 'azure-acme', family: 'azure-openai', credential: credential('https://acme.openai.azure.com') },
+      { adapter_instance_key: 'azure-acme-foundry', family: 'azure-ai-foundry', credential: credential('https://acme.services.ai.azure.com') },
+    ]);
+    // One list, each model once, through the API that serves it.
+    const listed = Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent);
+    expect(listed).toEqual(['gpt-6.1-sol', 'claude-sonnet-5-5 · Azure AI Foundry', 'grok-4.7 · Azure AI Foundry']);
+    expect(container.textContent).toContain('Also 2 models of other providers (Claude, Grok, Mistral, …) that this Foundry resource serves');
+
+    act(() => button('Select all 3').click());
+    act(() => button('Add azure-acme and azure-acme-foundry and activate').click());
+    await settle();
+    const [[, create]] = requests('POST', /\/catalog\/releases$/);
+    const manifest = JSON.parse(String((create as RequestInit).body));
+    expect(manifest.providers.slice(1)).toEqual([
+      { adapter_instance_key: 'azure-acme', family: 'azure-openai' },
+      { adapter_instance_key: 'azure-acme-foundry', family: 'azure-ai-foundry' },
+    ]);
+    expect(manifest.deployments.slice(1).map((deployment: { adapter_instance_key: string; model: string }) => [deployment.adapter_instance_key, deployment.model])).toEqual([
+      ['azure-acme', 'gpt-6.1-sol'],
+      ['azure-acme-foundry', 'claude-sonnet-5-5'],
+      ['azure-acme-foundry', 'grok-4.7'],
+    ]);
+    expect(requests('POST', /\/catalog\/releases$/)).toHaveLength(1);
+
+    // One save: each account with its own endpoint.
+    act(() => button('Save for azure-acme and azure-acme-foundry').click());
+    await settle();
+    expect(requests('PUT', /\/catalog\/credentials\//).map(([url, init]) => [String(url), JSON.parse(String((init as RequestInit).body))])).toEqual([
+      [`/api/admin/v1/organizations/${ORG}/catalog/credentials/azure-acme`, credential('https://acme.openai.azure.com')],
+      [`/api/admin/v1/organizations/${ORG}/catalog/credentials/azure-acme-foundry`, credential('https://acme.services.ai.azure.com')],
+    ]);
+  });
+
+  it('connects a classic Azure OpenAI resource as Azure OpenAI alone', async () => {
+    answerAzure(
+      { status: 'connected', message: 'ok', model_count: 1, models: [gpt], resource_kind: 'OpenAI' },
+      { status: 'failed', reason: 'unavailable', message: 'not reached' },
+    );
+    await verifyAzure();
+    // Foundry is not checked, nor said to be unreachable.
+    expect(verifyBodies().map(body => body.family)).toEqual(['azure-openai']);
+    expect(container.textContent).not.toContain('Foundry on this resource is not reachable');
+    expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['gpt-6.1-sol']);
+    expect(button('Add azure-acme and activate')).toBeDefined();
+  });
+
+  it('keeps OpenAI’s models when Foundry cannot be reached, and says why', async () => {
+    answerAzure(
+      { status: 'connected', message: 'ok', model_count: 2, models: [gpt, claude], resource_kind: 'AIServices' },
+      { status: 'failed', reason: 'authorization', message: 'The app may not list these models.' },
+    );
+    await verifyAzure();
+    expect(container.textContent).toContain('Azure AI Foundry on this resource is not reachable');
+    expect(container.textContent).toContain('The app may not list these models.');
+    expect(container.textContent).toContain('Cognitive Services User on a Foundry resource');
+    // Claude is not offered through Azure OpenAI, which cannot call it.
+    expect(Array.from(container.querySelectorAll('[aria-label="Models"] .check-option')).map(node => node.textContent)).toEqual(['gpt-6.1-sol']);
+  });
+
+  it('uses a custom endpoint for Azure OpenAI and the matching one for Foundry', async () => {
+    answerAzure(
+      { status: 'connected', message: 'ok', model_count: 1, models: [gpt], resource_kind: 'AIServices' },
+      { status: 'connected', message: 'ok', model_count: 1, models: [claude], resource_kind: 'AIServices' },
+    );
+    await verifyAzure('https://acme-ai.cognitiveservices.azure.com');
+    expect(verifyBodies().map(body => body.credential.endpoint)).toEqual([
+      'https://acme-ai.cognitiveservices.azure.com',
+      'https://acme-ai.cognitiveservices.azure.com',
+    ]);
   });
 
   it('offers a model only a profile calls through its profile', async () => {

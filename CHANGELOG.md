@@ -18,6 +18,28 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.27] - 2026-12-15
+
+### Added
+
+- The connection check reports an Azure resource's kind from Resource
+  Manager (`resource_kind`: `OpenAI` or `AIServices`) and each
+  deployment's model `format`, and the Azure onboarding instructions
+  without a `family` grant the role the resource's kind needs, read by the
+  scripts themselves, with `roles_by_kind` (D-060). With a `family` they
+  are unchanged.
+
+### Changed
+
+- Connecting Azure asks only for the resource: the *Service* choice
+  between Azure OpenAI and Azure AI Foundry is gone (D-060). A Foundry
+  resource is connected as one connection of two provider accounts with
+  the same credential, `azure-openai` for OpenAI's models (with batches)
+  and `azure-ai-foundry` for the other providers' models, listed in one
+  table with each deployment once, as AWS connects Bedrock and its
+  OpenAI-compatible endpoint. A classic Azure OpenAI resource is connected
+  as before. Existing connections are unchanged.
+
 ## [2026.12.26] - 2026-12-14
 
 ### Added
@@ -1055,7 +1077,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.26...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.27...main
+[2026.12.27]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.26...v2026.12.27
 [2026.12.26]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.25...v2026.12.26
 [2026.12.25]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...v2026.12.25
 [2026.12.24]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.23...v2026.12.24

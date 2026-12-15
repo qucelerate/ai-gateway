@@ -670,6 +670,7 @@ impl crate::domain::onboarding::CredentialProbe for ProviderResolver {
             return Ok(Probe::Listed {
                 models,
                 region: None,
+                resource_kind: None,
             });
         }
         // The key's configuration, else the default for tenants: the choice
@@ -696,12 +697,130 @@ impl crate::domain::onboarding::CredentialProbe for ProviderResolver {
             _ => None,
         };
         let adapter = template.adapter()?;
-        let models = tokio::time::timeout(PROBE_TIMEOUT, adapter.check_access())
+        let started = Instant::now();
+        let mut models = tokio::time::timeout(PROBE_TIMEOUT, adapter.check_access())
             .await
             .map_err(|_| {
                 ProviderError::new(crate::domain::inference::ProviderErrorCategory::Timeout)
             })??;
-        Ok(Probe::Listed { models, region })
+        let resource_kind = match azure_probe_target(&template) {
+            Some(azure) => {
+                let remaining = PROBE_TIMEOUT.saturating_sub(started.elapsed());
+                describe_azure_resource(azure, remaining, &mut models).await
+            }
+            None => None,
+        };
+        Ok(Probe::Listed {
+            models,
+            region,
+            resource_kind,
+        })
+    }
+}
+
+/// An Azure template's Resource Manager access, with what reading it
+/// needs: the endpoint inference calls, its timeouts and response bound.
+struct AzureProbeTarget<'a> {
+    management: &'a crate::config::AzureManagement,
+    endpoint: &'a str,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_response_bytes: usize,
+    provider: &'static str,
+}
+
+fn azure_probe_target(template: &ProviderTemplate) -> Option<AzureProbeTarget<'_>> {
+    match template {
+        ProviderTemplate::AzureOpenAi(config) => {
+            config
+                .management
+                .as_ref()
+                .map(|management| AzureProbeTarget {
+                    management,
+                    endpoint: &config.base_url,
+                    connect_timeout: config.connect_timeout,
+                    request_timeout: config.request_timeout,
+                    max_response_bytes: config.max_response_bytes,
+                    provider: "azure-openai",
+                })
+        }
+        ProviderTemplate::AzureAiFoundry(config) => {
+            config
+                .management
+                .as_ref()
+                .map(|management| AzureProbeTarget {
+                    management,
+                    endpoint: &config.base_url,
+                    connect_timeout: config.connect_timeout,
+                    request_timeout: config.request_timeout,
+                    max_response_bytes: config.max_response_bytes,
+                    provider: "azure-ai-foundry",
+                })
+        }
+        _ => None,
+    }
+}
+
+/// The resource's kind from Resource Manager (D-060), giving each listed
+/// deployment the model format Resource Manager reports for it, so the
+/// console can offer OpenAI's models through Azure OpenAI and the others
+/// through Foundry without listing one twice. Best effort, within `budget`:
+/// the check stands without them, as discovery's listing does.
+async fn describe_azure_resource(
+    azure: AzureProbeTarget<'_>,
+    budget: Duration,
+    models: &mut [crate::domain::discovery::DiscoveredModel],
+) -> Option<String> {
+    let described = tokio::time::timeout(
+        budget,
+        crate::provider::azure_management::describe_resource(
+            azure.management,
+            azure.endpoint,
+            azure.connect_timeout,
+            azure.request_timeout,
+            azure.max_response_bytes,
+            azure.provider,
+        ),
+    )
+    .await;
+    let description = match described {
+        Ok(Ok(description)) => description,
+        Ok(Err(error)) => {
+            tracing::debug!(
+                provider = azure.provider,
+                category = ?error.category(),
+                "reading the resource's kind for a connection check failed"
+            );
+            return None;
+        }
+        Err(_) => return None,
+    };
+    with_formats(models, &description.formats);
+    description.kind
+}
+
+/// Gives each listed deployment without details its model format, by name.
+fn with_formats(
+    models: &mut [crate::domain::discovery::DiscoveredModel],
+    formats: &std::collections::HashMap<String, String>,
+) {
+    for model in models.iter_mut() {
+        let Some(format) = formats.get(&model.model) else {
+            continue;
+        };
+        match &mut model.deployment {
+            Some(details) if details.format.is_none() => details.format = Some(format.clone()),
+            Some(_) => {}
+            None => {
+                model.deployment = crate::domain::discovery::DeploymentDetails::new(
+                    Some(format),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
     }
 }
 
@@ -886,7 +1005,7 @@ mod tests {
             .await
             .unwrap()
         {
-            Probe::Listed { models, region } => {
+            Probe::Listed { models, region, .. } => {
                 let mut names: Vec<_> = models.into_iter().map(|model| model.model).collect();
                 names.sort();
                 assert_eq!(names, ["gpt-a", "gpt-b"]);
@@ -1019,7 +1138,7 @@ mod tests {
             .await
             .unwrap()
         {
-            Probe::Listed { models, region } => {
+            Probe::Listed { models, region, .. } => {
                 assert_eq!(
                     models
                         .into_iter()
@@ -1346,6 +1465,55 @@ mod tests {
                 &[bedrock],
             )
             .is_none()
+        );
+    }
+
+    /// A check's listing takes each deployment's format from Resource
+    /// Manager by name (D-060), keeping any it already has.
+    #[test]
+    fn checked_deployments_take_their_format_by_name() {
+        use crate::domain::discovery::{DeploymentDetails, DiscoveredModel};
+        let mut models = vec![
+            DiscoveredModel::new("gpt-6.1-sol", None).unwrap(),
+            DiscoveredModel::new("claude-sonnet-5-5", None)
+                .unwrap()
+                .with_deployment(DeploymentDetails::new(
+                    None,
+                    Some("claude"),
+                    None,
+                    None,
+                    None,
+                )),
+            DiscoveredModel::new("kept", None)
+                .unwrap()
+                .with_deployment(DeploymentDetails::new(Some("xAI"), None, None, None, None)),
+            DiscoveredModel::new("not-in-resource-manager", None).unwrap(),
+        ];
+        let formats = [
+            ("gpt-6.1-sol", "OpenAI"),
+            ("claude-sonnet-5-5", "Anthropic"),
+            ("kept", "OpenAI"),
+        ]
+        .into_iter()
+        .map(|(name, format)| (name.to_owned(), format.to_owned()))
+        .collect();
+        with_formats(&mut models, &formats);
+        let found: Vec<_> = models
+            .iter()
+            .map(|model| {
+                model
+                    .deployment
+                    .as_ref()
+                    .and_then(|details| details.format.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [Some("OpenAI"), Some("Anthropic"), Some("xAI"), None]
+        );
+        assert_eq!(
+            models[1].deployment.as_ref().unwrap().model.as_deref(),
+            Some("claude")
         );
     }
 

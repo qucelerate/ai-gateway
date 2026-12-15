@@ -1519,7 +1519,9 @@ export type AwsInstructions = {
   cli: string;
   terraform: string;
 };
-export type AzureInstructions = { consent_url: string; client_id: string; role: string; batch?: boolean; cli: string; terraform: string };
+/** `roles_by_kind`: without a family, the role the scripts grant for each
+ * resource kind, which they read themselves (D-060). */
+export type AzureInstructions = { consent_url: string; client_id: string; role: string; roles_by_kind?: { OpenAI: string; AIServices: string }; batch?: boolean; cli: string; terraform: string };
 export type GoogleInstructions = { service_account: string; project_id: string; batch_bucket?: string | null; gcloud: string; cloud_shell_url: string; terraform: string };
 /** What the optional batch sections are given: AWS needs the staging bucket
  * and the batch service role, Google the bucket. */
@@ -1531,6 +1533,9 @@ export type Verification = {
   models?: VerifiedModel[];
   model_count?: number;
   region?: string;
+  /** Azure: the resource's kind, `OpenAI` (Azure OpenAI) or `AIServices`
+   * (Foundry), when Resource Manager could be read (D-060). */
+  resource_kind?: string;
 };
 
 /** A listed model's published price per million tokens, found as automatic
@@ -1560,6 +1565,9 @@ export type VerifiedModel = {
   /** `profile_only`: only an inference profile calls it; `endpoint_only`:
    * an endpoint serving what the gateway does not call. */
   availability?: 'listed' | 'unknown' | 'profile_only' | 'endpoint_only';
+  /** Azure: the deployment's model format (`OpenAI`, `Anthropic`, ...),
+   * which says which API serves it. */
+  format?: string;
 };
 
 export type ApiProblem = {
@@ -2419,7 +2427,8 @@ export const api = {
       batch_bucket: batch?.bucket,
       batch_role_arn: batch?.serviceRoleArn,
     }))).data,
-  azureOnboarding: async (organizationId: string, family: ProviderFamily, resourceId?: string, batch = false) =>
+  /** Without `family`, the scripts grant the role the resource's kind needs. */
+  azureOnboarding: async (organizationId: string, resourceId?: string, batch = false, family?: ProviderFamily) =>
     (await adminRequest<AzureInstructions>(withQuery(`/organizations/${organizationId}/onboarding/azure`, { resource_id: resourceId, family, batch: batch ? 'true' : undefined }))).data,
   googleOnboarding: async (organizationId: string, projectId: string, batchBucket?: string) =>
     (await adminRequest<GoogleInstructions>(withQuery(`/organizations/${organizationId}/onboarding/google`, { project_id: projectId, batch_bucket: batchBucket }))).data,
