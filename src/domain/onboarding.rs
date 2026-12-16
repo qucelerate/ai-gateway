@@ -1131,20 +1131,20 @@ mod tests {
         // bash only warns about an unterminated here-document.
         assert!(
             output.status.success() && output.stderr.is_empty(),
-            "{}\n{script}",
+            "the generated shell script does not parse: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
 
     /// The Terraform is valid HCL with only resource and output blocks.
     fn terraform_parses(terraform: &str) {
-        let body: hcl::Body =
-            hcl::from_str(terraform).unwrap_or_else(|error| panic!("{error}\n{terraform}"));
+        let body: hcl::Body = hcl::from_str(terraform)
+            .unwrap_or_else(|_| panic!("the generated Terraform does not parse"));
         assert!(body.blocks().count() > 0);
         assert!(
             body.blocks()
                 .all(|block| matches!(block.identifier(), "resource" | "data" | "output")),
-            "{terraform}"
+            "the generated Terraform has a block other than resource, data or output"
         );
     }
 
@@ -1260,7 +1260,10 @@ mod tests {
         shell_parses(&aws.cli);
         terraform_parses(&aws.terraform);
         for script in [&aws.cli, &aws.terraform] {
-            assert!(script.contains(&external_id), "{script}");
+            assert!(
+                script.contains(&external_id),
+                "the generated script is not as expected"
+            );
             assert!(script.contains("arn:aws:iam::123456789012:user/example-gateway"));
             assert!(script.contains("bedrock:InvokeModelWithResponseStream"));
             // Speech and transcription (D-038).
@@ -1373,7 +1376,10 @@ mod tests {
         shell_parses(&azure.cli);
         terraform_parses(&azure.terraform);
         for script in [&azure.cli, &azure.terraform] {
-            assert!(script.contains(resource), "{script}");
+            assert!(
+                script.contains(resource),
+                "the generated script is not as expected"
+            );
             assert!(script.contains("00000000-0000-4000-8000-000000000020"));
         }
         assert!(
@@ -1390,8 +1396,14 @@ mod tests {
             .unwrap();
         assert_eq!(foundry.role, "Cognitive Services User");
         for script in [&foundry.cli, &foundry.terraform] {
-            assert!(script.contains("\"Cognitive Services User\""), "{script}");
-            assert!(!script.contains("OpenAI User"), "{script}");
+            assert!(
+                script.contains("\"Cognitive Services User\""),
+                "the generated script is not as expected"
+            );
+            assert!(
+                !script.contains("OpenAI User"),
+                "the generated script is not as expected"
+            );
         }
         shell_parses(&foundry.cli);
         terraform_parses(&foundry.terraform);
@@ -1403,7 +1415,10 @@ mod tests {
             &foundry.cli,
             &foundry.terraform,
         ] {
-            assert!(script.contains("\"Reader\""), "{script}");
+            assert!(
+                script.contains("\"Reader\""),
+                "the generated script is not as expected"
+            );
         }
         assert!(matches!(
             identities().azure(
@@ -1491,8 +1506,14 @@ mod tests {
         // Reader as always, and the batch role when asked: batches use
         // OpenAI-format deployments, which either kind serves.
         for script in [&azure.cli, &azure.terraform] {
-            assert!(script.contains("\"Reader\""), "{script}");
-            assert!(!script.contains(AZURE_BATCH_ROLE), "{script}");
+            assert!(
+                script.contains("\"Reader\""),
+                "the generated script is not as expected"
+            );
+            assert!(
+                !script.contains(AZURE_BATCH_ROLE),
+                "the generated script is not as expected"
+            );
         }
         let batch = identities()
             .azure(org, Some(resource), AzureRoleFor::ResourceKind, true)
@@ -1501,7 +1522,10 @@ mod tests {
         shell_parses(&batch.cli);
         terraform_parses(&batch.terraform);
         for script in [&batch.cli, &batch.terraform] {
-            assert!(script.contains(AZURE_BATCH_ROLE), "{script}");
+            assert!(
+                script.contains(AZURE_BATCH_ROLE),
+                "the generated script is not as expected"
+            );
         }
         // Without a resource, placeholders that still parse.
         let placeholder = identities()
@@ -1528,7 +1552,7 @@ mod tests {
         for script in [&google.gcloud, &google.terraform] {
             assert!(
                 script.contains("gateway-dev@gw-project.iam.gserviceaccount.com"),
-                "{script}"
+                "the generated script is not as expected"
             );
             assert!(script.contains("roles/iam.serviceAccountTokenCreator"));
             assert!(script.contains("roles/aiplatform.user"));
@@ -1713,7 +1737,10 @@ mod tests {
             .unwrap();
         assert!(!plain.batch);
         for script in [&plain.cli, &plain.terraform] {
-            assert!(!script.contains(AZURE_BATCH_ROLE), "{script}");
+            assert!(
+                !script.contains(AZURE_BATCH_ROLE),
+                "the generated script is not as expected"
+            );
         }
         let azure = identities()
             .azure(org, Some(resource), AzureRoleFor::OpenAi, true)
@@ -1725,11 +1752,14 @@ mod tests {
             for action in AZURE_BATCH_DATA_ACTIONS {
                 assert!(script.contains(action), "{action}");
             }
-            assert!(script.contains(AZURE_BATCH_ROLE), "{script}");
+            assert!(
+                script.contains(AZURE_BATCH_ROLE),
+                "the generated script is not as expected"
+            );
             // Assignable at the subscription, granted on the resource.
             assert!(
                 script.contains("\"/subscriptions/00000000-0000-4000-8000-000000000001\""),
-                "{script}"
+                "the generated script is not as expected"
             );
         }
         let definition = azure
@@ -1781,8 +1811,14 @@ mod tests {
         terraform_parses(&google.terraform);
         assert!(google.gcloud.ends_with("fi\n"));
         for script in [&google.gcloud, &google.terraform] {
-            assert!(script.contains("roles/storage.objectCreator"), "{script}");
-            assert!(script.contains("roles/storage.objectViewer"), "{script}");
+            assert!(
+                script.contains("roles/storage.objectCreator"),
+                "the generated script is not as expected"
+            );
+            assert!(
+                script.contains("roles/storage.objectViewer"),
+                "the generated script is not as expected"
+            );
         }
         assert!(google.gcloud.contains("gs://acme-batches"));
         assert!(

@@ -1294,10 +1294,9 @@ async fn receipt_capacity_serializes_competing_admissions_at_the_last_global_slo
         bound_chat(&other, &other_identity, &bkey)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-    let error = if a.is_err() {
-        a.unwrap_err()
-    } else {
-        b.unwrap_err()
+    let error = match a {
+        Err(error) => error,
+        Ok(_) => b.unwrap_err(),
     };
     assert!(matches!(
         error,
@@ -1574,10 +1573,9 @@ async fn concurrent_exact_constrained_admission_records_one_receipt_and_one_char
         bound_chat(&app, &identity, &key)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-    let error = if a.is_err() {
-        a.unwrap_err()
-    } else {
-        b.unwrap_err()
+    let error = match a {
+        Err(error) => error,
+        Ok(_) => b.unwrap_err(),
     };
     assert!(matches!(
         error,

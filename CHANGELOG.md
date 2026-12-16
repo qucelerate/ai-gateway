@@ -18,6 +18,15 @@ page; each client's changes are also in `clients/*/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2026.12.28] - 2026-12-16
+
+### Security
+
+- Tests no longer format generated onboarding scripts, which contain
+  account identifiers, into assertion and panic messages (code scanning
+  `rust/cleartext-logging`, alerts 67 to 78). No change to the shipped
+  binary.
+
 ## [2026.12.27] - 2026-12-15
 
 ### Added
@@ -1077,7 +1086,8 @@ The first public release.
   (keyless), client artifacts signed with the project's key and carrying
   SLSA provenance; one tag publishes everything.
 
-[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.27...main
+[Unreleased]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.28...main
+[2026.12.28]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.27...v2026.12.28
 [2026.12.27]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.26...v2026.12.27
 [2026.12.26]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.25...v2026.12.26
 [2026.12.25]: https://github.com/qucelerate/ai-gateway/compare/v2026.12.24...v2026.12.25
